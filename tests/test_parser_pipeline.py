@@ -1079,9 +1079,11 @@ class TestPublisherArena(unittest.TestCase):
             self.assertAlmostEqual(score_platform_candidate_form("binance", ARTICLE_TYPE_VIRAL, 1, 280), -0.5)
             self.assertAlmostEqual(score_platform_candidate_form("binance", ARTICLE_TYPE_VIRAL, 2, 280), 0.5)
             self.assertAlmostEqual(score_platform_candidate_form("binance", ARTICLE_TYPE_ANALYSIS, 2, 180), 1.1)
+            self.assertAlmostEqual(score_platform_candidate_form("binance", ARTICLE_TYPE_ANALYSIS, 3, 180), 0.4)
+            self.assertAlmostEqual(score_platform_candidate_form("binance", ARTICLE_TYPE_ANALYSIS, 2, 340), 1.1)
             self.assertAlmostEqual(score_platform_candidate_form("binance", ARTICLE_TYPE_ANALYSIS, 2, 100), 0.8)
             self.assertAlmostEqual(score_platform_candidate_form("binance", ARTICLE_TYPE_ANALYSIS, 1, 180), 0.3)
-            self.assertAlmostEqual(score_platform_candidate_form("binance", ARTICLE_TYPE_ANALYSIS, 1, 280), -0.5)
+            self.assertAlmostEqual(score_platform_candidate_form("binance", ARTICLE_TYPE_ANALYSIS, 1, 520), -0.5)
             self.assertAlmostEqual(score_platform_candidate_form("okx", ARTICLE_TYPE_VIRAL, 2, 40), 0.0)
             self.assertAlmostEqual(score_platform_candidate_form("okx", ARTICLE_TYPE_VIRAL, 1, 75), 0.0)
             self.assertAlmostEqual(score_platform_candidate_form("okx", ARTICLE_TYPE_ANALYSIS, 2, 180), 0.0)
@@ -1119,7 +1121,8 @@ class TestPublisherArena(unittest.TestCase):
             mock_art_mgr.find_articles.return_value = []
             with patch("parser.article_generator.UniversalPostManager") as mock_upm, \
                  patch("parser.article_generator.gen_db_object"), \
-                 patch("parser.article_generator._get_all_self_published_post_ids", return_value=set()):
+                 patch("parser.article_generator._get_all_self_published_post_ids", return_value=set()), \
+                 patch.dict("parser.article_generator.PLATFORM_ACCOUNTS", {"binance": ["a"], "okx": ["b"]}, clear=True):
                 mock_upm.return_value.find_posts_by_source.side_effect = (
                     lambda src, **kw: [p_multi_2img, p_short_1img] if src == "binance" else []
                 )
@@ -1427,7 +1430,7 @@ class TestLazyMediaDownload(unittest.TestCase):
 
     def test_platform_candidate_scoring_ssot_separates_binance_and_okx(self):
         clean_2p_ana = "第一段交待核心矛盾，资金已经连买三天，现价压在关键支撑与筹码密集区附近，短期抛压正在出清。\n\n" + ("补充链上实锤与筹码异动细节。" * 8)
-        wall_ana = "一整坨没有空行换气的长文字墙" * 11
+        wall_ana = "一整坨没有空行换气的长文字墙" * 16
         short_split_viral = "今日两百万\n\n直接沉默"
         trailing_q_text = "今天盘面真走弱了吗？"
 
@@ -1438,16 +1441,23 @@ class TestLazyMediaDownload(unittest.TestCase):
         self.assertAlmostEqual(bd_wall["readability"], -0.4)
 
         s_q, bd_q = score_platform_candidate("binance", ARTICLE_TYPE_VIRAL, trailing_q_text, 1)
-        self.assertAlmostEqual(bd_q["question"], -0.4)
+        self.assertTrue(bd_q["trailing_question"])
+        self.assertAlmostEqual(bd_q["question"], 0.0)
 
         s_split, bd_split = score_platform_candidate("binance", ARTICLE_TYPE_VIRAL, short_split_viral, 1)
         self.assertAlmostEqual(bd_split["readability"], -0.3)
 
-        s_over400, _ = score_platform_candidate("binance", ARTICLE_TYPE_ANALYSIS, "字" * 420, 1)
-        self.assertLess(s_over400, -0.5)
+        good_long_ana = ("深度逻辑段一。" * 15) + "\n\n" + ("深度逻辑段二。" * 15) + "\n\n" + ("深度逻辑段三。" * 10)
+        s_good_long, _ = score_platform_candidate("binance", ARTICLE_TYPE_ANALYSIS, good_long_ana, 2)
+        s_good_long_3img, _ = score_platform_candidate("binance", ARTICLE_TYPE_ANALYSIS, good_long_ana, 3)
+        self.assertAlmostEqual(s_good_long, 1.3)
+        self.assertGreater(s_good_long, s_good_long_3img)
 
-        # OKX stays completely neutral on Binance form/question rules
-        s_okx_140, bd_okx_140 = score_platform_candidate("okx", ARTICLE_TYPE_ANALYSIS, wall_ana + "？", 1)
+        s_over500, _ = score_platform_candidate("binance", ARTICLE_TYPE_ANALYSIS, "字" * 500, 1)
+        self.assertLess(s_over500, -0.5)
+
+        # OKX stays completely neutral on Binance form rules
+        s_okx_140, bd_okx_140 = score_platform_candidate("okx", ARTICLE_TYPE_ANALYSIS, ("一整坨没有空行换气的长文字墙" * 11) + "？", 1)
         self.assertAlmostEqual(bd_okx_140["form"], 0.0)
         self.assertAlmostEqual(bd_okx_140["question"], 0.0)
         self.assertAlmostEqual(s_okx_140, 0.0)
@@ -1636,12 +1646,53 @@ class TestLazyMediaDownload(unittest.TestCase):
             mock_art_mgr.find_articles.return_value = []
             with patch("parser.article_generator.UniversalPostManager") as mock_upm, \
                  patch("parser.article_generator.gen_db_object"), \
-                 patch("parser.article_generator._get_all_self_published_post_ids", return_value=set()):
+                 patch("parser.article_generator._get_all_self_published_post_ids", return_value=set()), \
+                 patch.dict("parser.article_generator.PLATFORM_ACCOUNTS", {"binance": ["a"], "okx": ["b"]}, clear=True):
                 mock_upm.return_value.find_posts_by_source.side_effect = (
                     lambda src, **kw: spam_posts if src == "okx" else []
                 )
                 selected = extract_valid_viral_posts(mock_art_mgr)
             self.assertEqual([p["post_id"] for p in selected], ["spam_0", "spam_1"])
+
+    def test_paused_okx_skips_binance_viral_and_throttles_fresh_analysis(self):
+        from parser.article_generator import (
+            _get_active_viral_sources,
+            _get_recent_unconsumed_analysis_keys,
+            generate_analysis_articles_once,
+            screen_viral_posts_once,
+        )
+
+        # 1. When OKX accounts are empty, viral source must skip 'binance' (which cannot publish to binance)
+        with patch.dict("parser.article_generator.PLATFORM_ACCOUNTS", {"binance": ["mama"], "okx": []}, clear=True):
+            self.assertEqual(_get_active_viral_sources(), ("okx",))
+            mock_pm = MagicMock()
+            mock_pm.find_posts_by_source.return_value = []
+            screen_viral_posts_once(post_manager=mock_pm)
+            called_sources = [c.args[0] for c in mock_pm.find_posts_by_source.call_args_list]
+            self.assertEqual(called_sources, ["okx"])
+
+        # 2. When no active accounts exist at all, both viral screening & analysis generation skip cleanly
+        with patch.dict("parser.article_generator.PLATFORM_ACCOUNTS", {"binance": [], "okx": []}, clear=True):
+            self.assertEqual(_get_active_viral_sources(), ())
+            mock_pm2 = MagicMock()
+            self.assertEqual(screen_viral_posts_once(post_manager=mock_pm2), (0, 0, 0, 60))
+            mock_pm2.find_posts_by_source.assert_not_called()
+            with patch("parser.article_generator.GeneratedArticleManager"), \
+                 patch("parser.article_generator.gen_db_object"), \
+                 patch("parser.article_generator.extract_and_group_valid_evidences") as mock_ext:
+                self.assertEqual(generate_analysis_articles_once(), [])
+                mock_ext.assert_not_called()
+
+        # 3. Fresh unpublished analysis article skips duplicate (coin, stance), while published allows regen
+        with patch.dict("parser.article_generator.PLATFORM_ACCOUNTS", {"binance": ["mama"], "okx": []}, clear=True):
+            mock_am = MagicMock()
+            mock_am.find_articles.return_value = [
+                {"topic": "ETH", "stance": "看多", "publish_records": {}},
+                {"topic": "WLFI", "stance": "看空", "publish_records": {"binance": {"status": "success"}}},
+            ]
+            unconsumed = _get_recent_unconsumed_analysis_keys(mock_am)
+            self.assertIn(("ETH", "看多"), unconsumed)
+            self.assertNotIn(("WLFI", "看空"), unconsumed)
 
 
 class TestPromptAbstractionHygiene(unittest.TestCase):

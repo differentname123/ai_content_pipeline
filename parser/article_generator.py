@@ -21,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from common.common_utils import (
+    PLATFORM_ACCOUNTS,
     PLATFORM_BINANCE,
     PLATFORM_OKX,
     POST_SOURCES,
@@ -30,7 +31,7 @@ from common.daemon import run_daemon_loop
 from common.llm_gateway import call_llm_json, render_prompt_template
 from common.mongo_db.mongo_base import gen_db_object
 from common.mongo_db.mongo_manager import GeneratedArticleManager, UniversalPostManager
-from parser.config import ANALYSIS_GENERATION_INTERVAL_SECONDS
+from parser.config import ANALYSIS_GENERATION_INTERVAL_SECONDS, PUBLISH_RULES
 from parser.mlu_pipeline import _resolve_prompt_pair, run_concurrent_screening_batches
 from parser.platform_adapters import BEIJING_TZ, PLATFORMS, _log, get_hot_coin, logger, normalize_exchange_ui
 from parser.telemetry import emit_telemetry_event
@@ -71,6 +72,56 @@ from parser.post_ingestion import (
 
 # 统一拦截生成文本中泄漏的图片/视频占位符或搜索引用标注（例如 [cite: 1]）
 _LEAKED_ARTIFACT_RE = re.compile(r"\[(?:ASSET_IMG|IMAGE|VIDEO)_\d+\]|\[\s*cite\s*:[^\]]*\]", re.IGNORECASE)
+
+
+def _get_active_viral_sources() -> Tuple[str, ...]:
+    """
+    【保留过滤原因说明】单帖娱乐搬运受同源互斥限制（source=S 不可发往同平台 S）；
+    仅保留至少存在一个非同源活跃发布目标（PLATFORM_ACCOUNTS[T] 非空且 T != S）的原帖来源，
+    避免某平台停发时仍白白为该目标平台消耗一阶段粗筛与二阶段洗稿算力。
+    """
+    active_targets = {str(plat).strip().lower() for plat, accs in PLATFORM_ACCOUNTS.items() if accs}
+    if not active_targets:
+        return ()
+    return tuple(
+        src for src in POST_SOURCES
+        if any(tgt != str(src).strip().lower() for tgt in active_targets)
+    )
+
+
+def _get_recent_unconsumed_analysis_keys(article_manager: Any) -> set:
+    """
+    【保留过滤原因说明】单币分析仅面向当前活跃发布平台；若同一 (coin, stance) 在有效发布窗内
+    仍存在未成功发布的当前版本可用稿件（默认取发布窗减 1.5h 的新鲜安全裕度），本轮跳过重复生成，
+    在保持新突发币种 3h 快速响应的同时消除常规币种无效堆库与算力空转。
+    """
+    active_targets = [str(plat).strip().lower() for plat, accs in PLATFORM_ACCOUNTS.items() if accs]
+    if not active_targets:
+        return set()
+    fresh_hours = max(1.0, float(PUBLISH_RULES[ARTICLE_TYPE_ANALYSIS]["hours"]) - 1.5)
+    since_dt = datetime.now(timezone.utc) - timedelta(hours=fresh_hours)
+    recent_ok = (
+        article_manager.find_articles(
+            query={
+                "type": ARTICLE_TYPE_ANALYSIS,
+                "prompt_version": prompt_version,
+                "status": "ok",
+                "created_at": {"$gte": since_dt},
+            },
+            limit=0,
+        )
+        or []
+    )
+    unconsumed = set()
+    for art in recent_ok:
+        coin = str(art.get("topic") or "").strip().upper()
+        stance = str(art.get("stance") or "").strip()
+        if not coin or not stance:
+            continue
+        records = art.get("publish_records") or {}
+        if any((records.get(tgt) or {}).get("status") != "success" for tgt in active_targets):
+            unconsumed.add((coin, stance))
+    return unconsumed
 
 
 def _extract_author_key(post: Dict[str, Any]) -> str:
@@ -241,6 +292,10 @@ def batch_screen_viral_posts(posts: Sequence[Dict[str, Any]], post_manager: Any)
 def screen_viral_posts_once(post_manager: Optional[Any] = None) -> Tuple[int, int, int, int]:
     """单轮娱乐帖高流量一阶段粗筛任务，返回 `(待筛数, 通过数, 淘汰数, 建议休眠秒)`。"""
     started = time.monotonic()
+    active_sources = _get_active_viral_sources()
+    if not active_sources:
+        logger.info("[高流量粗筛/轮询] 当前无跨平台可发目标账号，跳过娱乐粗筛 | 下次扫描: [60s后]")
+        return 0, 0, 0, 60
     if post_manager is None:
         post_manager = UniversalPostManager(gen_db_object())
     lookback_hours = VIRAL_POST_MAX_AGE_HOURS + 2
@@ -252,7 +307,7 @@ def screen_viral_posts_once(post_manager: Optional[Any] = None) -> Tuple[int, in
             extra_query={"publish_time": {"$gte": min_publish_ts}},
         )
         or []
-        for source in POST_SOURCES
+        for source in active_sources
     ]
     posts = [post for batch in source_batches for post in batch]
     if not posts:
@@ -862,10 +917,15 @@ def get_remodeled_viral_post_ids(article_manager: Any, source: Any, post_ids: Se
 def extract_valid_viral_posts(article_manager: Any) -> List[Dict[str, Any]]:
     """筛出通过一阶段粗筛的近 24h 高互动原帖，按热度加权排序并实施同源事件限额冷却（<=2）。"""
     started = time.monotonic()
+    active_sources = _get_active_viral_sources()
+    if not active_sources:
+        logger.info("[高流量/选材] 当前无跨平台可发目标账号，跳过二阶段精改")
+        return []
     post_manager = UniversalPostManager(gen_db_object())
     now = time.time()
     posts = _find_posts_by_sources(
         post_manager,
+        sources=active_sources,
         limit=POST_QUERY_LIMIT,
         extra_query={"publish_time": {"$gte": now - (VIRAL_POST_MAX_AGE_HOURS + 2) * 3600}},
     )
@@ -874,7 +934,7 @@ def extract_valid_viral_posts(article_manager: Any) -> List[Dict[str, Any]]:
     recent_viral_articles = (
         article_manager.find_articles(
             query={
-                "source": {"$in": list(POST_SOURCES)},
+                "source": {"$in": list(active_sources)},
                 "type": ARTICLE_TYPE_VIRAL,
                 "prompt_version": prompt_version,
                 "status": "ok",
@@ -934,7 +994,7 @@ def extract_valid_viral_posts(article_manager: Any) -> List[Dict[str, Any]]:
         candidates.append((post, hot_weight, publish_time))
 
     candidate_ids = [item[0].get("post_id") for item in candidates if item[0].get("post_id") is not None]
-    processed_ids = get_remodeled_viral_post_ids(article_manager, POST_SOURCES, candidate_ids)
+    processed_ids = get_remodeled_viral_post_ids(article_manager, active_sources, candidate_ids)
     unprocessed = [item for item in candidates if str(item[0].get("post_id", "")).strip() not in processed_ids]
     unprocessed.sort(key=lambda item: (item[1], item[2]), reverse=True)
 
@@ -1359,8 +1419,26 @@ def generate_analysis_articles_once() -> List[Dict[str, Any]]:
     """单轮并发生成单币分析文章，返回含 `ok/skip/error` 的记录列表。"""
     started = time.monotonic()
     manager = GeneratedArticleManager(gen_db_object())
+    if not any(PLATFORM_ACCOUNTS.values()):
+        _log("单币分析/轮询", "当前所有发布平台账号均为停发状态，跳过本轮分析生成")
+        return []
+    fresh_unconsumed = _get_recent_unconsumed_analysis_keys(manager)
     grouped = extract_and_group_valid_evidences(manager)
-    groups = [(coin, stance, items) for coin, stances in grouped.items() for stance, items in stances.items()]
+    groups = [
+        (coin, stance, items)
+        for coin, stances in grouped.items()
+        for stance, items in stances.items()
+        if (str(coin).strip().upper(), str(stance).strip()) not in fresh_unconsumed
+    ]
+    if grouped and not groups:
+        _log(
+            "单币分析/节流",
+            "各币种方向均已有未过期未发布新鲜稿，跳过本轮重复生成",
+            扫描币种=len(grouped),
+            已有新鲜组=len(fresh_unconsumed),
+            耗时=f"{time.monotonic() - started:.2f}s",
+        )
+        return []
     tasks = [
         build_article_task(coin, stance, items, manager)
         for coin, stance, items in groups

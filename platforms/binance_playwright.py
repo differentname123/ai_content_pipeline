@@ -22,6 +22,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import expect, sync_playwright
 
 from common.common_utils import resolve_session_dir, setup_logger
+from platforms.binance_captcha import is_captcha_present, solve_binance_captcha
 from platforms.playwright_base import (
     API_WAIT_TIMEOUT_MS,
     RE_ADD_LINK,
@@ -610,6 +611,7 @@ def _submit_comment(
         _inject_sentiment(page, editor_container, sentiment)
 
     _dismiss_overlays(page, aggressive=False, desc="pre-send")
+    _ensure_captcha_solved(page, "提交前")
     send_btn_cands = [
         editor_container.locator("button").filter(has_text=RE_SEND_EXACT).first,
         editor_container.get_by_role("button", name=RE_SEND).first,
@@ -767,8 +769,17 @@ def extract_binance_post_id(post_url):
         return None
 
 
+def _ensure_captcha_solved(page, stage="导航"):
+    """探测 AWS WAF 九宫格验证：出现则调用独立求解模块自动通过；失败抛 ChallengeRequiredError 交上层退避。"""
+    if not is_captcha_present(page):
+        return
+    if not solve_binance_captcha(page, max_attempts=3):
+        raise ChallengeRequiredError(f"[WAF/人机验证] {stage}阶段九宫格验证自动求解未通过，交由上层退避")
+
+
 def _detect_binance_waf_or_challenge(page, response=None):
-    """快速探测币安 HTTP 405 / WAF 人机验证页；严禁尝试绕过，立即返回明确拦截说明。"""
+    """快速探测币安 HTTP 405 / WAF 人机验证页；九宫格验证已由 _ensure_captcha_solved 先行自动求解，
+    走到这里仍被判定为验证页的，说明求解未放行，立即返回明确拦截说明交上层冷却退避。"""
     if response is not None and response.status == 405:
         return "[WAF/人机验证] 广场页面返回 HTTP 405 人机验证拦截，已立即停止等待，交由上层进入冷却"
     try:
@@ -1070,6 +1081,7 @@ def create_binance_post(
         _dismiss_overlays(page, aggressive=False, desc="square-nav")
         report_guard_hits(page, "square-nav")
 
+        _ensure_captcha_solved(page, "导航")
         waf_err = _detect_binance_waf_or_challenge(page, response=response)
         if waf_err:
             raise ChallengeRequiredError(waf_err)
@@ -1082,6 +1094,7 @@ def create_binance_post(
             return auth_err, False, None
 
         check_for_crash(page)
+        _ensure_captcha_solved(page, "导航后")
 
         try:
             editor_container = _locate_post_creator(page)
@@ -1151,6 +1164,7 @@ def comment_on_binance_post(
         _dismiss_overlays(page, aggressive=False, desc="post-nav")
         report_guard_hits(page, "post-nav")
 
+        _ensure_captcha_solved(page, "导航")
         page_err = _verify_page_ready(page, response, post_id)
         if page_err:
             logger.warning(

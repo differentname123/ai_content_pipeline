@@ -279,10 +279,11 @@ class BinancePlatform:
     def score_candidate_form(self, article_type: str, img_cnt: int, clean_len: int) -> float:
         """
         【保留过滤/加权原因说明】币安广场形态与篇幅实证分布加权（仅作用于发布选优阶段，解耦于内容生成）：
-        - 基于 30,000 条非蓝 V 原帖与自有账号实发统计：`>=2` 图从极短（<30 字）到 259 字均显著高于单图；
-          单图真正低谷位于不短不长的 `50~99` 字半截区间（中位曝光 77 / 自身号 91），而 `<50` 字单图神梗不预惩罚、交由总编结合画面视觉冲击裁判；
-          超过 `260` 字后曝光开始回落，予以温和衰减。
-        - 分析帖保持 `>=2` 图主力实锤加分、`140~255` 字饱满区间加分及超长 `>260` 字温和衰减。
+        - 娱乐帖（1125-2 实证 41 篇成熟帖验证）：`>=2` 图稳定占优（中位 532+，3+ 图达 791.5），
+          单图 `50~99` 字半截区间低谷予温和扣分（`-0.5`），`>260` 字温和衰减（`-0.5`）。
+        - 分析帖（1125-2 实证 31 篇成熟帖验证并纠偏）：`2` 图精选（中位 490.5 / 均值 890.1）显著优于
+          `3+` 图大杂烩（中位 224.5 / 均值 310.0），故仅 `2` 图给主力加权 `+0.8`、`3+` 图降至 `+0.1`；
+          篇幅甜区上移至 `180~420` 字（`>=260` 字中位 390 明显优于 `<260` 字中位 273），仅超长 `>480` 字衰减。
         """
         if article_type == ARTICLE_TYPE_VIRAL:
             if clean_len > 260:
@@ -292,11 +293,13 @@ class BinancePlatform:
             return -0.5 if 50 <= clean_len < 100 else 0.0
         if article_type == ARTICLE_TYPE_ANALYSIS:
             bonus = 0.0
-            if img_cnt >= 2:
+            if img_cnt == 2:
                 bonus += 0.8
-            if 140 <= clean_len <= 255:
+            elif img_cnt >= 3:
+                bonus += 0.1
+            if 180 <= clean_len <= 420:
                 bonus += 0.3
-            elif clean_len > 260:
+            elif clean_len > 480:
                 bonus -= 0.5
             return bonus
         return 0.0
@@ -304,17 +307,19 @@ class BinancePlatform:
     def score_candidate(self, article_type: str, text: str, img_cnt: int) -> Tuple[float, Dict[str, Any]]:
         """
         【同语义单一真源】币安广场候选综合适配评分：
-        集中承载形态甜区、尾问号降权与移动端版式呼吸感评估，使上游生成层保持平台中立。
+        集中承载形态甜区与移动端版式呼吸感评估，使上游生成层保持平台中立。
         """
         layout = _inspect_text_layout(text)
         clean_len = layout["clean_len"]
         form_score = float(self.score_candidate_form(article_type, img_cnt, clean_len))
         notes: List[str] = []
 
-        if clean_len > 400:
+        if article_type != ARTICLE_TYPE_ANALYSIS and clean_len > 400:
             form_score -= 0.5
             notes.append(f"偏长({clean_len}字>400，曝光衰减)")
-        elif clean_len > 260:
+        elif article_type == ARTICLE_TYPE_ANALYSIS and clean_len > 480:
+            notes.append(f"分析过长({clean_len}字>480)")
+        elif article_type == ARTICLE_TYPE_VIRAL and clean_len > 260:
             notes.append(f"超出260字甜区({clean_len}字)")
 
         if article_type == ARTICLE_TYPE_ANALYSIS and 0 < clean_len < 110:
@@ -323,18 +328,19 @@ class BinancePlatform:
         elif article_type == ARTICLE_TYPE_VIRAL and img_cnt <= 1 and 50 <= clean_len < 100:
             notes.append("单图半截区间(50~99字)")
 
-        if img_cnt >= 2:
+        if article_type == ARTICLE_TYPE_ANALYSIS and img_cnt == 2:
+            notes.append("分析双图精选(2图)")
+        elif img_cnt >= 2:
             notes.append(f"多图加权({img_cnt}图)")
 
-        question_score = -0.4 if layout["trailing_question"] else 0.0
-        if layout["trailing_question"]:
-            notes.append("尾句带问号(降权)")
+        # 1125-2 实证：当前最大流量短板为评论率偏低（11.1% vs 大盘 20.3%），且尾问号未见风控降权，取消机械扣分
+        question_score = 0.0
 
         readability_score = 0.0
-        if clean_len >= 130 and layout["max_para_len"] >= 130:
+        if clean_len >= 130 and layout["max_para_len"] >= 200:
             readability_score = -0.4
             notes.append(f"单段过密文字墙(最长段{layout['max_para_len']}字)")
-        elif clean_len >= 130 and layout["para_count"] >= 2 and layout["max_para_len"] <= 115:
+        elif clean_len >= 130 and layout["para_count"] >= 2 and layout["max_para_len"] <= 160:
             readability_score = 0.2
             notes.append("分段呼吸感佳")
         elif clean_len < 75 and layout["para_count"] > 1:

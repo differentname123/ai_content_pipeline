@@ -22,7 +22,7 @@ from common.common_utils import (
 # 1. 提示词版本与模板配置
 # ==============================================================================
 prompt_version = "1125-2"
-SELECTION_PROMPT_VERSION = "20261125-v9_platform_scorer_decoupled"
+SELECTION_PROMPT_VERSION = "20261130-v10_empirical_1125_align"
 
 PRE_SCREEN_PROMPT_NAME = "内容生成方案_分析类MLU初筛.txt"
 MLU_EXTRACT_PROMPT_NAME = "内容生成方案_分析类MLU提取.txt"
