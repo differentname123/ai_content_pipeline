@@ -1786,6 +1786,99 @@ class TestWebServer(unittest.TestCase):
                 gate.set()
                 manager._executor.shutdown(wait=True)
 
+    def test_ops_stats_collects_ledger_funnel_failures_and_filters_testclient(self):
+        from datetime import datetime
+        from google_login.key_store import TZ_CN
+        from google_login.ops_stats import collect_ops_stats, format_ops_report
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            db_path = tmp_dir / "missing_audit.db"
+            audit_log = tmp_dir / "audit.log"
+            shot_dir = tmp_dir / "shots"
+            shot_dir.mkdir(parents=True, exist_ok=True)
+
+            # 1. 数据库尚不存在时应安全返回零值报表且不自动创建空库
+            empty_report = collect_ops_stats(
+                db_path=db_path,
+                audit_log_path=audit_log,
+                screenshot_dir=shot_dir,
+            )
+            self.assertFalse(empty_report["db_exists"])
+            self.assertFalse(db_path.exists())
+            self.assertIn("尚未检测到审计数据库", format_ops_report(empty_report))
+
+            # 2. 构造真实台账数据（成功、人机后成功、密码错失败带截图、主动取消）与审计拒码日志
+            store = KeyStore(db_path)
+            store.create_keys(count=0, max_attempts=3, custom_keys=["GV-STAT-1", "GV-STAT-2", "GV-STAT-3"])
+
+            store.acquire_for_task("GV-STAT-1", "ok1@gmail.com", "t-ok-1", client_ip="114.114.114.114")
+            store.append_event("t-ok-1", "need_captcha", "请点击验证")
+            store.finish_task("GV-STAT-1", "t-ok-1", success=True, message="验证通过")
+
+            shot_file = shot_dir / "fail_pw.png"
+            shot_file.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 64)
+            store.acquire_for_task("GV-STAT-2", "bad@gmail.com", "t-fail-1", client_ip="223.5.5.5")
+            store.append_event("t-fail-1", "need_phone", "请输入手机号")
+            store.finish_task(
+                "GV-STAT-2",
+                "t-fail-1",
+                success=False,
+                message="账号密码错误，请核对后重试",
+                screenshot_path=str(shot_file),
+            )
+
+            store.acquire_for_task("GV-STAT-3", "can@gmail.com", "t-cancel-1", client_ip="223.5.5.5")
+            store.finish_task(
+                "GV-STAT-3",
+                "t-cancel-1",
+                success=False,
+                message="排队期间已取消，未消耗本次次数",
+                error_tag="cancelled",
+                refund_attempt=True,
+            )
+
+            today_str = datetime.now(tz=TZ_CN).date().isoformat()
+            audit_log.write_text(
+                "\n".join(
+                    [
+                        f"{today_str} 10:00:01,000 | WARNING | [Audit/拒绝] 无效密钥尝试 | ip=testclient | email=unit@gmail.com",
+                        f"{today_str} 10:00:02,000 | WARNING | [Audit/拒绝] 无效密钥尝试 | ip=1.2.3.4 | email=bad@gmail.com",
+                        f"{today_str} 10:00:03,000 | WARNING | [Audit/拒绝] 跨账号使用密钥 | key=GV-STAT-1 | 已绑=a | 尝试=b | ip=1.2.3.4",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            report = collect_ops_stats(
+                db_path=db_path,
+                audit_log_path=audit_log,
+                screenshot_dir=shot_dir,
+                days=7,
+                recent_limit=5,
+            )
+            self.assertTrue(report["db_exists"])
+            self.assertEqual(report["keys"]["total"], 3)
+            self.assertEqual(report["keys"]["usable"], 2)  # GV-STAT-2 (retryable) + GV-STAT-3 (unused after refund)
+            self.assertEqual(report["tasks"]["all"]["total"], 3)
+            self.assertEqual(report["tasks"]["all"]["success"], 1)
+            self.assertEqual(report["tasks"]["all"]["failed"], 1)
+            self.assertEqual(report["tasks"]["all"]["cancelled"], 1)
+            self.assertEqual(report["tasks"]["all"]["success_rate_pct"], 50.0)
+            self.assertEqual(report["funnel"]["reached_captcha"], 1)
+            self.assertEqual(report["funnel"]["captcha_success"], 1)
+            self.assertEqual(report["funnel"]["reached_phone"], 1)
+            self.assertEqual(report["funnel"]["phone_success"], 0)
+            self.assertEqual(report["security"]["today_invalid_key_hits"], 1)  # 已排除 ip=testclient
+            self.assertEqual(report["security"]["today_cross_account_hits"], 1)
+            self.assertEqual(report["storage"]["screenshot_count"], 1)
+
+            text = format_ops_report(report)
+            self.assertIn("Google 账号验证运营统计总览", text)
+            self.assertIn("账号密码错误", text)
+            self.assertIn("1.2.3.4(1次)", text)
+
 
 if __name__ == "__main__":
     unittest.main()
