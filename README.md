@@ -75,11 +75,11 @@ ai_content_pipeline/
 │   ├── comment_publisher.py          # 【生产守护进程 4】主号神评消费、防爆楼（<=15 评 / >=75 分）与免登指标回流
 │   └── auto_follower.py              # 极简高内聚自动互关脚本（`x_user_profiles` 首页+评论+蓝V粉丝圈评分 + `x_follow_records` 分账号关注）
 │
-├── google_login/                     # 【独立工具模块】Google 账号安全登录（Patchright + 本机有头 Chrome + 2FA TOTP + Web 白名单交互服务）
+├── google_login/                     # 【独立工具模块】Google 安全核验通道（高信誉环境过风险 / 2FA TOTP / Web 白名单交互）
 │   ├── totp.py                       # 纯标准库 RFC 6238 6位动态验证码生成
-│   ├── login.py                      # 登录主流程、分账号目录留存与白名单交互控制器
+│   ├── login.py                      # 自动化核验流程、分账号目录留存与白名单交互控制器
 │   ├── web_server.py                 # FastAPI Web 服务（访问密钥校验、白名单画面/手机/验证码转发）
-│   └── static/index.html             # 前端页面（提交表单、免责提示、白名单状态交互）
+│   └── static/index.html             # 精简前端页面（过验证提交、免责提示、白名单交互）
 │
 ├── prompt/                           # 当前活跃的 20 个生产/多阶段提示词模板（含 `pipeline_v2/` 8 个与 `x_growth/` 2 个）
 └── tests/                            # 确定性离线单元测试套件（零真实网络/数据库/浏览器副作用）

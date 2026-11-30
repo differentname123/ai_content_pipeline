@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-Google 账号安全登录 Web 服务 (`google_login/web_server.py`)。
+Google 安全核验通道 Web 服务 (`google_login/web_server.py`)。
 
-白名单展示策略由后端严格强制执行：
-- 默认仅返回文字进度；
-- 仅 `need_captcha` 才开放实时画面帧与点击转发；
-- `need_phone` / `need_sms_code` 仅要求前端输入手机号或短信验证码，不暴露浏览器画面；
-- 失败时返回中文错误原因与对应问题 PNG 截图。
+白名单展示策略由后端严格强制执行（不暴露底层实现与本地目录）：
+- 默认仅返回简短文字进度；
+- 仅 `need_captcha` 才开放实时验证画面与点击转发；
+- `need_phone` / `need_sms_code` 仅要求前端输入手机号或短信验证码，不暴露页面画面；
+- 失败时返回中文原因与问题现场 PNG 截图。
 """
 from pathlib import Path
 import socket
@@ -96,6 +96,7 @@ class LoginTaskManager:
 
         profile_dir = get_account_profile_dir(clean_email, self.profile_base_dir)
         controller = LoginInteractionController(clean_email, profile_dir=profile_dir)
+        controller.set_state("queued", "核验请求已受理，正在分配高信誉通道...")
         task_id = uuid.uuid4().hex
 
         with self._lock:
@@ -130,7 +131,7 @@ class LoginTaskManager:
 
 def create_app(task_manager: Optional[LoginTaskManager] = None) -> FastAPI:
     manager = task_manager or LoginTaskManager()
-    fastapi_app = FastAPI(title="Google 账号安全登录服务", version="1.0.0")
+    fastapi_app = FastAPI(title="Google 安全核验通道", version="1.0.0")
 
     @fastapi_app.get("/", response_class=HTMLResponse)
     def index() -> HTMLResponse:

@@ -73,6 +73,26 @@ _SMS_SUBMIT_RE = re.compile(
 _PHONE_SELECTORS = ("input#phoneNumberId", 'input[name="phoneNumber"]', 'input[autocomplete="tel"]')
 _SMS_CODE_SELECTORS = ("input#idvPin", 'input[name="idvPin"]', 'input[name="Pin"]', "input#code")
 _INTERSTITIAL_HINTS = ("passkeyenrollment", "/interstitials", "gds.google.com/web/chip", "speedbump")
+_CN_OPTION_RE = re.compile(r"(\+86|中国|China)", re.IGNORECASE)
+_PHONE_RETRYABLE_HINTS = (
+    "次数过多",
+    "换个电话号码",
+    "换一个",
+    "无法用于",
+    "已被使用",
+    "不可用",
+    "格式",
+    "无效",
+    "too many",
+    "different phone",
+    "different number",
+    "cannot be used",
+    "can't be used",
+    "already in use",
+    "invalid",
+)
+_GENERIC_NOTICE_PREFIXES = ("验证身份", "verify it's you", "verify it’s you")
+_MAX_PHONE_ATTEMPTS = 5
 
 
 @dataclass
@@ -158,10 +178,8 @@ class LoginInteractionController:
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:
             return {
-                "email": self.email,
                 "state": self.state,
                 "message": self.message,
-                "profile_dir": self.profile_dir,
                 "has_live_frame": bool(self.state == "need_captcha" and self.live_frame_bytes),
                 "has_screenshot": bool(self.state == "failed" and self.screenshot_path),
             }
@@ -362,18 +380,32 @@ def _body_text(page: Any) -> str:
 
 
 def _extract_google_error_text(page: Any) -> str:
-    """读取页面内联错误提示（用于反馈手机号/短信验证码失败具体原因）。"""
-    for sel in ('[aria-live="assertive"]', '[role="alert"]', ".o6cuMc", ".Ekjuhf", '[jsname="B34EJ"]'):
+    """读取页面字段级内联错误提示（避开左侧“验证身份”说明文案）。"""
+    for sel in (".Ekjuhf", ".o6cuMc", '[jsname="B34EJ"]', '[id$="-error"]', '[role="alert"]', '[aria-live="assertive"]'):
         try:
             nodes = page.locator(sel)
             for idx in range(min(nodes.count(), 4)):
                 item = nodes.nth(idx)
                 if item.is_visible(timeout=150):
                     txt = re.sub(r"\s+", " ", str(item.inner_text(timeout=500) or "")).strip()
-                    if txt:
-                        return txt[:150]
+                    if not txt:
+                        continue
+                    low_txt = txt.lower()
+                    if low_txt.startswith(_GENERIC_NOTICE_PREFIXES) and not any(h in low_txt for h in _PHONE_RETRYABLE_HINTS):
+                        continue
+                    return txt[:150]
         except Exception:
             continue
+
+    low_body = _body_text(page).lower()
+    for phrase in (
+        "此号码用于验证的次数过多。请换个电话号码",
+        "此电话号码无法用于进行验证",
+        "this phone number has already been used too many times",
+        "this phone number cannot be used for verification",
+    ):
+        if phrase in low_body:
+            return phrase
     return ""
 
 
@@ -436,16 +468,16 @@ def _detect_blocker(page: Any) -> Optional[Tuple[str, str]]:
     if "/signin/rejected" in low_url or any(
         h in low_body for h in ("this browser or app may not be secure", "couldn't sign you in", "此浏览器或应用可能不安全", "无法让您登录")
     ):
-        return "browser_rejected", "浏览器被 Google 安全拦截（提示此浏览器或应用可能不安全）"
+        return "browser_rejected", "当前通道触发风控拦截，请更换环境或稍后重试"
 
     if "/disabled" in low_url or any(h in low_body for h in ("your account has been disabled", "account disabled", "账号已停用", "您的账号已被停用")):
-        return "account_disabled", "该 Google 账号已被停用"
+        return "account_disabled", "该 Google 账号已被停用（账号本身异常，按规则不予退款）"
 
     if any(h in low_body for h in ("couldn't find your google account", "找不到您的 google 账号", "找不到您的google账号")):
-        return "account_not_found", "找不到该 Google 账号"
+        return "account_not_found", "未找到该 Google 账号，请核对邮箱"
 
     if any(h in low_body for h in ("wrong password", "密码错误", "密码有误")):
-        return "wrong_password", "密码错误，Google 拒绝登录"
+        return "wrong_password", "账号密码错误，核验无法继续"
 
     totp_loc = _first_visible(page, ("input#totpPin", 'input[name="totpPin"]'))
     if "/challenge/totp" in low_url or totp_loc is not None:
@@ -549,14 +581,14 @@ def _interact_captcha(
     """白名单 1：向前端推送人机验证画面并中继用户点击，直到脱离人机验证页。"""
     controller.set_state(
         "need_captcha",
-        "检测到 Google 人机验证，请直接点击下方画面完成验证（含“下一步”按钮），进入密码页后将自动继续登录",
+        "请轻触下方验证区域完成安全确认，系统将在确认后自动续跑",
     )
     deadline = time.monotonic() + timeout_sec
 
     while time.monotonic() < deadline:
         if controller.is_cancelled():
             controller.set_state("running", "任务已取消")
-            return "cancelled", "用户取消了登录任务"
+            return "cancelled", "核验任务已取消"
 
         while True:
             try:
@@ -576,24 +608,24 @@ def _interact_captcha(
             pass
 
         if _is_logged_in(page, context, email):
-            controller.set_state("running", "人机验证已通过，正在确认登录状态...")
+            controller.set_state("running", "安全确认已通过，正在确认最终结果...")
             return None
 
         if _first_visible(
             page,
             ('input[name="Passwd"]', 'input[type="password"]', "input#totpPin", 'input[name="totpPin"]', '[data-challengetype="6"]'),
         ):
-            controller.set_state("running", "人机验证已通过，正在继续自动登录...")
+            controller.set_state("running", "安全确认已通过，正在继续后续核验...")
             return None
 
         blocker = _detect_blocker(page)
         if blocker is not None:
             b_tag, _ = blocker
             if b_tag == "phone_verify":
-                controller.set_state("running", "人机验证已通过，正在转入手机验证...")
+                controller.set_state("running", "安全确认已通过，正在转入手机核验...")
                 return blocker
             if b_tag != "captcha":
-                controller.set_state("running", "检测到页面状态变化...")
+                controller.set_state("running", "正在处理核验响应...")
                 return blocker
 
         _human_pause(280, 380, page=page)
@@ -615,6 +647,113 @@ def _wait_user_input(controller: LoginInteractionController, expected_kind: str,
     return None
 
 
+def normalize_phone_number(raw_phone: str) -> Tuple[str, bool]:
+    """
+    规范化手机号并默认补全中国区号 `+86`。
+    返回 `(规范化国际格式手机号, 是否为中国号码)`。
+    """
+    cleaned = re.sub(r"[\s\-()]+", "", str(raw_phone or "").strip())
+    if not cleaned:
+        raise ValueError("手机号不能为空")
+
+    if cleaned.startswith("+"):
+        digits = re.sub(r"\D+", "", cleaned[1:])
+        if not digits:
+            raise ValueError("手机号格式无效")
+        return f"+{digits}", digits.startswith("86")
+
+    if cleaned.startswith("00") and len(cleaned) > 2:
+        digits = re.sub(r"\D+", "", cleaned[2:])
+        if not digits:
+            raise ValueError("手机号格式无效")
+        return f"+{digits}", digits.startswith("86")
+
+    digits = re.sub(r"\D+", "", cleaned)
+    if not digits:
+        raise ValueError("手机号格式无效")
+    if len(digits) == 13 and digits.startswith("861"):
+        return f"+{digits}", True
+    return f"+86{digits}", True
+
+
+def _select_china_country(page: Any) -> None:
+    """若页面存在国家/地区选择框且当前非中国(+86)，优先切换为中国(+86)。"""
+    # 1. 原生 <select> 下拉框（经典 Google 验证页）
+    for sel in ("select#countryList", 'select[name="country"]', 'select[aria-label*="国家"]', 'select[aria-label*="Country"]', "select"):
+        try:
+            loc = page.locator(sel).first
+            if loc.count() == 0 or not loc.is_visible(timeout=200):
+                continue
+            eval_fn = getattr(loc, "evaluate", None)
+            if callable(eval_fn):
+                cn_val = eval_fn(
+                    """(s) => {
+                        const opts = Array.from(s.options || []);
+                        const match = opts.find(o => o.value === 'CN' || /\\+86|中国|China/i.test(o.text || ''));
+                        return match ? match.value : '';
+                    }"""
+                )
+                if cn_val:
+                    loc.select_option(value=str(cn_val))
+                    _human_pause(250, 450, page=page)
+                    return
+        except Exception:
+            continue
+
+    # 2. Material 自定义下拉框（新版 Google 手机验证页）
+    trigger = _first_visible(
+        page,
+        (
+            '[aria-label*="国家"]',
+            '[aria-label*="Country"]',
+            '[aria-label*="country"]',
+            'div#countryList[role="listbox"]',
+            'div[role="listbox"]',
+            '[role="combobox"]',
+        ),
+        timeout_ms=200,
+    )
+    if trigger is None:
+        return
+    try:
+        cur_txt = f"{trigger.get_attribute('aria-label') or ''} {trigger.inner_text(timeout=300) or ''}"
+        if _CN_OPTION_RE.search(cur_txt):
+            return
+        _human_click(page, trigger)
+        _human_pause(300, 500, page=page)
+
+        for opt_sel in ('[role="option"][data-value="CN"]', '[data-country-code="CN"]', 'li[data-value="CN"]'):
+            opt = _first_visible(page, (opt_sel,), timeout_ms=400)
+            if opt is not None:
+                _human_click(page, opt)
+                _human_pause(250, 450, page=page)
+                return
+
+        opts = page.locator('[role="option"], li[role="menuitem"], [data-value]').filter(has_text=_CN_OPTION_RE)
+        for idx in range(min(opts.count(), 5)):
+            cand = opts.nth(idx)
+            if cand.is_visible(timeout=300):
+                _human_click(page, cand)
+                _human_pause(250, 450, page=page)
+                return
+
+        try:
+            page.keyboard.press("Escape")
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+def _format_phone_retry_prompt(err_txt: str) -> str:
+    low = str(err_txt or "").lower()
+    if any(k in low for k in ("次数过多", "too many", "already been used")):
+        return "该手机号用于验证次数过多，请换一个新手机号重试（默认 +86，直接填 11 位即可）"
+    if err_txt:
+        return f"{err_txt} — 请换一个新手机号重试（默认 +86，直接填 11 位即可）"
+    return "该手机号无法通过验证，请换一个新手机号重试（默认 +86，直接填 11 位即可）"
+
+
 def _interact_phone_binding(
     page: Any,
     context: Any,
@@ -622,71 +761,100 @@ def _interact_phone_binding(
     controller: LoginInteractionController,
     timeout_sec: float = 300.0,
 ) -> Optional[Tuple[str, str]]:
-    """白名单 2 & 3：不暴露浏览器画面，仅让用户依次输入手机号和短信验证码；异常时截图反馈。"""
+    """白名单 2 & 3：不暴露浏览器画面，支持被拒手机号直接换号重试，通过后输入短信验证码。"""
     if _detect_sms_code_input(page) is None:
-        phone_loc = _first_visible(page, _PHONE_SELECTORS, timeout_ms=3000)
-        if phone_loc is None:
-            return "phone_input_missing", "Google 要求手机号或身份验证，但页面未出现手机号输入框，请查看截图"
-
-        controller.set_state(
-            "need_phone",
-            "Google 要求绑定或验证手机号，请输入手机号码（建议带国家区号，例如 +8613800138000）",
-        )
-        phone_number = _wait_user_input(controller, "phone", timeout_sec)
-        if not phone_number:
-            return "phone_timeout", "等待用户输入手机号超时或任务已取消"
-
-        controller.set_state("running", "正在向 Google 提交手机号，请稍候...")
-        _human_type(page, phone_loc, phone_number)
-        _human_pause(350, 650, page=page)
-
-        next_btn = _first_visible(page, ("#idvanyphonecollectNext button", "#idvanyphonecollectNext"))
-        if next_btn is not None:
-            _human_click(page, next_btn)
-        else:
-            btn = _visible_button(page, _PHONE_SUBMIT_RE)
-            if btn is not None:
-                _human_click(page, btn)
-            else:
-                try:
-                    phone_loc.press("Enter", timeout=3000)
-                except Exception:
-                    page.keyboard.press("Enter")
-
-        wait_sms_deadline = time.monotonic() + 12.0
+        prompt_msg = "当前风控节点需要核验或绑定手机号，默认使用中国区号 +86（直接填 11 位手机号即可；其他国家请以 +区号 开头）"
         entered_sms = False
-        while time.monotonic() < wait_sms_deadline:
-            if _is_logged_in(page, context, email):
-                return None
-            if _first_visible(page, ('input[name="Passwd"]', 'input[type="password"]', "input#totpPin", 'input[name="totpPin"]')):
-                return None
-            if _detect_sms_code_input(page) is not None:
-                entered_sms = True
+
+        for attempt in range(1, _MAX_PHONE_ATTEMPTS + 1):
+            phone_loc = _first_visible(page, _PHONE_SELECTORS, timeout_ms=3000)
+            if phone_loc is None:
+                return "phone_input_missing", "当前节点触发手机或身份验证，请查看现场截图"
+
+            controller.set_state("need_phone", prompt_msg)
+            raw_phone = _wait_user_input(controller, "phone", timeout_sec)
+            if not raw_phone:
+                return "phone_timeout", "等待输入手机号超时或已取消"
+
+            try:
+                phone_number, is_china = normalize_phone_number(raw_phone)
+            except ValueError as exc:
+                prompt_msg = f"{exc}，请重新输入手机号（默认 +86，直接填 11 位数字即可）"
+                continue
+
+            controller.set_state("running", "正在提交手机号并触发验证短信，请稍候...")
+            if is_china:
+                _select_china_country(page)
+                phone_loc = _first_visible(page, _PHONE_SELECTORS, timeout_ms=2000) or phone_loc
+            _human_type(page, phone_loc, phone_number)
+            _human_pause(350, 650, page=page)
+
+            next_btn = _first_visible(page, ("#idvanyphonecollectNext button", "#idvanyphonecollectNext"))
+            if next_btn is not None:
+                _human_click(page, next_btn)
+            else:
+                btn = _visible_button(page, _PHONE_SUBMIT_RE)
+                if btn is not None:
+                    _human_click(page, btn)
+                else:
+                    try:
+                        phone_loc.press("Enter", timeout=3000)
+                    except Exception:
+                        page.keyboard.press("Enter")
+
+            wait_sms_deadline = time.monotonic() + 12.0
+            err_txt = ""
+            while time.monotonic() < wait_sms_deadline:
+                if _is_logged_in(page, context, email):
+                    return None
+                if _first_visible(page, ('input[name="Passwd"]', 'input[type="password"]', "input#totpPin", 'input[name="totpPin"]')):
+                    return None
+                if _detect_sms_code_input(page) is not None:
+                    entered_sms = True
+                    break
+                blocker = _detect_blocker(page)
+                if blocker is not None and blocker[0] == "captcha":
+                    return blocker
+                if time.monotonic() > wait_sms_deadline - 10.2:
+                    err_txt = _extract_google_error_text(page)
+                    if err_txt:
+                        break
+                _human_pause(350, 500, page=page)
+
+            if entered_sms:
                 break
-            blocker = _detect_blocker(page)
-            if blocker is not None and blocker[0] == "captcha":
-                return blocker
-            if time.monotonic() > wait_sms_deadline - 10.2:
+
+            if not err_txt:
                 err_txt = _extract_google_error_text(page)
-                if err_txt:
-                    return "phone_submit_failed", f"手机号提交失败：{err_txt}"
-            _human_pause(350, 500, page=page)
+
+            can_retry_phone = (
+                attempt < _MAX_PHONE_ATTEMPTS
+                and _first_visible(page, _PHONE_SELECTORS, timeout_ms=400) is not None
+                and (not err_txt or any(h in err_txt.lower() for h in _PHONE_RETRYABLE_HINTS))
+            )
+            if can_retry_phone:
+                prompt_msg = _format_phone_retry_prompt(err_txt)
+                logger.warning(
+                    f"[GoogleLogin] 手机号不可用，回退等待换号 ({attempt}/{_MAX_PHONE_ATTEMPTS}) | email={email} | 提示={err_txt}"
+                )
+                continue
+
+            return "phone_submit_failed", f"手机号提交失败：{err_txt or 'Google 拒绝了该手机号或未进入验证码页面，请查看截图'}"
 
         if not entered_sms:
-            err_txt = _extract_google_error_text(page)
-            return "phone_submit_failed", f"手机号提交失败：{err_txt or 'Google 拒绝了该手机号或未进入验证码页面，请查看截图'}"
+            return "phone_submit_failed", "多次更换手机号仍未通过验证，请查看现场截图"
 
     # 白名单 3：手机号正常通过后，仅让用户输入短信验证码
     sms_loc = _detect_sms_code_input(page)
     if sms_loc is None:
         return "sms_input_missing", "未检测到短信验证码输入框，请查看截图"
 
-    controller.set_state("need_sms_code", "手机号提交正常，请输入手机收到的短信验证码")
+    controller.set_state("need_sms_code", "验证短信已触发，请输入收到的短信验证码")
     sms_code = _wait_user_input(controller, "sms_code", timeout_sec)
     if not sms_code:
-        return "sms_timeout", "等待用户输入短信验证码超时或任务已取消"
+        return "sms_timeout", "等待输入短信验证码超时或已取消"
 
-    controller.set_state("running", "正在向 Google 提交短信验证码，请稍候...")
+    controller.set_state("running", "正在提交短信验证码并完成核验...")
     _human_type(page, sms_loc, sms_code)
     _human_pause(350, 650, page=page)
 
@@ -762,7 +930,8 @@ def _step_enter_email(page: Any, context: Any, email: str) -> Optional[Tuple[str
     if status == "blocked":
         return payload
     if status != "ready":
-        return "email_timeout", f"未出现邮箱输入框，当前页面：{page.url}"
+        logger.warning(f"[GoogleLogin] email_timeout | url={page.url}")
+        return "email_timeout", "核验初始化超时，未检测到有效响应，请查看现场截图"
 
     if _first_visible(page, ('input[name="Passwd"]', 'input[type="password"]')):
         return None
@@ -782,7 +951,8 @@ def _step_enter_email(page: Any, context: Any, email: str) -> Optional[Tuple[str
     if next_status == "blocked":
         return next_payload
     if next_status == "timeout":
-        return "after_email_timeout", f"提交邮箱后页面未跳转到下一步，当前页面：{page.url}"
+        logger.warning(f"[GoogleLogin] after_email_timeout | url={page.url}")
+        return "after_email_timeout", "账号信息核验超时，请查看现场截图"
     return None
 
 
@@ -803,7 +973,8 @@ def _step_enter_password(page: Any, context: Any, email: str, password: str) -> 
     if status == "blocked":
         return payload
     if status != "ready":
-        return "password_timeout", f"未出现密码输入框，当前页面：{page.url}"
+        logger.warning(f"[GoogleLogin] password_timeout | url={page.url}")
+        return "password_timeout", "密码校验节点超时，请查看现场截图"
 
     logger.info(f"[GoogleLogin] 正在输入密码: {email}")
     _human_type(page, payload, password)
@@ -906,7 +1077,8 @@ def _step_confirm_logged_in(page: Any, context: Any, email: str, timeout_sec: fl
 
         _human_pause(500, 900, page=page)
 
-    return "confirm_timeout", f"未能在 {int(timeout_sec)} 秒内确认登录成功，当前页面：{page.url}"
+    logger.warning(f"[GoogleLogin] confirm_timeout | url={page.url}")
+    return "confirm_timeout", "核验结果确认超时，请查看现场截图"
 
 
 def login_google_account(
@@ -920,7 +1092,7 @@ def login_google_account(
     controller: Optional[LoginInteractionController] = None,
 ) -> GoogleLoginResult:
     """
-    使用安全真实浏览器登录指定 Google 账号并留存到该账号的独立目录。
+    使用安全真实浏览器完成指定 Google 账号安全核验并留存到该账号的独立目录。
 
     :param email: Google 邮箱
     :param password: 登录密码
@@ -937,28 +1109,28 @@ def login_google_account(
         _notify_controller(controller, "failed", msg)
         return GoogleLoginResult(False, msg, "")
     if not clean_password:
-        msg = "登录密码不能为空"
+        msg = "账号密码不能为空"
         _notify_controller(controller, "failed", msg)
         return GoogleLoginResult(False, msg, "")
 
     profile_dir = get_account_profile_dir(clean_email, profile_base_dir)
     if controller is not None:
-        controller.set_state("running", "正在启动安全浏览器...", profile_dir=profile_dir)
-    logger.info(f"[GoogleLogin] 开始检查/登录 | email={clean_email} | dir={profile_dir}")
+        controller.set_state("running", "正在初始化高信誉安全环境...", profile_dir=profile_dir)
+    logger.info(f"[GoogleLogin] 开始核验/登录 | email={clean_email} | dir={profile_dir}")
 
     current_page: Any = None
     try:
         with _open_safe_chrome(profile_dir, proxy) as (context, page):
             current_page = page
-            _notify_controller(controller, "running", "正在打开 Google 账号验证页面...")
+            _notify_controller(controller, "running", "正在建立安全核验连接...")
             page.goto(GOOGLE_VERIFY_URL, wait_until="domcontentloaded", timeout=60000)
             _human_pause(1000, 1600, page=page)
 
             if _is_logged_in(page, context, clean_email):
-                msg = "已处于登录状态，无需重复登录"
-                _notify_controller(controller, "success", msg)
-                logger.info(f"[GoogleLogin] {msg} | email={clean_email}")
-                return GoogleLoginResult(True, msg, profile_dir)
+                local_msg = "已处于登录状态，无需重复登录"
+                _notify_controller(controller, "success", "安全核验已通过，当前账号状态正常")
+                logger.info(f"[GoogleLogin] {local_msg} | email={clean_email}")
+                return GoogleLoginResult(True, local_msg, profile_dir)
 
             if "myaccount.google.com/intro" in str(page.url or "").lower():
                 signin_link = _first_visible(page, ('a[href*="accounts.google.com/ServiceLogin"]',), timeout_ms=800)
@@ -970,15 +1142,15 @@ def login_google_account(
 
             for _ in range(5):
                 if controller is not None and controller.is_cancelled():
-                    _notify_controller(controller, "failed", "任务已取消")
-                    return GoogleLoginResult(False, "任务已取消", profile_dir)
+                    _notify_controller(controller, "failed", "核验任务已取消")
+                    return GoogleLoginResult(False, "核验任务已取消", profile_dir)
 
                 err = None
                 for step_desc, step_fn in (
-                    ("正在填写 Google 邮箱...", lambda: _step_enter_email(page, context, clean_email)),
-                    ("正在填写 Google 密码...", lambda: _step_enter_password(page, context, clean_email, clean_password)),
-                    ("正在处理 2FA 验证...", lambda: _step_enter_totp(page, context, clean_email, totp_secret)),
-                    ("正在确认最终登录状态...", lambda: _step_confirm_logged_in(page, context, clean_email)),
+                    ("正在校验账号基础信息...", lambda: _step_enter_email(page, context, clean_email)),
+                    ("正在执行安全环境核验...", lambda: _step_enter_password(page, context, clean_email, clean_password)),
+                    ("正在核验双重安全凭证...", lambda: _step_enter_totp(page, context, clean_email, totp_secret)),
+                    ("正在确认最终核验结果...", lambda: _step_confirm_logged_in(page, context, clean_email)),
                 ):
                     _notify_controller(controller, "running", step_desc)
                     err = step_fn()
@@ -986,10 +1158,10 @@ def login_google_account(
                         break
 
                 if err is None:
-                    msg = "登录成功，会话已保存到指定目录"
-                    _notify_controller(controller, "success", msg)
-                    logger.info(f"[GoogleLogin] {msg} | email={clean_email} | dir={profile_dir}")
-                    return GoogleLoginResult(True, msg, profile_dir)
+                    local_msg = "登录成功，会话已保存到指定目录"
+                    _notify_controller(controller, "success", "安全核验已通过，已成功解除当前环境风险验证")
+                    logger.info(f"[GoogleLogin] {local_msg} | email={clean_email} | dir={profile_dir}")
+                    return GoogleLoginResult(True, local_msg, profile_dir)
 
                 tag, cn_msg = err
                 if controller is not None:
@@ -1011,7 +1183,7 @@ def login_google_account(
 
                 _human_pause(900, 1200, page=page)
                 shot = _save_screenshot(page, clean_email, tag)
-                logger.error(f"[GoogleLogin] 登录受阻 | email={clean_email} | 原因={cn_msg} | 截图={shot}")
+                logger.error(f"[GoogleLogin] 核验受阻 | email={clean_email} | 原因={cn_msg} | 截图={shot}")
                 if controller is not None:
                     controller.set_state("failed", cn_msg, screenshot_path=shot)
                 elif keep_open_on_captcha and tag in ("captcha", "phone_verify"):
@@ -1023,17 +1195,17 @@ def login_google_account(
                 return GoogleLoginResult(False, cn_msg, profile_dir, shot)
 
             shot = _save_screenshot(page, clean_email, "max_rounds")
-            msg = "多次交互后仍未完成登录，请查看截图"
+            msg = "多次核验后仍未完成，请查看现场截图"
             if controller is not None:
                 controller.set_state("failed", msg, screenshot_path=shot)
             return GoogleLoginResult(False, msg, profile_dir, shot)
     except Exception as exc:
         shot = _save_screenshot(current_page, clean_email, "exception")
-        msg = f"登录过程发生异常：{exc}"
+        logger.exception(f"[GoogleLogin] 核验过程发生异常: {exc} | 截图={shot}")
+        ui_msg = "核验通道出现临时异常，请稍后重试并查看现场截图"
         if controller is not None:
-            controller.set_state("failed", msg, screenshot_path=shot)
-        logger.error(f"[GoogleLogin] {msg} | 截图={shot}")
-        return GoogleLoginResult(False, msg, profile_dir, shot)
+            controller.set_state("failed", ui_msg, screenshot_path=shot)
+        return GoogleLoginResult(False, ui_msg if controller is not None else f"登录过程发生异常：{exc}", profile_dir, shot)
 
 
 if __name__ == "__main__":

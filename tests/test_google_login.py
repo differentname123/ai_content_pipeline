@@ -14,8 +14,10 @@ from google_login.login import (
     GOOGLE_VERIFY_URL,
     LoginInteractionController,
     _detect_blocker,
+    _select_china_country,
     get_account_profile_dir,
     login_google_account,
+    normalize_phone_number,
 )
 from google_login.totp import get_totp_code, normalize_totp_secret
 from google_login.web_server import LoginTaskManager, create_app, get_lan_ipv4_addresses
@@ -246,6 +248,7 @@ class TestGoogleLogin(unittest.TestCase):
         page.url = "https://accounts.google.com/v3/signin/rejected"
         page.body_text = "此浏览器或应用可能不安全"
         self.assertEqual(_detect_blocker(page)[0], "browser_rejected")
+        self.assertNotIn("浏览器", _detect_blocker(page)[1])
 
         page.url = "https://accounts.google.com/v3/signin/challenge/totp"
         page.body_text = "请输入 Authenticator 应用中的 6 位数验证码"
@@ -492,6 +495,42 @@ class TestInteractiveController(unittest.TestCase):
         self.assertEqual(ctrl.snapshot()["state"], "success")
         self.assertEqual(ctrl.get_live_frame(), b"")
 
+    def test_normalize_phone_number_defaults_to_china_86(self):
+        self.assertEqual(normalize_phone_number("13800138000"), ("+8613800138000", True))
+        self.assertEqual(normalize_phone_number("138-0013-8000"), ("+8613800138000", True))
+        self.assertEqual(normalize_phone_number("8613800138000"), ("+8613800138000", True))
+        self.assertEqual(normalize_phone_number("+86 13800138000"), ("+8613800138000", True))
+        self.assertEqual(normalize_phone_number("008613800138000"), ("+8613800138000", True))
+        self.assertEqual(normalize_phone_number("+1 415 555 0100"), ("+14155550100", False))
+
+    def test_select_china_country_switches_native_select(self):
+        ctx = _FakeContext()
+        selected = []
+
+        class _SelectLoc(_FakeLocator):
+            @property
+            def first(self):
+                return self
+
+            def evaluate(self, _expr):
+                return "CN"
+
+            def select_option(self, value=None):
+                selected.append(value)
+
+        class _SelectPage(_FakePage):
+            def locator(self, selector: str):
+                if selector == "select#countryList":
+                    return _SelectLoc(self, selector)
+                return super().locator(selector)
+
+        page = _SelectPage(ctx)
+        page.visible_selectors = {"select#countryList"}
+        with patch("google_login.login._human_pause", return_value=None):
+            _select_china_country(page)
+
+        self.assertEqual(selected, ["CN"])
+
     def test_interactive_phone_then_sms_code_whitelist_without_frames(self):
         ctx = _FakeContext()
 
@@ -527,7 +566,8 @@ class TestInteractiveController(unittest.TestCase):
                 states_seen.append(st)
                 self.assertEqual(ctrl.get_live_frame(), b"")
                 if st == "need_phone" and not sent_phone:
-                    sent_phone = ctrl.push_input("need_phone", "phone", "+8613800138000")
+                    # 模拟仅输入 11 位中国大陆手机号（不写 +86）
+                    sent_phone = ctrl.push_input("need_phone", "phone", "13800138000")
                 elif st == "need_sms_code" and not sent_sms:
                     sent_sms = ctrl.push_input("need_sms_code", "sms_code", "654321")
                 time.sleep(0.02)
@@ -551,6 +591,70 @@ class TestInteractiveController(unittest.TestCase):
         self.assertEqual(page._input_values.get("input#phoneNumberId"), "+8613800138000")
         self.assertEqual(page._input_values.get("input#idvPin"), "654321")
 
+    def test_interactive_phone_used_too_many_times_prompts_switch_phone_and_succeeds(self):
+        ctx = _FakeContext()
+
+        def handler(p: _FakePage, event: str, target):
+            if event == "goto":
+                p.url = "https://accounts.google.com/v3/signin/challenge/iap"
+                p.visible_selectors = {"input#phoneNumberId", "#idvanyphonecollectNext button"}
+            elif event == "click" and "#idvanyphonecollectNext" in target:
+                entered = p._input_values.get("input#phoneNumberId", "")
+                if "15310625037" in entered:
+                    # 模拟左侧 [role="alert"] 有通用标题，同时 .Ekjuhf 显示真实红字提示
+                    p.visible_selectors = {"input#phoneNumberId", "#idvanyphonecollectNext button", '[role="alert"]', ".Ekjuhf"}
+                    p._texts['[role="alert"]'] = "验证身份 您的活动情况与平常略有不同。"
+                    p._texts[".Ekjuhf"] = "此号码用于验证的次数过多。请换个电话号码"
+                else:
+                    p.visible_selectors = {"input#idvPin", "#idvPreregisteredPhoneNext button"}
+                    p._texts.clear()
+            elif event == "click" and "#idvPreregisteredPhoneNext" in target:
+                ctx.cookie_list = self._auth_cookies()
+                p.url = GOOGLE_VERIFY_URL
+                p.visible_selectors = set()
+                p.body_text = "LousteauWeitzel@gmail.com"
+
+        page = _FakePage(ctx, step_handler=handler)
+        ctrl = LoginInteractionController("LousteauWeitzel@gmail.com")
+        seen_prompts = []
+
+        def user_sim():
+            sent_first = False
+            sent_second = False
+            sent_sms = False
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not sent_sms:
+                snap = ctrl.snapshot()
+                st = snap["state"]
+                if st == "need_phone":
+                    msg = snap["message"]
+                    if not seen_prompts or seen_prompts[-1] != msg:
+                        seen_prompts.append(msg)
+                    if not sent_first:
+                        sent_first = ctrl.push_input("need_phone", "phone", "15310625037")
+                    elif not sent_second and "次数过多" in msg:
+                        sent_second = ctrl.push_input("need_phone", "phone", "13900139000")
+                elif st == "need_sms_code" and not sent_sms:
+                    sent_sms = ctrl.push_input("need_sms_code", "sms_code", "888666")
+                time.sleep(0.02)
+
+        t = threading.Thread(target=user_sim, daemon=True)
+        t.start()
+        with tempfile.TemporaryDirectory() as tmp, patch(
+            "google_login.login._open_safe_chrome", side_effect=self._fake_chrome_cm(ctx, page)
+        ), patch("google_login.login._human_pause", side_effect=lambda *a, **k: time.sleep(0.01)):
+            res = login_google_account(
+                "LousteauWeitzel@gmail.com",
+                "ersn5o0kedm",
+                profile_base_dir=tmp,
+                controller=ctrl,
+            )
+            t.join(timeout=2.0)
+
+        self.assertTrue(res.success)
+        self.assertTrue(any("次数过多" in m and "换一个" in m for m in seen_prompts))
+        self.assertEqual(page._input_values.get("input#phoneNumberId"), "+8613900139000")
+
     def test_interactive_phone_rejection_returns_screenshot_and_reason(self):
         ctx = _FakeContext()
 
@@ -559,9 +663,9 @@ class TestInteractiveController(unittest.TestCase):
                 p.url = "https://accounts.google.com/v3/signin/challenge/iap"
                 p.visible_selectors = {"input#phoneNumberId", "#idvanyphonecollectNext button"}
             elif event == "click" and "#idvanyphonecollectNext" in target:
-                p.visible_selectors = {"input#phoneNumberId", '[role="alert"]'}
-                p._texts['[role="alert"]'] = "此电话号码无法用于进行验证"
-                p.body_text = "此电话号码无法用于进行验证"
+                # 模拟不可恢复错误（非“换号可重试”提示）时立即失败截图
+                p.visible_selectors = {".Ekjuhf"}
+                p._texts[".Ekjuhf"] = "当前操作暂不可用"
 
         page = _FakePage(ctx, step_handler=handler)
         ctrl = LoginInteractionController("LousteauWeitzel@gmail.com")
@@ -570,7 +674,7 @@ class TestInteractiveController(unittest.TestCase):
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline:
                 if ctrl.snapshot()["state"] == "need_phone":
-                    ctrl.push_input("need_phone", "phone", "+8613800138000")
+                    ctrl.push_input("need_phone", "phone", "13800138000")
                     return
                 time.sleep(0.02)
 
@@ -591,7 +695,7 @@ class TestInteractiveController(unittest.TestCase):
 
             self.assertFalse(res.success)
             self.assertIn("手机号提交失败", res.message)
-            self.assertIn("此电话号码无法用于进行验证", res.message)
+            self.assertIn("当前操作暂不可用", res.message)
             self.assertTrue(Path(res.screenshot_path).is_file())
 
 
@@ -622,11 +726,14 @@ class TestWebServer(unittest.TestCase):
             manager = LoginTaskManager(profile_base_dir=tmp, task_runner=fake_runner)
             client = TestClient(create_app(manager))
 
-            # 1. 首页包含密钥输入、账号密码2FA与不退款声明
+            # 1. 首页体现过验证服务定位、密钥输入与不退款声明，且不泄露底层浏览器/目录字样
             home = client.get("/")
             self.assertEqual(home.status_code, 200)
             self.assertIn("访问密钥", home.text)
             self.assertIn("恕不退款", home.text)
+            self.assertIn("Google 安全核验通道", home.text)
+            self.assertIn("2912883162", home.text)
+            self.assertNotIn("会话留存目录", home.text)
 
             # 2. 错误密钥拒绝提交
             bad_key = client.post(
@@ -636,7 +743,7 @@ class TestWebServer(unittest.TestCase):
             self.assertEqual(bad_key.status_code, 403)
             self.assertIn("密钥错误", bad_key.json()["detail"])
 
-            # 3. 正确密钥 123 创建任务且默认 running 状态下禁止读取画面/提交点击或手机号
+            # 3. 正确密钥 123 创建任务且默认 running 状态下禁止读取画面/提交点击或手机号，也不返回账号/目录路径
             ok_task = client.post(
                 "/api/tasks",
                 json={"access_key": "123", "email": "a@gmail.com", "password": "secret-pw", "totp_secret": "SECRET2FA"},
@@ -648,6 +755,8 @@ class TestWebServer(unittest.TestCase):
             self.assertEqual(status_resp.status_code, 200)
             self.assertNotIn("secret-pw", status_resp.text)
             self.assertNotIn("SECRET2FA", status_resp.text)
+            self.assertNotIn("profile_dir", status_resp.json())
+            self.assertNotIn("email", status_resp.json())
             self.assertEqual(client.get(f"/api/tasks/{tid}/frame").status_code, 404)
             self.assertEqual(client.post(f"/api/tasks/{tid}/click", json={"nx": 0.5, "ny": 0.5}).status_code, 409)
             self.assertEqual(client.post(f"/api/tasks/{tid}/phone", json={"phone": "123456"}).status_code, 409)
