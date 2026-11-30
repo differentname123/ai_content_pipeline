@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes" />
   <title>Google 账号验证</title>
   <style>
     :root {
@@ -128,12 +128,52 @@
       font-size: 13px;
       font-weight: 700;
       margin-bottom: 2px;
+      color: #b45309;
+    }
+    .hl-danger {
+      color: #b91c1c;
+      font-weight: 700;
+    }
+    .hl-blue {
+      color: #1d4ed8;
+      font-weight: 700;
+    }
+    .hl-amber {
+      color: #b45309;
+      font-weight: 700;
+    }
+    .hl-green {
+      color: #15803d;
+      font-weight: 700;
     }
     .stay-tip {
       margin-top: 8px;
       text-align: center;
       font-size: 12.5px;
-      color: var(--muted);
+      color: #b45309;
+      font-weight: 600;
+    }
+    .stay-alert {
+      margin-top: 12px;
+      padding: 9px 12px;
+      border-radius: 10px;
+      background: #fff7ed;
+      border: 1px solid #fdba74;
+      color: #9a3412;
+      font-size: 12.5px;
+      font-weight: 600;
+      line-height: 1.5;
+    }
+    .action-prompt {
+      margin-top: 8px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: #eff6ff;
+      border: 1px solid #93c5fd;
+      color: #1e3a8a;
+      font-size: 13.5px;
+      font-weight: 600;
+      line-height: 1.55;
     }
     .form-grid {
       display: grid;
@@ -313,8 +353,8 @@
       color: #b91c1c;
     }
     .captcha-action-bar {
-      margin-top: 14px;
-      padding: 10px 13px;
+      margin-top: 10px;
+      padding: 9px 13px;
       border-radius: 12px 12px 0 0;
       background: linear-gradient(135deg, #1d4ed8, #0284c7);
       color: #ffffff;
@@ -326,18 +366,51 @@
       gap: 8px;
       flex-wrap: wrap;
     }
+    .zoom-tip {
+      margin-top: 10px;
+      padding: 8px 12px;
+      border-radius: 10px;
+      background: #fffbeb;
+      border: 1px solid #fcd34d;
+      color: #92400e;
+      font-size: 12.5px;
+      font-weight: 600;
+      line-height: 1.5;
+    }
+    .zoom-controls {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .zoom-btn {
+      border: 1px solid rgba(255, 255, 255, 0.45);
+      background: rgba(255, 255, 255, 0.16);
+      color: #ffffff;
+      border-radius: 7px;
+      padding: 3px 9px;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .zoom-btn.active {
+      background: #ffffff;
+      color: #1d4ed8;
+      border-color: #ffffff;
+    }
     .captcha-stage {
       position: relative;
       margin-top: 0;
       min-height: 220px;
+      max-height: 75vh;
       border: 2px solid #1d4ed8;
       border-top: none;
       border-radius: 0 0 12px 12px;
-      overflow: hidden;
+      overflow: auto;
+      -webkit-overflow-scrolling: touch;
       background: #0f172a;
       cursor: crosshair;
       user-select: none;
-      touch-action: manipulation;
+      touch-action: pan-x pan-y pinch-zoom;
     }
     .captcha-loading {
       position: absolute;
@@ -355,19 +428,26 @@
       z-index: 1;
       display: block;
       width: 100%;
+      max-width: none;
       height: auto;
-      touch-action: manipulation;
+      touch-action: pan-x pan-y pinch-zoom;
       -webkit-user-drag: none;
     }
     .captcha-feedback {
       margin-top: 10px;
-      padding: 8px 11px;
+      padding: 9px 12px;
       border-radius: 8px;
-      background: #ffffff;
-      border: 1px solid #bfdbfe;
+      background: #eff6ff;
+      border: 1px solid #93c5fd;
       color: #1e40af;
       font-size: 12.5px;
       font-weight: 600;
+      transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+    }
+    .captcha-feedback.is-clicked {
+      background: #ecfdf5;
+      border-color: #86efac;
+      color: #166534;
     }
     .queue-hint {
       margin-top: 10px;
@@ -376,6 +456,7 @@
     }
     .click-ripple {
       position: absolute;
+      z-index: 2;
       width: 24px;
       height: 24px;
       margin-left: -12px;
@@ -510,7 +591,7 @@
       <div class="notice-banner">
         <div>
           <span class="notice-title">验证须知</span>
-          账号本身封禁或停用导致的失败恕不退款。提交后请<strong>留在本页勿关闭</strong>，期间可能需要您配合点击验证或输入验证码（单次最长 5 分钟，超时将自动停止）。
+          账号本身封禁或停用导致的失败<span class="hl-danger">恕不退款</span>。提交后请<span class="hl-danger">留在本页勿关闭</span>，期间可能需要您<span class="hl-blue">点击验证</span>或<span class="hl-blue">输入验证码</span>（单次最长 <span class="hl-amber">5 分钟</span>，超时将自动停止）。
         </div>
       </div>
 
@@ -534,7 +615,7 @@
         </div>
         <div style="margin-top:4px;">
           <button id="submit-btn" type="submit" class="btn btn-primary">开始验证</button>
-          <div class="stay-tip">提交后请留在本页，留意后续操作提示</div>
+          <div class="stay-tip">提交后请<span class="hl-danger">留在本页</span>，留意后续<span class="hl-blue">点击或输入提示</span></div>
         </div>
         <div id="form-error" class="form-error"></div>
       </form>
@@ -550,8 +631,8 @@
             <div style="margin-top:8px;">
               <span id="running-countdown" class="countdown-badge hidden"></span>
             </div>
-            <div id="stay-notice" class="queue-hint">过程中可能需要您配合点选验证或填写验证码，请留在此页面</div>
-            <div id="queue-hint" class="queue-hint hidden">排队尚未开始前取消，不扣本次次数</div>
+            <div id="stay-notice" class="stay-alert">请<span class="hl-danger">留在此页面</span>，过程中可能需要您<span class="hl-blue">点击人机验证</span>或<span class="hl-blue">填写验证码</span></div>
+            <div id="queue-hint" class="queue-hint hidden">排队尚未开始前取消，<span class="hl-green">不扣本次次数</span></div>
           </div>
           <div class="actions">
             <button id="cancel-btn" type="button" class="btn btn-secondary">取消</button>
@@ -565,9 +646,15 @@
             <span id="captcha-countdown" class="countdown-badge hidden"></span>
           </div>
           <div class="status-title">请完成人机验证</div>
-          <div id="captcha-msg" class="status-msg">请直接点击下方验证区域</div>
+          <div id="captcha-msg" class="action-prompt">请直接点击下方验证区域</div>
+          <div class="zoom-tip">觉得画面偏小或看不清？可用<span class="hl-danger">双指放大/缩小网页</span>，或点下方右侧<span class="hl-blue">放大按钮</span>后拖动查看</div>
           <div class="captcha-action-bar">
             <span>请直接在下方画面中点击对应位置</span>
+            <div class="zoom-controls" aria-label="画面缩放">
+              <button type="button" class="zoom-btn active" data-zoom="1">1x</button>
+              <button type="button" class="zoom-btn" data-zoom="1.6">1.6x</button>
+              <button type="button" class="zoom-btn" data-zoom="2.2">2.2x</button>
+            </div>
           </div>
           <div id="captcha-stage" class="captcha-stage">
             <div id="captcha-loading" class="captcha-loading">正在加载验证画面，请稍候...</div>
@@ -586,7 +673,7 @@
             <span id="phone-countdown" class="countdown-badge hidden"></span>
           </div>
           <div class="status-title">请填写接收短信的手机号</div>
-          <div id="phone-msg" class="status-msg">默认 +86，直接填 11 位手机号；其他国家加 +区号</div>
+          <div id="phone-msg" class="action-prompt">默认 +86，直接填 11 位手机号；其他国家加 +区号</div>
           <form id="phone-form" class="inline-form">
             <input id="phone-input" type="text" placeholder="直接填手机号（默认 +86）" />
             <button id="phone-submit-btn" type="submit" class="btn btn-primary btn-inline">提交</button>
@@ -604,7 +691,7 @@
             <span id="sms-countdown" class="countdown-badge hidden"></span>
           </div>
           <div class="status-title">请输入短信验证码</div>
-          <div id="sms-msg" class="status-msg">填写手机收到的验证码后提交</div>
+          <div id="sms-msg" class="action-prompt">填写手机收到的验证码后提交</div>
           <form id="sms-form" class="inline-form">
             <input id="sms-input" type="text" placeholder="请输入短信验证码" />
             <button id="sms-submit-btn" type="submit" class="btn btn-primary btn-inline">提交</button>
@@ -618,7 +705,7 @@
         <!-- 验证通过 -->
         <div id="view-success" class="status-box result-ok hidden">
           <div class="status-title">验证已通过</div>
-          <div id="success-msg" class="status-msg">验证已通过，现在您可以自行登录该账号了</div>
+          <div id="success-msg" class="status-msg">验证已通过，现在您可以<span class="hl-green">自行登录</span>该账号了</div>
           <div class="actions actions-left">
             <button id="reset-ok-btn" type="button" class="btn btn-primary btn-inline">继续验证</button>
           </div>
@@ -665,6 +752,7 @@
     const captchaImg = document.getElementById("captcha-img");
     const captchaLoading = document.getElementById("captcha-loading");
     const captchaFeedback = document.getElementById("captcha-feedback");
+    const zoomBtns = Array.from(document.querySelectorAll(".zoom-btn"));
     const phoneInput = document.getElementById("phone-input");
     const phoneError = document.getElementById("phone-error");
     const phoneSubmitBtn = document.getElementById("phone-submit-btn");
@@ -687,6 +775,7 @@
 
     let lastState = "";
     let clickCount = 0;
+    let captchaZoom = 1;
     let loadedFrameSeq = 0;
     let pendingFrameSeq = 0;
     let inFlightFrameSeq = 0;
@@ -813,12 +902,41 @@
       }
     }
 
+    function setCaptchaZoom(scale, recenter = true) {
+      captchaZoom = Math.max(1, Math.min(3, Number(scale) || 1));
+      captchaImg.style.width = `${Math.round(captchaZoom * 100)}%`;
+      zoomBtns.forEach((btn) => {
+        const z = Number(btn.dataset.zoom || "1");
+        btn.classList.toggle("active", Math.abs(z - captchaZoom) < 0.05);
+      });
+      if (recenter && captchaStage) {
+        if (captchaZoom <= 1.01) {
+          captchaStage.scrollLeft = 0;
+          captchaStage.scrollTop = 0;
+        } else {
+          requestAnimationFrame(() => {
+            captchaStage.scrollLeft = Math.max(0, (captchaStage.scrollWidth - captchaStage.clientWidth) / 2);
+            captchaStage.scrollTop = Math.max(0, (captchaStage.scrollHeight - captchaStage.clientHeight) / 2);
+          });
+        }
+      }
+    }
+
+    zoomBtns.forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        setCaptchaZoom(Number(btn.dataset.zoom || "1"), true);
+      });
+    });
+
     function stopFramePolling() {
       loadedFrameSeq = 0;
       pendingFrameSeq = 0;
       inFlightFrameSeq = 0;
       inFlightSinceMs = 0;
       revokeObjectUrls();
+      setCaptchaZoom(1, false);
+      captchaFeedback.classList.remove("is-clicked");
       captchaImg.removeAttribute("src");
       captchaImg.classList.add("hidden");
       captchaLoading.classList.remove("hidden");
@@ -917,6 +1035,8 @@
           loadedFrameSeq = 0;
           pendingFrameSeq = 0;
           inFlightFrameSeq = 0;
+          setCaptchaZoom(1, false);
+          captchaFeedback.classList.remove("is-clicked");
           captchaFeedback.textContent = DEFAULT_CAPTCHA_TIP;
         }
         document.getElementById("captcha-msg").textContent = data.message || "请直接点击下方验证区域";
@@ -937,7 +1057,7 @@
         const pMsg = data.message || "请输入可用手机号码";
         phoneMsgEl.textContent = pMsg;
         const isRetryWarn = /次数过多|换一个|无法|无效|错误/.test(pMsg);
-        phoneMsgEl.className = isRetryWarn ? "status-msg status-msg-warn" : "status-msg";
+        phoneMsgEl.className = isRetryWarn ? "action-prompt status-msg-warn" : "action-prompt";
         syncCountdown("phone-countdown", "请在", data.remaining_sec);
         showOnlyView("phone");
         if (enteredNewState) phoneInput.focus();
@@ -1140,16 +1260,18 @@
       const nx = (e.clientX - rect.left) / rect.width;
       const ny = (e.clientY - rect.top) / rect.height;
 
+      const stageRect = captchaStage.getBoundingClientRect();
       const ripple = document.createElement("div");
       ripple.className = "click-ripple";
-      ripple.style.left = `${e.clientX - rect.left}px`;
-      ripple.style.top = `${e.clientY - rect.top}px`;
+      ripple.style.left = `${e.clientX - stageRect.left - captchaStage.clientLeft + captchaStage.scrollLeft}px`;
+      ripple.style.top = `${e.clientY - stageRect.top - captchaStage.clientTop + captchaStage.scrollTop}px`;
       captchaStage.appendChild(ripple);
       setTimeout(() => ripple.remove(), 560);
 
       clickCount += 1;
       const countNow = clickCount;
       burstUntilMs = Date.now() + 3500;
+      captchaFeedback.classList.add("is-clicked");
       captchaFeedback.textContent = `✓ 已点击第 ${countNow} 次，请留意画面变化（如出现新图片请继续点击）`;
 
       if (ws && ws.readyState === WebSocket.OPEN) {

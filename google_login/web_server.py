@@ -9,6 +9,7 @@ Google 安全核验通道 Web 服务 (`google_login/web_server.py`)。
 - 同一 IP 连续输错密钥自动冷却防爆破
 """
 import asyncio
+import atexit
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 import inspect
@@ -17,6 +18,7 @@ import json
 from pathlib import Path
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -61,9 +63,17 @@ HEARTBEAT_TIMEOUT_SEC = 45.0        # 前端失活自动释放超时秒数
 WS_FRAME_ACK_TIMEOUT_SEC = 2.0      # WebSocket 帧确认超时兜底（防止丢 ACK 饿死）
 WS_MIN_FRAME_INTERVAL_SEC = 0.08    # WebSocket 帧最小推流间隔（~12.5 FPS 上限）
 WS_STATE_SYNC_INTERVAL_SEC = 1.5    # WebSocket 倒计时/状态周期同步间隔
+WS_MAX_CONNS_PER_IP = 6             # 单 IP 允许同时保持的最大 WebSocket 连接数
+WS_MAX_MSG_BYTES = 1024             # 单条 WebSocket 上行控制消息最大字节数
 BAD_KEY_LIMIT = 10                  # 单 IP 窗口内最多输错密钥次数
 BAD_KEY_WINDOW_SEC = 300.0          # 防猜码冷却窗口（5 分钟）
 MAX_STORED_TASKS = 200
+
+AUTO_START_TUNNEL = True            # 启动 web_server.py 时自动拉起并守护 frpc 内网穿透
+TUNNEL_DIR = Path(__file__).resolve().parent / "tunnel"
+FRPC_EXE_PATH = TUNNEL_DIR / ("frpc.exe" if sys.platform == "win32" else "frpc")
+FRPC_CONFIG_PATH = TUNNEL_DIR / "frpc.toml"
+PUBLIC_VERIFY_URL = "https://ai.easyeverything.cn"
 
 STATIC_INDEX_PATH = Path(__file__).resolve().parent / "static" / "index.html"
 
@@ -481,17 +491,19 @@ def _parse_valid_ip(raw: str) -> str:
         return ""
 
 
-def _resolve_client_ip(request: Request) -> str:
+def _resolve_client_ip(request: Any) -> str:
     """仅当直连对端为本机回环（如 frpc/Nginx 反代）时才采信 X-Real-IP / X-Forwarded-For，防全站误限流与伪造头。"""
-    peer = request.client.host if request.client else ""
+    client = getattr(request, "client", None)
+    peer = client.host if client else ""
     if peer not in _LOOPBACK_PEERS:
         return peer
 
-    real_ip = _parse_valid_ip(request.headers.get("x-real-ip", ""))
+    headers = getattr(request, "headers", {})
+    real_ip = _parse_valid_ip(headers.get("x-real-ip", ""))
     if real_ip:
         return real_ip
 
-    xff = str(request.headers.get("x-forwarded-for") or "")
+    xff = str(headers.get("x-forwarded-for") or "")
     if xff:
         for part in reversed(xff.split(",")):
             parsed = _parse_valid_ip(part)
@@ -503,6 +515,8 @@ def _resolve_client_ip(request: Request) -> str:
 def create_app(task_manager: Optional[LoginTaskManager] = None) -> FastAPI:
     holder: Dict[str, Optional[LoginTaskManager]] = {"mgr": task_manager}
     mgr_lock = threading.Lock()
+    ws_conn_lock = threading.Lock()
+    ws_conns_by_ip: Dict[str, int] = {}
 
     def _get_manager() -> LoginTaskManager:
         if holder["mgr"] is None:
@@ -517,7 +531,14 @@ def create_app(task_manager: Optional[LoginTaskManager] = None) -> FastAPI:
         _get_manager()
         yield
 
-    fastapi_app = FastAPI(title="Google 账号验证", version="1.0.0", lifespan=lifespan)
+    fastapi_app = FastAPI(
+        title="Google 账号验证",
+        version="1.0.0",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        lifespan=lifespan,
+    )
     fastapi_app.add_middleware(_SelectiveGZipMiddleware, minimum_size=1024)
 
     @fastapi_app.get("/", response_class=HTMLResponse)
@@ -607,151 +628,169 @@ def create_app(task_manager: Optional[LoginTaskManager] = None) -> FastAPI:
             await websocket.close(code=4404)
             return
 
-        await websocket.accept()
-        ctrl.touch_poll()
+        ws_ip = _resolve_client_ip(websocket) or "unknown"
+        with ws_conn_lock:
+            cur_cnt = ws_conns_by_ip.get(ws_ip, 0)
+            if cur_cnt >= WS_MAX_CONNS_PER_IP:
+                await websocket.close(code=4429)
+                return
+            ws_conns_by_ip[ws_ip] = cur_cnt + 1
 
-        loop = asyncio.get_running_loop()
-        wake_event = asyncio.Event()
-        send_lock = asyncio.Lock()
-        flow: Dict[str, Any] = {
-            "acked_seq": 0,
-            "in_flight_seq": 0,
-            "in_flight_since": 0.0,
-            "last_sent_seq": 0,
-            "last_frame_sent_mono": 0.0,
-        }
+        try:
+            await websocket.accept()
+            ctrl.touch_poll()
 
-        def _on_ctrl_update(_kind: str) -> None:
-            try:
-                loop.call_soon_threadsafe(wake_event.set)
-            except RuntimeError:
-                pass
+            loop = asyncio.get_running_loop()
+            wake_event = asyncio.Event()
+            send_lock = asyncio.Lock()
+            flow: Dict[str, Any] = {
+                "acked_seq": 0,
+                "in_flight_seq": 0,
+                "in_flight_since": 0.0,
+                "last_sent_seq": 0,
+                "last_frame_sent_mono": 0.0,
+            }
 
-        ctrl.add_listener(_on_ctrl_update)
-
-        async def _send_json(payload: Dict[str, Any]) -> None:
-            async with send_lock:
-                await websocket.send_text(json.dumps(payload, ensure_ascii=False))
-
-        async def _send_binary(data: bytes) -> None:
-            async with send_lock:
-                await websocket.send_bytes(data)
-
-        async def _sender() -> None:
-            last_state_sig: Any = None
-            last_state_sent_mono = 0.0
-            while True:
-                wake_event.clear()
+            def _on_ctrl_update(_kind: str) -> None:
                 try:
-                    snap = manager.get_task_snapshot(task_id)
-                except HTTPException:
-                    try:
-                        await websocket.close(code=4404)
-                    except Exception:
-                        pass
-                    return
-
-                now = time.monotonic()
-                state_sig = (
-                    snap.get("state"),
-                    snap.get("message"),
-                    snap.get("has_live_frame"),
-                    snap.get("has_screenshot"),
-                    snap.get("queue_ahead"),
-                    snap.get("timed_out"),
-                )
-                if state_sig != last_state_sig or (now - last_state_sent_mono) >= WS_STATE_SYNC_INTERVAL_SEC:
-                    await _send_json({"type": "state", **snap})
-                    last_state_sig = state_sig
-                    last_state_sent_mono = now
-
-                wait_timeout = WS_STATE_SYNC_INTERVAL_SEC
-                if snap.get("state") == "need_captcha":
-                    frame_bytes, frame_seq, frame_fmt = ctrl.get_live_frame_with_meta()
-                    if frame_bytes and frame_seq > flow["last_sent_seq"]:
-                        ack_elapsed = now - flow["in_flight_since"]
-                        ack_ready = (
-                            flow["in_flight_seq"] == 0
-                            or flow["acked_seq"] >= flow["in_flight_seq"]
-                            or ack_elapsed >= WS_FRAME_ACK_TIMEOUT_SEC
-                        )
-                        rate_elapsed = now - flow["last_frame_sent_mono"]
-                        rate_ready = rate_elapsed >= WS_MIN_FRAME_INTERVAL_SEC
-                        if ack_ready and rate_ready:
-                            fmt_code = 1 if frame_fmt == "webp" else 0
-                            packet = struct.pack(">IB", frame_seq, fmt_code) + frame_bytes
-                            await _send_binary(packet)
-                            flow["last_sent_seq"] = frame_seq
-                            flow["in_flight_seq"] = frame_seq
-                            flow["in_flight_since"] = now
-                            flow["last_frame_sent_mono"] = now
-                        else:
-                            pending_wait = WS_STATE_SYNC_INTERVAL_SEC
-                            if not rate_ready:
-                                pending_wait = min(pending_wait, max(0.02, WS_MIN_FRAME_INTERVAL_SEC - rate_elapsed))
-                            if not ack_ready:
-                                pending_wait = min(pending_wait, max(0.02, WS_FRAME_ACK_TIMEOUT_SEC - ack_elapsed))
-                            wait_timeout = pending_wait
-
-                if snap.get("state") in ("success", "failed"):
-                    try:
-                        await websocket.close(code=1000)
-                    except Exception:
-                        pass
-                    return
-
-                try:
-                    await asyncio.wait_for(wake_event.wait(), timeout=wait_timeout)
-                except asyncio.TimeoutError:
+                    loop.call_soon_threadsafe(wake_event.set)
+                except RuntimeError:
                     pass
 
-        async def _receiver() -> None:
-            while True:
-                try:
-                    raw_text = await websocket.receive_text()
-                except (WebSocketDisconnect, RuntimeError):
-                    return
-                ctrl.touch_poll()
-                try:
-                    msg = json.loads(raw_text)
-                except Exception:
-                    continue
-                if not isinstance(msg, dict):
-                    continue
-                mtype = msg.get("type")
-                if mtype == "click":
-                    try:
-                        nx = float(msg.get("nx"))
-                        ny = float(msg.get("ny"))
-                    except (TypeError, ValueError):
-                        continue
-                    ctrl.push_click(nx, ny)
-                elif mtype == "ack":
-                    try:
-                        seq = int(msg.get("seq", 0))
-                    except (TypeError, ValueError):
-                        continue
-                    if seq > flow["acked_seq"]:
-                        flow["acked_seq"] = seq
-                        wake_event.set()
-                elif mtype == "ping":
-                    await _send_json({"type": "pong", "ts": msg.get("ts")})
-                elif mtype == "cancel":
-                    ctrl.cancel()
+            ctrl.add_listener(_on_ctrl_update)
 
-        sender_task = asyncio.create_task(_sender())
-        receiver_task = asyncio.create_task(_receiver())
-        try:
-            _done, pending = await asyncio.wait(
-                {sender_task, receiver_task},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            for t in pending:
-                t.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
+            async def _send_json(payload: Dict[str, Any]) -> None:
+                async with send_lock:
+                    await websocket.send_text(json.dumps(payload, ensure_ascii=False))
+
+            async def _send_binary(data: bytes) -> None:
+                async with send_lock:
+                    await websocket.send_bytes(data)
+
+            async def _sender() -> None:
+                last_state_sig: Any = None
+                last_state_sent_mono = 0.0
+                while True:
+                    wake_event.clear()
+                    try:
+                        snap = manager.get_task_snapshot(task_id)
+                    except HTTPException:
+                        try:
+                            await websocket.close(code=4404)
+                        except Exception:
+                            pass
+                        return
+
+                    now = time.monotonic()
+                    state_sig = (
+                        snap.get("state"),
+                        snap.get("message"),
+                        snap.get("has_live_frame"),
+                        snap.get("has_screenshot"),
+                        snap.get("queue_ahead"),
+                        snap.get("timed_out"),
+                    )
+                    if state_sig != last_state_sig or (now - last_state_sent_mono) >= WS_STATE_SYNC_INTERVAL_SEC:
+                        await _send_json({"type": "state", **snap})
+                        last_state_sig = state_sig
+                        last_state_sent_mono = now
+
+                    wait_timeout = WS_STATE_SYNC_INTERVAL_SEC
+                    if snap.get("state") == "need_captcha":
+                        frame_bytes, frame_seq, frame_fmt = ctrl.get_live_frame_with_meta()
+                        if frame_bytes and frame_seq > flow["last_sent_seq"]:
+                            ack_elapsed = now - flow["in_flight_since"]
+                            ack_ready = (
+                                flow["in_flight_seq"] == 0
+                                or flow["acked_seq"] >= flow["in_flight_seq"]
+                                or ack_elapsed >= WS_FRAME_ACK_TIMEOUT_SEC
+                            )
+                            rate_elapsed = now - flow["last_frame_sent_mono"]
+                            rate_ready = rate_elapsed >= WS_MIN_FRAME_INTERVAL_SEC
+                            if ack_ready and rate_ready:
+                                fmt_code = 1 if frame_fmt == "webp" else 0
+                                packet = struct.pack(">IB", frame_seq, fmt_code) + frame_bytes
+                                await _send_binary(packet)
+                                flow["last_sent_seq"] = frame_seq
+                                flow["in_flight_seq"] = frame_seq
+                                flow["in_flight_since"] = now
+                                flow["last_frame_sent_mono"] = now
+                            else:
+                                pending_wait = WS_STATE_SYNC_INTERVAL_SEC
+                                if not rate_ready:
+                                    pending_wait = min(pending_wait, max(0.02, WS_MIN_FRAME_INTERVAL_SEC - rate_elapsed))
+                                if not ack_ready:
+                                    pending_wait = min(pending_wait, max(0.02, WS_FRAME_ACK_TIMEOUT_SEC - ack_elapsed))
+                                wait_timeout = pending_wait
+
+                    if snap.get("state") in ("success", "failed"):
+                        try:
+                            await websocket.close(code=1000)
+                        except Exception:
+                            pass
+                        return
+
+                    try:
+                        await asyncio.wait_for(wake_event.wait(), timeout=wait_timeout)
+                    except asyncio.TimeoutError:
+                        pass
+
+            async def _receiver() -> None:
+                while True:
+                    try:
+                        raw_text = await websocket.receive_text()
+                    except (WebSocketDisconnect, RuntimeError):
+                        return
+                    if len(raw_text) > WS_MAX_MSG_BYTES:
+                        continue
+                    ctrl.touch_poll()
+                    try:
+                        msg = json.loads(raw_text)
+                    except Exception:
+                        continue
+                    if not isinstance(msg, dict):
+                        continue
+                    mtype = msg.get("type")
+                    if mtype == "click":
+                        try:
+                            nx = float(msg.get("nx"))
+                            ny = float(msg.get("ny"))
+                        except (TypeError, ValueError):
+                            continue
+                        ctrl.push_click(nx, ny)
+                    elif mtype == "ack":
+                        try:
+                            seq = int(msg.get("seq", 0))
+                        except (TypeError, ValueError):
+                            continue
+                        if seq > flow["acked_seq"]:
+                            flow["acked_seq"] = seq
+                            wake_event.set()
+                    elif mtype == "ping":
+                        await _send_json({"type": "pong", "ts": msg.get("ts")})
+                    elif mtype == "cancel":
+                        ctrl.cancel()
+
+            sender_task = asyncio.create_task(_sender())
+            receiver_task = asyncio.create_task(_receiver())
+            try:
+                _done, pending = await asyncio.wait(
+                    {sender_task, receiver_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for t in pending:
+                    t.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+            finally:
+                ctrl.remove_listener(_on_ctrl_update)
         finally:
-            ctrl.remove_listener(_on_ctrl_update)
+            with ws_conn_lock:
+                rem = ws_conns_by_ip.get(ws_ip, 1) - 1
+                if rem <= 0:
+                    ws_conns_by_ip.pop(ws_ip, None)
+                else:
+                    ws_conns_by_ip[ws_ip] = rem
 
     return fastapi_app
 
@@ -792,6 +831,146 @@ def get_lan_ipv4_addresses() -> List[str]:
     return sorted(candidates, key=_priority)
 
 
+class TunnelSupervisor:
+    """随主服务启停的内网穿透进程守护器：存在 frpc 与配置时自动拉起、断线重启并优雅退出。"""
+
+    def __init__(
+        self,
+        exe_path: Path = FRPC_EXE_PATH,
+        config_path: Path = FRPC_CONFIG_PATH,
+        *,
+        public_url: str = PUBLIC_VERIFY_URL,
+        restart_delay_sec: float = 3.0,
+        popen_fn: Optional[Callable[..., Any]] = None,
+    ) -> None:
+        self.exe_path = Path(exe_path)
+        self.config_path = Path(config_path)
+        self.public_url = str(public_url or "").strip()
+        self.restart_delay_sec = max(0.2, float(restart_delay_sec))
+        self._popen = popen_fn or subprocess.Popen
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._proc: Any = None
+        self._thread: Optional[threading.Thread] = None
+        self._connected = False
+
+    def is_configured(self) -> bool:
+        return self.exe_path.is_file() and self.config_path.is_file()
+
+    def _terminate_proc(self, proc: Any) -> None:
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except Exception:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    def _run_loop(self) -> None:
+        while not self._stop_event.is_set():
+            proc: Any = None
+            try:
+                creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+                proc = self._popen(
+                    [str(self.exe_path), "-c", str(self.config_path)],
+                    cwd=str(self.config_path.parent),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    creationflags=creationflags,
+                )
+            except Exception as exc:
+                print(f"[Tunnel] 启动 frpc 失败: {exc}，{self.restart_delay_sec:.0f}s 后重试...")
+                if self._stop_event.wait(timeout=self.restart_delay_sec):
+                    break
+                continue
+
+            with self._lock:
+                if self._stop_event.is_set():
+                    self._terminate_proc(proc)
+                    break
+                self._proc = proc
+                self._connected = False
+
+            stdout = getattr(proc, "stdout", None)
+            if stdout is not None:
+                try:
+                    for raw_line in iter(stdout.readline, ""):
+                        if self._stop_event.is_set():
+                            break
+                        line = str(raw_line or "").strip()
+                        if not line:
+                            continue
+                        low = line.lower()
+                        if "start proxy success" in low:
+                            self._connected = True
+                            target = self.public_url or "公网入口"
+                            print(f"[Tunnel] 隧道已就绪，客户可直接访问: {target}")
+                        elif "login to server failed" in low or "error" in low:
+                            print(f"[Tunnel] {line}")
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        stdout.close()
+                    except Exception:
+                        pass
+
+            try:
+                rc = proc.wait(timeout=2.0)
+            except Exception:
+                self._terminate_proc(proc)
+                rc = proc.poll()
+
+            with self._lock:
+                if self._proc is proc:
+                    self._proc = None
+                self._connected = False
+
+            if self._stop_event.is_set():
+                break
+            print(f"[Tunnel] frpc 已退出 (code={rc})，{self.restart_delay_sec:.0f}s 后自动重连...")
+            if self._stop_event.wait(timeout=self.restart_delay_sec):
+                break
+
+    def start(self) -> bool:
+        if not self.is_configured():
+            return False
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return True
+            self._stop_event.clear()
+            self._thread = threading.Thread(
+                target=self._run_loop,
+                name="glogin-frpc-supervisor",
+                daemon=True,
+            )
+            self._thread.start()
+        return True
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+            thread = self._thread
+            self._thread = None
+            self._connected = False
+        self._terminate_proc(proc)
+        if thread is not None and thread.is_alive() and threading.current_thread() is not thread:
+            thread.join(timeout=3.0)
+
+
 app = create_app()
 
 if __name__ == "__main__":
@@ -803,4 +982,15 @@ if __name__ == "__main__":
     print(f"本机访问地址: http://127.0.0.1:{PORT}")
     for lan_ip in get_lan_ipv4_addresses():
         print(f"手机/局域网访问地址: http://{lan_ip}:{PORT}")
-    uvicorn.run(app, host=HOST, port=PORT, workers=1)
+
+    tunnel = TunnelSupervisor()
+    if AUTO_START_TUNNEL and tunnel.start():
+        print(f"已随服务自动拉起内网穿透 -> 公网地址: {PUBLIC_VERIFY_URL}")
+        atexit.register(tunnel.stop)
+    elif AUTO_START_TUNNEL:
+        print(f"[提示] 未检测到内网穿透文件 ({FRPC_EXE_PATH} / {FRPC_CONFIG_PATH})，当前仅本机/局域网可访问")
+
+    try:
+        uvicorn.run(app, host=HOST, port=PORT, workers=1)
+    finally:
+        tunnel.stop()

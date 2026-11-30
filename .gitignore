@@ -17,6 +17,9 @@ parser/forensics_logs/
 # Playwright 浏览器持久化会话目录
 browser_sessions/
 
+# 本地内网穿透客户端二进制与密钥配置
+google_login/tunnel/
+
 # 临时锁文件与原子写临时文件
 *.lock
 *.tmp

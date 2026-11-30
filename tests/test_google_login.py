@@ -25,7 +25,7 @@ from google_login.login import (
     normalize_phone_number,
 )
 from google_login.totp import get_totp_code, normalize_totp_secret
-from google_login.web_server import LoginTaskManager, _resolve_client_ip, create_app, get_lan_ipv4_addresses
+from google_login.web_server import LoginTaskManager, TunnelSupervisor, _resolve_client_ip, create_app, get_lan_ipv4_addresses
 
 
 class _FakeLocator:
@@ -1638,6 +1638,153 @@ class TestWebServer(unittest.TestCase):
             _resolve_client_ip(_DummyReq("127.0.0.1", {"x-real-ip": "not-an-ip"})),
             "127.0.0.1",
         )
+
+    def test_tunnel_supervisor_lifecycle_and_unconfigured_noop(self):
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "frpc.exe"
+            cfg = Path(tmp) / "frpc.toml"
+            sup_empty = TunnelSupervisor(exe_path=exe, config_path=cfg)
+            self.assertFalse(sup_empty.is_configured())
+            self.assertFalse(sup_empty.start())
+
+            exe.write_text("dummy", encoding="utf-8")
+            cfg.write_text("serverAddr = '127.0.0.1'", encoding="utf-8")
+
+            spawned = []
+
+            class _FakeProc:
+                def __init__(self) -> None:
+                    self.stdout = io.StringIO("2026-12-01 [I] [proxy] start proxy success\n")
+                    self.terminated = False
+                    self._rc = None
+
+                def poll(self):
+                    return self._rc
+
+                def wait(self, timeout=None):
+                    if self.terminated:
+                        self._rc = 0
+                        return 0
+                    time.sleep(0.05)
+                    self._rc = 0
+                    return 0
+
+                def terminate(self):
+                    self.terminated = True
+                    self._rc = 0
+
+                def kill(self):
+                    self.terminated = True
+                    self._rc = -9
+
+            def fake_popen(cmd, **_kwargs):
+                p = _FakeProc()
+                spawned.append((cmd, p))
+                return p
+
+            sup = TunnelSupervisor(
+                exe_path=exe,
+                config_path=cfg,
+                public_url="https://ai.easyeverything.cn",
+                restart_delay_sec=0.2,
+                popen_fn=fake_popen,
+            )
+            self.assertTrue(sup.start())
+            for _ in range(40):
+                if len(spawned) >= 1 and sup._connected:
+                    break
+                time.sleep(0.02)
+            self.assertGreaterEqual(len(spawned), 1)
+            self.assertEqual(spawned[0][0], [str(exe), "-c", str(cfg)])
+            sup.stop()
+            self.assertIsNone(sup._proc)
+
+    def test_security_hardening_frontend_zoom_and_hd_frame_defaults(self):
+        from contextlib import ExitStack
+        import json
+
+        from google_login.login import (
+            CAPTCHA_FRAME_JPEG_QUALITY,
+            CAPTCHA_SCREENCAST_MAX_HEIGHT,
+            CAPTCHA_SCREENCAST_MAX_WIDTH,
+            CAPTCHA_SCREENCAST_QUALITY,
+        )
+        from google_login.web_server import WS_MAX_CONNS_PER_IP, WS_MAX_MSG_BYTES
+
+        # 1. 验证人机交互画质恢复为清晰档
+        self.assertEqual(CAPTCHA_FRAME_JPEG_QUALITY, 82)
+        self.assertEqual(CAPTCHA_SCREENCAST_QUALITY, 82)
+        self.assertEqual(CAPTCHA_SCREENCAST_MAX_WIDTH, 1280)
+        self.assertEqual(CAPTCHA_SCREENCAST_MAX_HEIGHT, 820)
+
+        gate = threading.Event()
+        with tempfile.TemporaryDirectory() as tmp:
+            store = KeyStore(Path(tmp) / "audit.db")
+            store.create_keys(count=0, max_attempts=2, custom_keys=["GV-SEC-01"])
+
+            def hold_runner(
+                *, email, password, totp_secret, profile_base_dir, proxy, controller, headless=False, interaction_timeout_sec=300.0
+            ):
+                controller.set_state("running", "正在验证")
+                gate.wait(timeout=4.0)
+                controller.set_state("success", "验证完成")
+                return GoogleLoginResult(True, "验证完成", str(profile_base_dir))
+
+            manager = LoginTaskManager(key_store=store, profile_base_dir=tmp, task_runner=hold_runner)
+            client = TestClient(create_app(manager))
+            try:
+                # 2. 关闭 Swagger / ReDoc / OpenAPI 文档暴露
+                self.assertEqual(client.get("/docs").status_code, 404)
+                self.assertEqual(client.get("/redoc").status_code, 404)
+                self.assertEqual(client.get("/openapi.json").status_code, 404)
+
+                # 3. 首页允许页面缩放且包含验证码放大控制与禁止用词检查
+                home = client.get("/")
+                self.assertEqual(home.status_code, 200)
+                self.assertIn("user-scalable=yes", home.text)
+                self.assertIn('data-zoom="1.6"', home.text)
+                self.assertIn('data-zoom="2.2"', home.text)
+                self.assertIn("双指放大/缩小网页", home.text)
+                for forbidden in (
+                    "隔离",
+                    "节点",
+                    "画布",
+                    "解除当前环境",
+                    "系统时间",
+                    "核验通道",
+                ):
+                    self.assertNotIn(forbidden, home.text)
+
+                # 4. 单 IP WebSocket 并发限制（超过上限返回 4429 关闭）与超长消息安全丢弃
+                created = client.post(
+                    "/api/tasks",
+                    json={"access_key": "GV-SEC-01", "email": "sec@gmail.com", "password": "pw"},
+                )
+                self.assertEqual(created.status_code, 200)
+                tid = created.json()["task_id"]
+
+                with ExitStack() as stack:
+                    conns = []
+                    for _ in range(WS_MAX_CONNS_PER_IP):
+                        ws_conn = stack.enter_context(client.websocket_connect(f"/ws/tasks/{tid}"))
+                        _ = ws_conn.receive_text()
+                        conns.append(ws_conn)
+
+                    # 发送超长消息后仍正常响应 ping（不被异常断开）
+                    conns[0].send_text("x" * (WS_MAX_MSG_BYTES + 128))
+                    conns[0].send_text(json.dumps({"type": "ping", "ts": 7788}))
+                    self.assertEqual(json.loads(conns[0].receive_text()), {"type": "pong", "ts": 7788})
+
+                    # 超过 WS_MAX_CONNS_PER_IP 的连接应被拒绝（4429）
+                    with self.assertRaises(Exception) as ctx:
+                        with client.websocket_connect(f"/ws/tasks/{tid}") as extra_ws:
+                            extra_ws.receive_text()
+                    self.assertEqual(getattr(ctx.exception, "code", None), 4429)
+            finally:
+                gate.set()
+                manager._executor.shutdown(wait=True)
 
 
 if __name__ == "__main__":
