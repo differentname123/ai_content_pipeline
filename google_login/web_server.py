@@ -54,7 +54,7 @@ PROXY: Optional[str] = None         # None=使用 config/config.json 默认代�
 HOST = "0.0.0.0"
 PORT = 8088
 
-MAX_CONCURRENT_BROWSERS = 2         # 同时允许执行的浏览器槽位数（防炸机/防同 IP 高并发风控）
+MAX_CONCURRENT_BROWSERS = 4         # 同时允许执行的浏览器槽位数（防炸机/防同 IP 高并发风控）
 MAX_QUEUED_TASKS = 10               # 允许排队等待的最大任务数
 BACKGROUND_HEADLESS = True          # 后台零窗口静默核验，避免抢占主机前台焦点与键鼠输入
 MAX_TASK_DURATION_SEC = DEFAULT_MAX_TASK_DURATION_SEC  # 单次核验会话总时长硬上限（5 分钟）
