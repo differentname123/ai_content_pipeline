@@ -25,7 +25,7 @@ from google_login.login import (
     normalize_phone_number,
 )
 from google_login.totp import get_totp_code, normalize_totp_secret
-from google_login.web_server import LoginTaskManager, create_app, get_lan_ipv4_addresses
+from google_login.web_server import LoginTaskManager, _resolve_client_ip, create_app, get_lan_ipv4_addresses
 
 
 class _FakeLocator:
@@ -1607,6 +1607,37 @@ class TestWebServer(unittest.TestCase):
             finally:
                 release_runner.set()
                 manager._executor.shutdown(wait=True)
+
+    def test_resolve_client_ip_trusts_forwarding_only_from_loopback_proxy(self):
+        class _DummyClient:
+            def __init__(self, host: str) -> None:
+                self.host = host
+
+        class _DummyReq:
+            def __init__(self, host: str, headers: dict) -> None:
+                self.client = _DummyClient(host)
+                self.headers = headers
+
+        # 1. 非本机回环直连不可伪造 X-Real-IP / X-Forwarded-For
+        self.assertEqual(
+            _resolve_client_ip(_DummyReq("203.0.113.5", {"x-real-ip": "1.2.3.4", "x-forwarded-for": "5.6.7.8"})),
+            "203.0.113.5",
+        )
+        # 2. 本机 frpc/Nginx 回环转发优先采信 X-Real-IP
+        self.assertEqual(
+            _resolve_client_ip(_DummyReq("127.0.0.1", {"x-real-ip": "114.114.114.114", "x-forwarded-for": "9.9.9.9, 8.8.8.8"})),
+            "114.114.114.114",
+        )
+        # 3. 仅有 X-Forwarded-For 时取最右侧非回环项（防止客户端左端伪造）
+        self.assertEqual(
+            _resolve_client_ip(_DummyReq("::1", {"x-forwarded-for": "6.6.6.6, 223.5.5.5, 127.0.0.1"})),
+            "223.5.5.5",
+        )
+        # 4. 非法头格式安全回退至 peer IP
+        self.assertEqual(
+            _resolve_client_ip(_DummyReq("127.0.0.1", {"x-real-ip": "not-an-ip"})),
+            "127.0.0.1",
+        )
 
 
 if __name__ == "__main__":

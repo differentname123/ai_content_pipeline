@@ -12,6 +12,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 import inspect
+import ipaddress
 import json
 from pathlib import Path
 import socket
@@ -463,6 +464,42 @@ class _SelectiveGZipMiddleware:
         await self.app(scope, receive, send)
 
 
+_LOOPBACK_PEERS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
+
+
+def _parse_valid_ip(raw: str) -> str:
+    val = str(raw or "").strip().strip('"').strip("'")
+    if not val:
+        return ""
+    if val.startswith("[") and "]" in val:
+        val = val[1 : val.index("]")]
+    elif val.count(":") == 1 and "." in val:
+        val = val.split(":", 1)[0]
+    try:
+        return str(ipaddress.ip_address(val))
+    except ValueError:
+        return ""
+
+
+def _resolve_client_ip(request: Request) -> str:
+    """仅当直连对端为本机回环（如 frpc/Nginx 反代）时才采信 X-Real-IP / X-Forwarded-For，防全站误限流与伪造头。"""
+    peer = request.client.host if request.client else ""
+    if peer not in _LOOPBACK_PEERS:
+        return peer
+
+    real_ip = _parse_valid_ip(request.headers.get("x-real-ip", ""))
+    if real_ip:
+        return real_ip
+
+    xff = str(request.headers.get("x-forwarded-for") or "")
+    if xff:
+        for part in reversed(xff.split(",")):
+            parsed = _parse_valid_ip(part)
+            if parsed and parsed not in _LOOPBACK_PEERS:
+                return parsed
+    return peer
+
+
 def create_app(task_manager: Optional[LoginTaskManager] = None) -> FastAPI:
     holder: Dict[str, Optional[LoginTaskManager]] = {"mgr": task_manager}
     mgr_lock = threading.Lock()
@@ -492,7 +529,7 @@ def create_app(task_manager: Optional[LoginTaskManager] = None) -> FastAPI:
     @fastapi_app.post("/api/tasks")
     def create_task(req: CreateTaskRequest, request: Request) -> Dict[str, Any]:
         manager = _get_manager()
-        client_ip = request.client.host if request.client else ""
+        client_ip = _resolve_client_ip(request)
         task_id = manager.create_task(req, client_ip=client_ip)
         return manager.get_task_snapshot(task_id)
 
