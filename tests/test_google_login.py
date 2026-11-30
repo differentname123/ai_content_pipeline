@@ -10,9 +10,12 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
+from google_login.key_store import KeyRejectedError, KeyStore
 from google_login.login import (
     GOOGLE_VERIFY_URL,
+    GoogleLoginResult,
     LoginInteractionController,
+    _build_chrome_launch_options,
     _detect_blocker,
     _select_china_country,
     get_account_profile_dir,
@@ -220,11 +223,26 @@ class TestGoogleLogin(unittest.TestCase):
             {"name": "__Secure-1PSID", "value": "1psid"},
         ]
 
-    def _fake_chrome_cm(self, ctx, page):
+    def _fake_chrome_cm(self, ctx, page, record_headless=None):
         @contextmanager
-        def _cm(_profile_dir, _proxy):
+        def _cm(_profile_dir, _proxy, *, headless=True):
+            if record_headless is not None:
+                record_headless.append(headless)
             yield ctx, page
         return _cm
+
+    def test_launch_options_use_silent_headless_new_without_headless_ua_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("google_login.login._detect_desktop_chrome_ua", return_value="Mozilla/5.0 Chrome/158.0.0.0"):
+                opts = _build_chrome_launch_options(tmp, "", headless=True)
+            self.assertEqual(opts["channel"], "chrome")
+            self.assertIn("--headless=new", opts["args"])
+            self.assertIn("--window-size=1280,820", opts["args"])
+            self.assertIn("--disable-renderer-backgrounding", opts["args"])
+            self.assertIn("--user-agent=Mozilla/5.0 Chrome/158.0.0.0", opts["args"])
+
+            visible_opts = _build_chrome_launch_options(tmp, "", headless=False)
+            self.assertNotIn("--headless=new", visible_opts["args"])
 
     def test_profile_dir_isolation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -430,9 +448,11 @@ class TestInteractiveController(unittest.TestCase):
             {"name": "__Secure-1PSID", "value": "1psid"},
         ]
 
-    def _fake_chrome_cm(self, ctx, page):
+    def _fake_chrome_cm(self, ctx, page, record_headless=None):
         @contextmanager
-        def _cm(_profile_dir, _proxy):
+        def _cm(_profile_dir, _proxy, *, headless=True):
+            if record_headless is not None:
+                record_headless.append(headless)
             yield ctx, page
         return _cm
 
@@ -470,14 +490,16 @@ class TestInteractiveController(unittest.TestCase):
                 snap = ctrl.snapshot()
                 if snap["state"] == "need_captcha" and ctrl.get_live_frame():
                     observed["saw_frame"] = True
+                    observed["remaining_sec"] = snap.get("remaining_sec")
                     observed["clicked"] = ctrl.push_click(0.5, 0.5)
                     return
                 time.sleep(0.02)
 
+        seen_headless = []
         t = threading.Thread(target=user_sim, daemon=True)
         t.start()
         with tempfile.TemporaryDirectory() as tmp, patch(
-            "google_login.login._open_safe_chrome", side_effect=self._fake_chrome_cm(ctx, page)
+            "google_login.login._open_safe_chrome", side_effect=self._fake_chrome_cm(ctx, page, seen_headless)
         ), patch("google_login.login._human_pause", side_effect=lambda *a, **k: time.sleep(0.01)):
             res = login_google_account(
                 "LousteauWeitzel@gmail.com",
@@ -488,7 +510,10 @@ class TestInteractiveController(unittest.TestCase):
             )
         t.join(timeout=2.0)
 
+        self.assertEqual(seen_headless, [True])
         self.assertTrue(observed["saw_frame"])
+        self.assertIsInstance(observed.get("remaining_sec"), int)
+        self.assertGreater(observed["remaining_sec"], 0)
         self.assertTrue(observed["clicked"])
         self.assertEqual(page.mouse_clicks, [(500.0, 350.0)])
         self.assertTrue(res.success)
@@ -699,6 +724,95 @@ class TestInteractiveController(unittest.TestCase):
             self.assertTrue(Path(res.screenshot_path).is_file())
 
 
+class TestKeyStore(unittest.TestCase):
+    def test_single_account_binding_max_attempts_and_audit_trail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "audit.db"
+            store = KeyStore(db_path)
+            keys = store.create_keys(count=0, max_attempts=2, custom_keys=["GV-TEST-001"])
+            self.assertEqual(keys, ["GV-TEST-001"])
+            self.assertEqual(store.count_usable_keys(), 1)
+
+            # 第 1 次认领绑定到 alice@gmail.com
+            attempt1 = store.acquire_for_task("GV-TEST-001", "Alice@gmail.com", "t-1", client_ip="127.0.0.1")
+            self.assertEqual(attempt1, 1)
+
+            # 进行中时不可并发复用
+            with self.assertRaises(KeyRejectedError) as cm_busy:
+                store.acquire_for_task("GV-TEST-001", "alice@gmail.com", "t-busy")
+            self.assertEqual(cm_busy.exception.status_code, 409)
+
+            store.append_event("t-1", "need_phone", "请补充手机号")
+            status1 = store.finish_task(
+                "GV-TEST-001",
+                "t-1",
+                success=False,
+                message="网络超时",
+                screenshot_path=str(Path(tmp) / "t1.png"),
+            )
+            self.assertEqual(status1, "retryable")
+
+            # 尝试换绑到 bob@gmail.com -> 拒绝
+            with self.assertRaises(KeyRejectedError) as cm_mismatch:
+                store.acquire_for_task("GV-TEST-001", "bob@gmail.com", "t-2")
+            self.assertEqual(cm_mismatch.exception.status_code, 403)
+
+            # 同账号第 2 次重试失败 -> 耗尽
+            attempt2 = store.acquire_for_task("GV-TEST-001", "alice@gmail.com", "t-2", client_ip="127.0.0.2")
+            self.assertEqual(attempt2, 2)
+            status2 = store.finish_task("GV-TEST-001", "t-2", success=False, message="超时关闭")
+            self.assertEqual(status2, "exhausted")
+            self.assertEqual(store.count_usable_keys(), 0)
+
+            with self.assertRaises(KeyRejectedError):
+                store.acquire_for_task("GV-TEST-001", "alice@gmail.com", "t-3")
+
+            # 人工补次后恢复可用，并在成功后彻底作废
+            granted = store.grant_attempts("GV-TEST-001", add_attempts=1, note="售后补 1 次")
+            self.assertIsNotNone(granted)
+            attempt3 = store.acquire_for_task("GV-TEST-001", "alice@gmail.com", "t-3")
+            self.assertEqual(attempt3, 3)
+            status3 = store.finish_task("GV-TEST-001", "t-3", success=True, message="核验通过")
+            self.assertEqual(status3, "succeeded")
+
+            with self.assertRaises(KeyRejectedError):
+                store.acquire_for_task("GV-TEST-001", "alice@gmail.com", "t-4")
+
+            detail = store.inspect_key("GV-TEST-001")
+            self.assertIsNotNone(detail)
+            logs = store.list_recent_logs(limit=10)
+            self.assertEqual(len(logs), 3)
+
+    def test_disabled_account_exhausts_immediately_and_crash_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = KeyStore(Path(tmp) / "audit.db")
+            store.create_keys(count=0, max_attempts=3, custom_keys=["GV-BAN-1", "GV-CRASH-1", "GV-REV-1"])
+
+            # 账号被封停直接耗尽，不留重试次数
+            store.acquire_for_task("GV-BAN-1", "ban@gmail.com", "t-ban")
+            final_ban = store.finish_task(
+                "GV-BAN-1",
+                "t-ban",
+                success=False,
+                message="账号已被谷歌停用",
+                error_tag="account_disabled",
+            )
+            self.assertEqual(final_ban, "exhausted")
+
+            # 模拟进程崩盘残留 in_progress，重启自愈回退为可重试且不扣该次异常中断计数
+            store.acquire_for_task("GV-CRASH-1", "crash@gmail.com", "t-crash")
+            recovered = store.recover_stale_tasks()
+            self.assertEqual(recovered, 1)
+            attempt_after = store.acquire_for_task("GV-CRASH-1", "crash@gmail.com", "t-crash-2")
+            self.assertEqual(attempt_after, 1)
+            store.finish_task("GV-CRASH-1", "t-crash-2", success=True, message="ok")
+
+            # 吊销密钥拒绝提交
+            self.assertTrue(store.revoke_key("GV-REV-1", reason="测试吊销"))
+            with self.assertRaises(KeyRejectedError):
+                store.acquire_for_task("GV-REV-1", "x@gmail.com", "t-rev")
+
+
 class TestWebServer(unittest.TestCase):
     def test_index_key_validation_and_whitelist_endpoints(self):
         events = {"gate": threading.Event(), "shot_path": ""}
@@ -708,8 +822,14 @@ class TestWebServer(unittest.TestCase):
             shot_file.write_bytes(b"\x89PNG\r\n\x1a\n")
             events["shot_path"] = str(shot_file)
 
-            def fake_runner(*, email, password, totp_secret, profile_base_dir, proxy, controller):
-                controller.set_state("running", "正在输入邮箱...")
+            store = KeyStore(Path(tmp) / "audit.db")
+            store.create_keys(count=0, max_attempts=2, custom_keys=["GV-WEB-OK"])
+
+            def fake_runner(
+                *, email, password, totp_secret, profile_base_dir, proxy, controller, headless=False, interaction_timeout_sec=300.0
+            ):
+                self.assertTrue(headless)
+                controller.set_state("running", "正在核验...")
                 events["gate"].wait(timeout=3.0)
                 controller.set_state("need_captcha", "请点击人机验证")
                 controller.update_frame(b"\xff\xd8\xff\xe0TEST")
@@ -720,10 +840,21 @@ class TestWebServer(unittest.TestCase):
                 kind_s, code = controller.input_queue.get(timeout=3.0)
                 if code == "000000":
                     controller.set_state("failed", "短信验证码校验失败", screenshot_path=events["shot_path"])
-                else:
-                    controller.set_state("success", f"成功:{nx},{ny},{kind_p},{phone},{kind_s},{code}")
+                    return GoogleLoginResult(
+                        success=False,
+                        profile_dir=str(profile_base_dir),
+                        message="短信验证码校验失败",
+                        screenshot_path=events["shot_path"],
+                    )
+                msg = f"成功:{nx},{ny},{kind_p},{phone},{kind_s},{code}"
+                controller.set_state("success", msg)
+                return GoogleLoginResult(
+                    success=True,
+                    profile_dir=str(profile_base_dir),
+                    message=msg,
+                )
 
-            manager = LoginTaskManager(profile_base_dir=tmp, task_runner=fake_runner)
+            manager = LoginTaskManager(key_store=store, profile_base_dir=tmp, task_runner=fake_runner)
             client = TestClient(create_app(manager))
 
             # 1. 首页体现过验证服务定位、密钥输入与不退款声明，且不泄露底层浏览器/目录字样
@@ -733,20 +864,22 @@ class TestWebServer(unittest.TestCase):
             self.assertIn("恕不退款", home.text)
             self.assertIn("Google 安全核验通道", home.text)
             self.assertIn("2912883162", home.text)
+            self.assertIn("实时远程交互画布", home.text)
+            self.assertNotIn("如需排查或售后协助", home.text)
             self.assertNotIn("会话留存目录", home.text)
 
             # 2. 错误密钥拒绝提交
             bad_key = client.post(
                 "/api/tasks",
-                json={"access_key": "999", "email": "a@gmail.com", "password": "pw"},
+                json={"access_key": "WRONG-999", "email": "a@gmail.com", "password": "pw"},
             )
             self.assertEqual(bad_key.status_code, 403)
-            self.assertIn("密钥错误", bad_key.json()["detail"])
+            self.assertIn("访问密钥不存在", bad_key.json()["detail"])
 
-            # 3. 正确密钥 123 创建任务且默认 running 状态下禁止读取画面/提交点击或手机号，也不返回账号/目录路径
+            # 3. 正确密钥创建任务且默认 running 状态下禁止读取画面/提交点击或手机号，也不返回账号/目录路径
             ok_task = client.post(
                 "/api/tasks",
-                json={"access_key": "123", "email": "a@gmail.com", "password": "secret-pw", "totp_secret": "SECRET2FA"},
+                json={"access_key": "GV-WEB-OK", "email": "a@gmail.com", "password": "secret-pw", "totp_secret": "SECRET2FA"},
             )
             self.assertEqual(ok_task.status_code, 200)
             tid = ok_task.json()["task_id"]
@@ -765,7 +898,8 @@ class TestWebServer(unittest.TestCase):
             # 4. 放行到白名单 1 (need_captcha)：允许拉帧与点击，完成后切到 need_phone 并立刻关闭 /frame
             events["gate"].set()
             for _ in range(40):
-                if client.get(f"/api/tasks/{tid}").json()["state"] == "need_captcha":
+                snap_cap = client.get(f"/api/tasks/{tid}").json()
+                if snap_cap["state"] == "need_captcha" and snap_cap["has_live_frame"]:
                     break
                 time.sleep(0.02)
             self.assertEqual(client.get(f"/api/tasks/{tid}/frame").status_code, 200)
@@ -793,6 +927,115 @@ class TestWebServer(unittest.TestCase):
             shot_resp = client.get(f"/api/tasks/{tid}/screenshot")
             self.assertEqual(shot_resp.status_code, 200)
             self.assertEqual(shot_resp.headers["content-type"], "image/png")
+
+            # 等待后台结算完成后再查审计落盘与跨账号拦截
+            manager._executor.shutdown(wait=True)
+            info = store.inspect_key("GV-WEB-OK")
+            self.assertEqual(info["status"], "retryable")
+
+            # 6. 审计落盘不得出现明文密码或 2FA 密钥
+            raw_db_text = (Path(tmp) / "audit.db").read_bytes()
+            self.assertNotIn(b"secret-pw", raw_db_text)
+            self.assertNotIn(b"SECRET2FA", raw_db_text)
+
+            # 7. 同密钥第 2 次绑定新账号被拒；绑定原账号仍可再次重试
+            mismatch = client.post(
+                "/api/tasks",
+                json={"access_key": "GV-WEB-OK", "email": "other@gmail.com", "password": "pw"},
+            )
+            self.assertEqual(mismatch.status_code, 403)
+
+    def test_queue_limit_duplicate_email_rate_limit_and_heartbeat_refund(self):
+        gate = threading.Event()
+        with tempfile.TemporaryDirectory() as tmp:
+            store = KeyStore(Path(tmp) / "audit.db")
+            store.create_keys(count=0, max_attempts=3, custom_keys=["K-1", "K-2", "K-3", "K-HB"])
+
+            def blocking_runner(
+                *, email, password, totp_secret, profile_base_dir, proxy, controller, headless=False, interaction_timeout_sec=300.0
+            ):
+                self.assertTrue(headless)
+                controller.set_state("running", "处理中")
+                if not controller.is_cancelled():
+                    gate.wait(timeout=3.0)
+                if controller.is_cancelled():
+                    return GoogleLoginResult(
+                        success=False,
+                        profile_dir=str(profile_base_dir),
+                        message="取消",
+                    )
+                return GoogleLoginResult(
+                    success=True,
+                    profile_dir=str(profile_base_dir),
+                    message="完成",
+                )
+
+            manager = LoginTaskManager(
+                key_store=store,
+                profile_base_dir=tmp,
+                max_concurrent=1,
+                max_queued=1,
+                heartbeat_timeout_sec=0.08,
+                task_runner=blocking_runner,
+            )
+            client = TestClient(create_app(manager))
+
+            try:
+                # 占用 1 并发
+                r1 = client.post("/api/tasks", json={"access_key": "K-1", "email": "u1@gmail.com", "password": "p"})
+                self.assertEqual(r1.status_code, 200)
+                t1 = r1.json()["task_id"]
+
+                # 同邮箱不可重复并发提交 -> 409
+                dup = client.post("/api/tasks", json={"access_key": "K-2", "email": "U1@gmail.com", "password": "p"})
+                self.assertEqual(dup.status_code, 409)
+
+                # 占用 1 排队位（心跳超时后该排队任务开跑前取消并退还次数）
+                r2 = client.post("/api/tasks", json={"access_key": "K-2", "email": "u2@gmail.com", "password": "p"})
+                self.assertEqual(r2.status_code, 200)
+                t2 = r2.json()["task_id"]
+                snap2 = client.get(f"/api/tasks/{t2}").json()
+                self.assertEqual(snap2["state"], "queued")
+                self.assertIn("安全节点", snap2["message"])
+
+                # 超出 max_concurrent + max_queued -> 429
+                r3 = client.post("/api/tasks", json={"access_key": "K-3", "email": "u3@gmail.com", "password": "p"})
+                self.assertEqual(r3.status_code, 429)
+
+                # 等待排队中的 t2 心跳超时后，即使 t1 仍在阻塞运行，t2 也会立刻被踢出排队释放槽位给 K-3
+                time.sleep(0.15)
+                r3_after_prune = client.post(
+                    "/api/tasks",
+                    json={"access_key": "K-3", "email": "u3@gmail.com", "password": "p"},
+                )
+                self.assertEqual(r3_after_prune.status_code, 200)
+
+                gate.set()
+                for _ in range(50):
+                    info_k2 = store.inspect_key("K-2")
+                    if info_k2 and info_k2["status"] != "in_progress":
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(client.get(f"/api/tasks/{t2}").json()["state"], "failed")
+
+                # K-2 因排队未开跑即掉线已退回次数，仍可再次以 unused 认领
+                attempt_refunded = store.acquire_for_task("K-2", "u2@gmail.com", "t-after-refund")
+                self.assertEqual(attempt_refunded, 1)
+                store.finish_task("K-2", "t-after-refund", success=True, message="ok")
+
+                # 测试连续输错密钥触发 IP 防爆破 429
+                for i in range(12):
+                    resp = client.post(
+                        "/api/tasks",
+                        json={"access_key": f"NOPE-{i}", "email": "x@gmail.com", "password": "p"},
+                    )
+                    if i >= 10:
+                        self.assertEqual(resp.status_code, 429)
+                    else:
+                        self.assertEqual(resp.status_code, 403)
+            finally:
+                gate.set()
+                manager._executor.shutdown(wait=True)
 
     def test_get_lan_ipv4_addresses_filters_loopback_and_clash_tun(self):
         fake_addrinfo = [

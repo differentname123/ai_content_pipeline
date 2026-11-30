@@ -3,13 +3,14 @@
 精简可靠的 Google 账号安全登录与分账号持久化目录模块 (`google_login/login.py`)。
 
 特性：
-- 使用 Patchright + 本机正版有头 Chrome（无 UA 伪装、无脚本注入、拟真物理键鼠操作）
+- 使用 Patchright + 本机正版 Chrome（默认后台 `--headless=new` 零窗口静默核验，零桌面焦点抢占；无脚本注入，拟真物理键鼠操作）
 - 每个账号使用独立目录持久化保存登录态（默认 `W:\\temp\\google_accounts\\<账号目录>`）
 - 遇到验证码、密码错误、风控拦截或异常时，仅保存 PNG 截图并返回清晰中文原因
 - 支持通过 `LoginInteractionController` 对接前端白名单交互（人机画面点击 / 绑定手机号 / 短信验证码）
 """
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import lru_cache
 import os
 from pathlib import Path
 import queue
@@ -18,7 +19,7 @@ import re
 import sys
 import threading
 import time
-from typing import Any, Dict, Iterator, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -103,22 +104,59 @@ class GoogleLoginResult:
     message: str
     profile_dir: str
     screenshot_path: str = ""
+    error_tag: str = ""
 
 
 class LoginInteractionController:
-    """线程安全的前后端交互控制器：严格按白名单暴露页面帧或输入请求。"""
+    """线程安全的前后端交互控制器：严格按白名单暴露页面帧或输入请求，并支持心跳与事件留痕。"""
 
-    def __init__(self, email: str, profile_dir: str = "") -> None:
+    def __init__(
+        self,
+        email: str,
+        profile_dir: str = "",
+        *,
+        heartbeat_timeout_sec: float = 0.0,
+        on_event: Optional[Callable[[str, str], None]] = None,
+    ) -> None:
         self._lock = threading.Lock()
         self.email = email
         self.state = "queued"
-        self.message = "任务已提交，正在排队启动..."
+        self.message = "核验请求已受理，正在排队中..."
         self.profile_dir = profile_dir
         self.screenshot_path = ""
         self.live_frame_bytes = b""
         self.cancelled = False
+        self.heartbeat_timeout_sec = max(0.0, float(heartbeat_timeout_sec))
+        self.last_poll_mono = time.monotonic()
+        self.action_deadline_mono: Optional[float] = None
+        self._on_event = on_event
         self.click_queue: "queue.Queue[Tuple[float, float]]" = queue.Queue()
         self.input_queue: "queue.Queue[Tuple[str, str]]" = queue.Queue()
+
+    def touch_poll(self) -> None:
+        with self._lock:
+            self.last_poll_mono = time.monotonic()
+
+    def set_action_deadline(self, timeout_sec: Optional[float]) -> None:
+        with self._lock:
+            if timeout_sec is not None and float(timeout_sec) > 0:
+                self.action_deadline_mono = time.monotonic() + float(timeout_sec)
+            else:
+                self.action_deadline_mono = None
+
+    def is_heartbeat_stale(self) -> bool:
+        with self._lock:
+            if self.heartbeat_timeout_sec <= 0:
+                return False
+            return (time.monotonic() - self.last_poll_mono) > self.heartbeat_timeout_sec
+
+    def record_audit(self, state: str, note: str) -> None:
+        cb = self._on_event
+        if callable(cb):
+            try:
+                cb(state, note)
+            except Exception:
+                pass
 
     def set_state(
         self,
@@ -138,6 +176,9 @@ class LoginInteractionController:
                 self.screenshot_path = screenshot_path
             if clear_frame and state != "need_captcha":
                 self.live_frame_bytes = b""
+            if state not in ("need_captcha", "need_phone", "need_sms_code"):
+                self.action_deadline_mono = None
+        self.record_audit(state, message)
 
     def update_frame(self, frame_bytes: bytes) -> None:
         with self._lock:
@@ -146,12 +187,14 @@ class LoginInteractionController:
 
     def get_live_frame(self) -> bytes:
         with self._lock:
+            self.last_poll_mono = time.monotonic()
             if self.state != "need_captcha":
                 return b""
             return self.live_frame_bytes
 
     def push_click(self, nx: float, ny: float) -> bool:
         with self._lock:
+            self.last_poll_mono = time.monotonic()
             if self.state != "need_captcha" or self.cancelled:
                 return False
         cx = max(0.0, min(1.0, float(nx)))
@@ -161,6 +204,7 @@ class LoginInteractionController:
 
     def push_input(self, expected_state: str, kind: str, value: str) -> bool:
         with self._lock:
+            self.last_poll_mono = time.monotonic()
             if self.state != expected_state or self.cancelled:
                 return False
         self.input_queue.put((kind, str(value or "").strip()))
@@ -173,15 +217,28 @@ class LoginInteractionController:
 
     def is_cancelled(self) -> bool:
         with self._lock:
-            return self.cancelled
+            if self.cancelled:
+                return True
+            if self.heartbeat_timeout_sec > 0 and (time.monotonic() - self.last_poll_mono) > self.heartbeat_timeout_sec:
+                self.cancelled = True
+                self.live_frame_bytes = b""
+                return True
+            return False
 
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:
+            remaining_sec: Optional[int] = None
+            if (
+                self.state in ("need_captcha", "need_phone", "need_sms_code")
+                and self.action_deadline_mono is not None
+            ):
+                remaining_sec = max(0, int(round(self.action_deadline_mono - time.monotonic())))
             return {
                 "state": self.state,
                 "message": self.message,
                 "has_live_frame": bool(self.state == "need_captcha" and self.live_frame_bytes),
                 "has_screenshot": bool(self.state == "failed" and self.screenshot_path),
+                "remaining_sec": remaining_sec,
             }
 
 
@@ -228,28 +285,102 @@ def _save_screenshot(page: Any, email: str, tag: str) -> str:
         return ""
 
 
-@contextmanager
-def _open_safe_chrome(profile_dir: str, proxy: Optional[str]) -> Iterator[Tuple[Any, Any]]:
-    """使用 Patchright + 本机正版有头 Chrome 打开指定账号目录，退出时自动释放资源与锁。"""
-    os.makedirs(profile_dir, exist_ok=True)
+@lru_cache(maxsize=1)
+def _detect_desktop_chrome_ua() -> Optional[str]:
+    """读取本机已安装 Chrome 主版本号并构造一致的桌面 User-Agent（消除 --headless=new 下的 HeadlessChrome 标识）。"""
+    if os.name != "nt":
+        return None
+    major: Optional[str] = None
+    try:
+        import winreg
+
+        for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            for sub in (r"SOFTWARE\Google\Chrome\BLBeacon", r"SOFTWARE\WOW6432Node\Google\Chrome\BLBeacon"):
+                try:
+                    with winreg.OpenKey(root, sub) as key:
+                        ver, _ = winreg.QueryValueEx(key, "version")
+                        m = re.match(r"^(\d+)\.", str(ver or ""))
+                        if m:
+                            major = m.group(1)
+                            break
+                except OSError:
+                    continue
+            if major:
+                break
+    except Exception:
+        pass
+
+    if not major:
+        for env_key in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+            base = os.environ.get(env_key, "")
+            app_dir = os.path.join(base, "Google", "Chrome", "Application") if base else ""
+            if app_dir and os.path.isdir(app_dir):
+                vers = [n for n in os.listdir(app_dir) if re.match(r"^\d+\.\d+\.\d+\.\d+$", n)]
+                if vers:
+                    latest = max(vers, key=lambda v: tuple(int(p) for p in v.split(".")))
+                    major = latest.split(".", 1)[0]
+                    break
+
+    if not major:
+        return None
+    return (
+        f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        f"(KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+    )
+
+
+def _build_chrome_launch_options(
+    profile_dir: str,
+    proxy: Optional[str],
+    *,
+    headless: bool = True,
+) -> Dict[str, Any]:
+    """构建 Patchright Chrome 启动参数；后台静默模式使用 --headless=new 零桌面窗口且不抢占前台焦点。"""
     effective_proxy = get_proxy_url() if proxy is None else (proxy.strip() or None)
+    args = [
+        "--disable-restore-session-state",
+        "--no-default-browser-check",
+        "--mute-audio",
+    ]
+    if headless:
+        args.extend(
+            [
+                "--headless=new",
+                "--window-size=1280,820",
+                "--disable-renderer-backgrounding",
+                "--disable-background-timer-throttling",
+                "--disable-backgrounding-occluded-windows",
+            ]
+        )
+        desktop_ua = _detect_desktop_chrome_ua()
+        if desktop_ua:
+            args.append(f"--user-agent={desktop_ua}")
+
+    launch_kwargs: Dict[str, Any] = {
+        "user_data_dir": profile_dir,
+        "channel": "chrome",
+        "headless": False,
+        "no_viewport": True,
+        "args": args,
+    }
+    if effective_proxy:
+        launch_kwargs["proxy"] = {"server": effective_proxy}
+    return launch_kwargs
+
+
+@contextmanager
+def _open_safe_chrome(
+    profile_dir: str,
+    proxy: Optional[str],
+    *,
+    headless: bool = True,
+) -> Iterator[Tuple[Any, Any]]:
+    """使用 Patchright + 本机正版 Chrome 打开指定账号目录，退出时自动释放资源与锁。"""
+    os.makedirs(profile_dir, exist_ok=True)
+    launch_kwargs = _build_chrome_launch_options(profile_dir, proxy, headless=headless)
 
     with _user_data_dir_lock(profile_dir, timeout=USER_DATA_LOCK_TIMEOUT_SEC):
         with sync_playwright() as pw:
-            launch_kwargs = {
-                "user_data_dir": profile_dir,
-                "channel": "chrome",
-                "headless": False,
-                "no_viewport": True,
-                "args": [
-                    "--disable-restore-session-state",
-                    "--no-default-browser-check",
-                    "--mute-audio",
-                ],
-            }
-            if effective_proxy:
-                launch_kwargs["proxy"] = {"server": effective_proxy}
-
             context = pw.chromium.launch_persistent_context(**launch_kwargs)
             try:
                 context.set_default_timeout(45000)
@@ -261,10 +392,6 @@ def _open_safe_chrome(profile_dir: str, proxy: Optional[str]) -> Iterator[Tuple[
                             extra_page.close()
                         except Exception:
                             pass
-                try:
-                    page.bring_to_front()
-                except Exception:
-                    pass
                 yield context, page
             finally:
                 try:
@@ -579,9 +706,10 @@ def _interact_captcha(
     timeout_sec: float = 300.0,
 ) -> Optional[Tuple[str, str]]:
     """白名单 1：向前端推送人机验证画面并中继用户点击，直到脱离人机验证页。"""
+    controller.set_action_deadline(timeout_sec)
     controller.set_state(
         "need_captcha",
-        "请轻触下方验证区域完成安全确认，系统将在确认后自动续跑",
+        "请直接在下方实时画面上点击验证框或按提示选图，系统会立即同步操作",
     )
     deadline = time.monotonic() + timeout_sec
 
@@ -754,6 +882,11 @@ def _format_phone_retry_prompt(err_txt: str) -> str:
     return "该手机号无法通过验证，请换一个新手机号重试（默认 +86，直接填 11 位即可）"
 
 
+def _mask_phone_tail(phone: str) -> str:
+    digits = re.sub(r"\D+", "", str(phone or ""))
+    return f"尾号{digits[-4:]}" if len(digits) >= 4 else "未知号码"
+
+
 def _interact_phone_binding(
     page: Any,
     context: Any,
@@ -771,10 +904,13 @@ def _interact_phone_binding(
             if phone_loc is None:
                 return "phone_input_missing", "当前节点触发手机或身份验证，请查看现场截图"
 
+            controller.set_action_deadline(timeout_sec)
             controller.set_state("need_phone", prompt_msg)
             raw_phone = _wait_user_input(controller, "phone", timeout_sec)
             if not raw_phone:
-                return "phone_timeout", "等待输入手机号超时或已取消"
+                if controller.is_cancelled():
+                    return "cancelled", "前端页面已关闭或用户取消了核验"
+                return "phone_timeout", "等待输入手机号超时"
 
             try:
                 phone_number, is_china = normalize_phone_number(raw_phone)
@@ -782,6 +918,8 @@ def _interact_phone_binding(
                 prompt_msg = f"{exc}，请重新输入手机号（默认 +86，直接填 11 位数字即可）"
                 continue
 
+            tail = _mask_phone_tail(phone_number)
+            controller.record_audit("phone_submit", f"第{attempt}次提交手机号({tail})")
             controller.set_state("running", "正在提交手机号并触发验证短信，请稍候...")
             if is_china:
                 _select_china_country(page)
@@ -834,6 +972,7 @@ def _interact_phone_binding(
             )
             if can_retry_phone:
                 prompt_msg = _format_phone_retry_prompt(err_txt)
+                controller.record_audit("phone_rejected", f"第{attempt}次手机号({tail})被拒: {err_txt or '未进入短信页'}")
                 logger.warning(
                     f"[GoogleLogin] 手机号不可用，回退等待换号 ({attempt}/{_MAX_PHONE_ATTEMPTS}) | email={email} | 提示={err_txt}"
                 )
@@ -849,6 +988,7 @@ def _interact_phone_binding(
     if sms_loc is None:
         return "sms_input_missing", "未检测到短信验证码输入框，请查看截图"
 
+    controller.set_action_deadline(timeout_sec)
     controller.set_state("need_sms_code", "验证短信已触发，请输入收到的短信验证码")
     sms_code = _wait_user_input(controller, "sms_code", timeout_sec)
     if not sms_code:
@@ -1089,6 +1229,8 @@ def login_google_account(
     profile_base_dir: str = DEFAULT_PROFILE_BASE_DIR,
     proxy: Optional[str] = None,
     keep_open_on_captcha: bool = False,
+    interaction_timeout_sec: float = 300.0,
+    headless: Optional[bool] = None,
     controller: Optional[LoginInteractionController] = None,
 ) -> GoogleLoginResult:
     """
@@ -1100,6 +1242,8 @@ def login_google_account(
     :param profile_base_dir: 账号留存根目录（每个账号自动落盘在独立子目录）
     :param proxy: 代理地址；`None` 使用 `config/config.json` 默认代理，`""` 表示直连
     :param keep_open_on_captcha: 遇人机/手机验证时是否保持窗口开启等待人工查看或关闭
+    :param interaction_timeout_sec: 单次人机/手机交互最大等待秒数
+    :param headless: 是否后台无窗静默运行；`None` 时 Web 交互模式或无需本地弹窗时自动静默
     :param controller: 可选交互控制器（供 Web 前端白名单交互使用）
     """
     clean_email = str(email or "").strip()
@@ -1107,20 +1251,25 @@ def login_google_account(
     if not clean_email or "@" not in clean_email:
         msg = f"邮箱格式无效：{email!r}"
         _notify_controller(controller, "failed", msg)
-        return GoogleLoginResult(False, msg, "")
+        return GoogleLoginResult(False, msg, "", error_tag="invalid_email")
     if not clean_password:
         msg = "账号密码不能为空"
         _notify_controller(controller, "failed", msg)
-        return GoogleLoginResult(False, msg, "")
+        return GoogleLoginResult(False, msg, "", error_tag="invalid_password")
 
+    effective_headless = (
+        bool(headless)
+        if headless is not None
+        else (True if controller is not None else not bool(keep_open_on_captcha))
+    )
     profile_dir = get_account_profile_dir(clean_email, profile_base_dir)
     if controller is not None:
         controller.set_state("running", "正在初始化高信誉安全环境...", profile_dir=profile_dir)
-    logger.info(f"[GoogleLogin] 开始核验/登录 | email={clean_email} | dir={profile_dir}")
+    logger.info(f"[GoogleLogin] 开始核验/登录 | email={clean_email} | silent={effective_headless} | dir={profile_dir}")
 
     current_page: Any = None
     try:
-        with _open_safe_chrome(profile_dir, proxy) as (context, page):
+        with _open_safe_chrome(profile_dir, proxy, headless=effective_headless) as (context, page):
             current_page = page
             _notify_controller(controller, "running", "正在建立安全核验连接...")
             page.goto(GOOGLE_VERIFY_URL, wait_until="domcontentloaded", timeout=60000)
@@ -1142,8 +1291,8 @@ def login_google_account(
 
             for _ in range(5):
                 if controller is not None and controller.is_cancelled():
-                    _notify_controller(controller, "failed", "核验任务已取消")
-                    return GoogleLoginResult(False, "核验任务已取消", profile_dir)
+                    _notify_controller(controller, "failed", "核验任务已取消或连接已断开")
+                    return GoogleLoginResult(False, "核验任务已取消或连接已断开", profile_dir, error_tag="cancelled")
 
                 err = None
                 for step_desc, step_fn in (
@@ -1152,6 +1301,9 @@ def login_google_account(
                     ("正在核验双重安全凭证...", lambda: _step_enter_totp(page, context, clean_email, totp_secret)),
                     ("正在确认最终核验结果...", lambda: _step_confirm_logged_in(page, context, clean_email)),
                 ):
+                    if controller is not None and controller.is_cancelled():
+                        _notify_controller(controller, "failed", "核验任务已取消或连接已断开")
+                        return GoogleLoginResult(False, "核验任务已取消或连接已断开", profile_dir, error_tag="cancelled")
                     _notify_controller(controller, "running", step_desc)
                     err = step_fn()
                     if err is not None:
@@ -1166,17 +1318,23 @@ def login_google_account(
                 tag, cn_msg = err
                 if controller is not None:
                     if tag == "captcha":
-                        resolved = _interact_captcha(page, context, clean_email, controller)
+                        resolved = _interact_captcha(
+                            page, context, clean_email, controller, timeout_sec=interaction_timeout_sec
+                        )
                         if resolved is None:
                             continue
                         tag, cn_msg = resolved
                     if tag == "phone_verify":
-                        resolved = _interact_phone_binding(page, context, clean_email, controller)
+                        resolved = _interact_phone_binding(
+                            page, context, clean_email, controller, timeout_sec=interaction_timeout_sec
+                        )
                         if resolved is None:
                             continue
                         tag, cn_msg = resolved
                         if tag == "captcha":
-                            resolved2 = _interact_captcha(page, context, clean_email, controller)
+                            resolved2 = _interact_captcha(
+                                page, context, clean_email, controller, timeout_sec=interaction_timeout_sec
+                            )
                             if resolved2 is None:
                                 continue
                             tag, cn_msg = resolved2
@@ -1192,20 +1350,26 @@ def login_google_account(
                     print(notice)
                     if _wait_until_browser_closed(context, page, clean_email):
                         return GoogleLoginResult(True, "人工处理后已登录成功，会话已保存到指定目录", profile_dir)
-                return GoogleLoginResult(False, cn_msg, profile_dir, shot)
+                return GoogleLoginResult(False, cn_msg, profile_dir, shot, error_tag=tag)
 
             shot = _save_screenshot(page, clean_email, "max_rounds")
             msg = "多次核验后仍未完成，请查看现场截图"
             if controller is not None:
                 controller.set_state("failed", msg, screenshot_path=shot)
-            return GoogleLoginResult(False, msg, profile_dir, shot)
+            return GoogleLoginResult(False, msg, profile_dir, shot, error_tag="max_rounds")
     except Exception as exc:
         shot = _save_screenshot(current_page, clean_email, "exception")
         logger.exception(f"[GoogleLogin] 核验过程发生异常: {exc} | 截图={shot}")
         ui_msg = "核验通道出现临时异常，请稍后重试并查看现场截图"
         if controller is not None:
             controller.set_state("failed", ui_msg, screenshot_path=shot)
-        return GoogleLoginResult(False, ui_msg if controller is not None else f"登录过程发生异常：{exc}", profile_dir, shot)
+        return GoogleLoginResult(
+            False,
+            ui_msg if controller is not None else f"登录过程发生异常：{exc}",
+            profile_dir,
+            shot,
+            error_tag="exception",
+        )
 
 
 if __name__ == "__main__":

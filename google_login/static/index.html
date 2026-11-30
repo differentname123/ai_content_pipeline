@@ -253,22 +253,114 @@
       color: var(--warn-text);
       font-weight: 600;
     }
+    .status-box-action {
+      background: #f0f7ff;
+      border: 2px solid var(--primary);
+      box-shadow: 0 8px 24px rgba(26, 115, 232, 0.12);
+    }
+    .action-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .action-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: #dbeafe;
+      color: #1d4ed8;
+      font-size: 12.5px;
+      font-weight: 700;
+    }
+    .pulse-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #ef4444;
+      animation: pulse-dot 1.2s ease-in-out infinite;
+    }
+    @keyframes pulse-dot {
+      0%, 100% { transform: scale(1); opacity: 1; }
+      50% { transform: scale(1.35); opacity: 0.45; }
+    }
+    .countdown-badge {
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      background: #e2e8f0;
+      color: #334155;
+      font-variant-numeric: tabular-nums;
+    }
+    .countdown-badge.urgent {
+      background: #fee2e2;
+      color: #b91c1c;
+    }
+    .captcha-action-bar {
+      margin-top: 14px;
+      padding: 10px 13px;
+      border-radius: 12px 12px 0 0;
+      background: linear-gradient(135deg, #1d4ed8, #0284c7);
+      color: #ffffff;
+      font-size: 13.5px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
     .captcha-stage {
       position: relative;
-      margin-top: 14px;
-      border: 2px solid var(--primary);
-      border-radius: 12px;
+      margin-top: 0;
+      min-height: 220px;
+      border: 2px solid #1d4ed8;
+      border-top: none;
+      border-radius: 0 0 12px 12px;
       overflow: hidden;
       background: #0f172a;
       cursor: crosshair;
       user-select: none;
       touch-action: manipulation;
     }
+    .captcha-loading {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #cbd5e1;
+      font-size: 13.5px;
+      padding: 16px;
+      text-align: center;
+    }
     .captcha-stage img {
+      position: relative;
+      z-index: 1;
       display: block;
       width: 100%;
       height: auto;
       touch-action: manipulation;
+      -webkit-user-drag: none;
+    }
+    .captcha-feedback {
+      margin-top: 10px;
+      padding: 8px 11px;
+      border-radius: 8px;
+      background: #ffffff;
+      border: 1px solid #bfdbfe;
+      color: #1e40af;
+      font-size: 12.5px;
+      font-weight: 600;
+    }
+    .queue-hint {
+      margin-top: 10px;
+      font-size: 12.5px;
+      color: #64748b;
     }
     .click-ripple {
       position: absolute;
@@ -395,20 +487,20 @@
         </div>
         <div>
           <h1>Google 安全核验通道</h1>
-          <p class="subtitle">高信誉环境自动化风险过验证服务</p>
+          <p class="subtitle">云端高信誉环境 · 风险降级与过扫码核验终端</p>
         </div>
       </div>
 
       <div class="pill-row">
-        <span class="pill"><span class="dot"></span>通道在线</span>
-        <span class="pill">独立隔离环境</span>
-        <span class="pill">风险过验证 / 过扫码</span>
+        <span class="pill"><span class="dot"></span>节点在线 · 实时调度</span>
+        <span class="pill">纯净独立环境</span>
+        <span class="pill">风险降级 · 过扫码</span>
       </div>
 
       <div class="notice-banner">
         <div>
-          <strong>服务须知（请先阅读）</strong>
-          提交后系统将立即分配高信誉独立环境并消耗核验资源。若账号本身已被封禁、停用或存在固有风控异常，恕不退款，请确认后再提交。
+          <strong>核验说明与资源约定</strong>
+          提交后系统将实时调度专属高信誉节点并核销单次核验配额。若目标账号本身已被停用、封禁或触发硬性风控限制，已消耗资源恕不退款，请核实账号状态后再提交。
         </div>
       </div>
 
@@ -416,11 +508,11 @@
       <form id="verify-form" class="form-grid">
         <div class="field">
           <label for="access-key"><span>访问密钥<span class="req">*</span></span></label>
-          <input id="access-key" type="password" placeholder="请输入服务授权密钥" required />
+          <input id="access-key" type="password" placeholder="请输入授权密钥（单码仅限绑定首个账号）" required />
         </div>
         <div class="field">
           <label for="email"><span>Google 账号<span class="req">*</span></span></label>
-          <input id="email" type="email" placeholder="请输入需过验证的 Gmail 邮箱" required />
+          <input id="email" type="email" placeholder="请输入需过检的 Gmail 邮箱" required />
         </div>
         <div class="field">
           <label for="password"><span>账号密码<span class="req">*</span></span></label>
@@ -428,93 +520,110 @@
         </div>
         <div class="field">
           <label for="totp"><span>2FA 密钥</span><span class="opt">选填</span></label>
-          <input id="totp" type="text" placeholder="如已开启两步验证，请填写 Base32 密钥" />
+          <input id="totp" type="text" placeholder="已开启两步验证请填入 Base32 密钥" />
         </div>
         <div style="margin-top:4px;">
-          <button id="submit-btn" type="submit" class="btn btn-primary">立即开始核验</button>
+          <button id="submit-btn" type="submit" class="btn btn-primary">启动环境核验</button>
         </div>
         <div id="form-error" class="form-error"></div>
       </form>
 
       <!-- 运行态视图（仅按白名单呈现） -->
       <div id="task-panel" class="hidden">
-        <!-- 默认纯文字进度 -->
+        <!-- 默认纯文字进度（含排队提示） -->
         <div id="view-running" class="status-box hidden">
           <div class="progress-wrap">
             <div class="spinner"></div>
-            <div class="status-title">安全核验进行中</div>
-            <div id="running-msg" class="status-msg">正在安全通道中处理，请耐心等待...</div>
+            <div id="running-title" class="status-title">高信誉环境核验中</div>
+            <div id="running-msg" class="status-msg">正在高信誉隔离环境中执行风险校验，请稍候...</div>
+            <div id="queue-hint" class="queue-hint hidden">排队尚未接入执行前若主动退出，不会消耗本次配额</div>
           </div>
           <div class="actions">
-            <button id="cancel-btn" type="button" class="btn btn-secondary">取消核验</button>
+            <button id="cancel-btn" type="button" class="btn btn-secondary">终止本次核验</button>
           </div>
         </div>
 
         <!-- 白名单 1：安全确认点击 -->
-        <div id="view-captcha" class="status-box hidden">
-          <div class="status-title">需要您配合完成安全确认</div>
-          <div id="captcha-msg" class="status-msg">请轻触下方验证区域完成安全确认。</div>
-          <div id="captcha-stage" class="captcha-stage">
-            <img id="captcha-img" alt="安全确认画面" />
+        <div id="view-captcha" class="status-box status-box-action hidden">
+          <div class="action-head">
+            <span class="action-badge"><span class="pulse-dot"></span>人机交互确认</span>
+            <span id="captcha-countdown" class="countdown-badge hidden"></span>
           </div>
+          <div class="status-title">请配合完成安全组件点选</div>
+          <div id="captcha-msg" class="status-msg">请直接在下方实时画面中点选验证框或按提示完成选图，系统将即时回传响应。</div>
+          <div class="captcha-action-bar">
+            <span>👇 实时远程交互画布 · 请直接点选目标区域（非静态预览）</span>
+          </div>
+          <div id="captcha-stage" class="captcha-stage">
+            <div id="captcha-loading" class="captcha-loading">正在同步远程交互画面，请稍候...</div>
+            <img id="captcha-img" alt="实时人机交互画面" draggable="false" class="hidden" />
+          </div>
+          <div id="captcha-feedback" class="captcha-feedback">提示：轻触上方画面目标位置即可即时回传操作；如弹出多步验证图，请按提示继续点选。</div>
           <div class="actions actions-left">
-            <button id="cancel-captcha-btn" type="button" class="btn btn-secondary">取消核验</button>
+            <button id="cancel-captcha-btn" type="button" class="btn btn-secondary">终止核验</button>
           </div>
         </div>
 
         <!-- 白名单 2：手机号核验（不展示后台画面） -->
-        <div id="view-phone" class="status-box hidden">
-          <div class="status-title">需要核验手机号码</div>
-          <div id="phone-msg" class="status-msg">默认中国区号 +86，直接输入 11 位手机号即可；如需其他国家请以 +区号 开头。</div>
-          <div class="inline-form">
-            <input id="phone-input" type="text" placeholder="默认 +86，直接输入手机号（如 13800138000）" />
-            <button id="phone-submit-btn" type="button" class="btn btn-primary btn-inline">提交手机号</button>
+        <div id="view-phone" class="status-box status-box-action hidden">
+          <div class="action-head">
+            <span class="action-badge"><span class="pulse-dot"></span>短信通道核验</span>
+            <span id="phone-countdown" class="countdown-badge hidden"></span>
           </div>
+          <div class="status-title">请填写接收核验短信的手机号</div>
+          <div id="phone-msg" class="status-msg">默认识别中国区号 +86，直接输入 11 位手机号即可；境外号码请以 +区号 开头。</div>
+          <form id="phone-form" class="inline-form">
+            <input id="phone-input" type="text" placeholder="默认 +86，直接输入手机号（如 13800138000）" />
+            <button id="phone-submit-btn" type="submit" class="btn btn-primary btn-inline">提交手机号</button>
+          </form>
           <div id="phone-error" class="form-error"></div>
           <div class="actions actions-left">
-            <button id="cancel-phone-btn" type="button" class="btn btn-secondary">取消核验</button>
+            <button id="cancel-phone-btn" type="button" class="btn btn-secondary">终止核验</button>
           </div>
         </div>
 
         <!-- 白名单 3：短信验证码（不展示后台画面） -->
-        <div id="view-sms" class="status-box hidden">
-          <div class="status-title">需要输入短信验证码</div>
-          <div id="sms-msg" class="status-msg">请输入手机收到的短信验证码。</div>
-          <div class="inline-form">
-            <input id="sms-input" type="text" placeholder="请输入短信验证码" />
-            <button id="sms-submit-btn" type="button" class="btn btn-primary btn-inline">确认提交</button>
+        <div id="view-sms" class="status-box status-box-action hidden">
+          <div class="action-head">
+            <span class="action-badge"><span class="pulse-dot"></span>动态验证码校验</span>
+            <span id="sms-countdown" class="countdown-badge hidden"></span>
           </div>
+          <div class="status-title">请输入收到的短信验证码</div>
+          <div id="sms-msg" class="status-msg">请输入手机收到的 6 位短信验证码并确认提交。</div>
+          <form id="sms-form" class="inline-form">
+            <input id="sms-input" type="text" placeholder="请输入短信验证码" />
+            <button id="sms-submit-btn" type="submit" class="btn btn-primary btn-inline">确认提交</button>
+          </form>
           <div id="sms-error" class="form-error"></div>
           <div class="actions actions-left">
-            <button id="cancel-sms-btn" type="button" class="btn btn-secondary">取消核验</button>
+            <button id="cancel-sms-btn" type="button" class="btn btn-secondary">终止核验</button>
           </div>
         </div>
 
         <!-- 核验通过 -->
         <div id="view-success" class="status-box result-ok hidden">
-          <div class="status-title">核验通过</div>
+          <div class="status-title">风险核验已通过</div>
           <div id="success-msg" class="status-msg"></div>
           <div class="actions actions-left">
-            <button id="reset-ok-btn" type="button" class="btn btn-primary btn-inline">核验下一个账号</button>
+            <button id="reset-ok-btn" type="button" class="btn btn-primary btn-inline">继续核验其他账号</button>
           </div>
         </div>
 
         <!-- 核验未通过 + 现场截图 -->
         <div id="view-failed" class="status-box result-err hidden">
-          <div class="status-title">核验未通过</div>
+          <div class="status-title">本次核验未通过</div>
           <div id="failed-msg" class="status-msg"></div>
-          <img id="failed-shot" class="shot-preview hidden" alt="核验异常截图" />
-          <div class="failed-support-tip">如需排查或售后协助，请附带以上截图联系售后 QQ：<strong>2912883162</strong></div>
+          <img id="failed-shot" class="shot-preview hidden" alt="核验现场截图" />
           <div class="actions actions-left">
-            <button id="reset-err-btn" type="button" class="btn btn-secondary">返回重新提交</button>
+            <button id="reset-err-btn" type="button" class="btn btn-secondary">返回调整并重试</button>
           </div>
         </div>
       </div>
 
       <div class="support-bar">
-        <span>遇到核验问题或需要售后支持？</span>
-        <span class="support-qq">
-          售后 QQ <span class="qq-badge">2912883162</span>
+        <span>如遇不可抗系统异常需人工复核</span>
+        <span class="support-qq" style="font-weight:500;color:var(--muted);">
+          技术支持 QQ <span class="qq-badge">2912883162</span>
           <button id="copy-qq-btn" type="button" class="copy-btn">复制</button>
         </span>
       </div>
@@ -538,15 +647,34 @@
 
     const captchaStage = document.getElementById("captcha-stage");
     const captchaImg = document.getElementById("captcha-img");
+    const captchaLoading = document.getElementById("captcha-loading");
+    const captchaFeedback = document.getElementById("captcha-feedback");
     const phoneInput = document.getElementById("phone-input");
     const phoneError = document.getElementById("phone-error");
+    const phoneSubmitBtn = document.getElementById("phone-submit-btn");
     const smsInput = document.getElementById("sms-input");
     const smsError = document.getElementById("sms-error");
+    const smsSubmitBtn = document.getElementById("sms-submit-btn");
     const failedShot = document.getElementById("failed-shot");
+    const defaultTitle = "Google 安全核验通道";
 
     let currentTaskId = null;
     let statusTimer = null;
     let frameTimer = null;
+    let lastState = "";
+    let clickCount = 0;
+
+    function updateCountdown(elId, remainingSec) {
+      const el = document.getElementById(elId);
+      if (!el) return;
+      if (typeof remainingSec === "number" && remainingSec >= 0) {
+        el.textContent = `请在 ${remainingSec} 秒内操作`;
+        el.classList.remove("hidden");
+        el.classList.toggle("urgent", remainingSec <= 25);
+      } else {
+        el.classList.add("hidden");
+      }
+    }
 
     function showOnlyView(name) {
       Object.entries(views).forEach(([k, el]) => {
@@ -567,11 +695,19 @@
     function resetToForm() {
       clearTimers();
       currentTaskId = null;
+      lastState = "";
+      clickCount = 0;
+      document.title = defaultTitle;
       captchaImg.removeAttribute("src");
+      captchaImg.classList.add("hidden");
+      captchaLoading.classList.remove("hidden");
+      captchaFeedback.textContent = "提示：轻触上方画面目标位置即可直接操作，如弹出选图框请继续点击确认。";
       failedShot.removeAttribute("src");
       failedShot.classList.add("hidden");
       phoneInput.value = "";
       smsInput.value = "";
+      phoneSubmitBtn.disabled = false;
+      smsSubmitBtn.disabled = false;
       phoneError.style.display = "none";
       smsError.style.display = "none";
       taskPanel.classList.add("hidden");
@@ -595,7 +731,22 @@
         frameTimer = null;
       }
       captchaImg.removeAttribute("src");
+      captchaImg.classList.add("hidden");
+      captchaLoading.classList.remove("hidden");
     }
+
+    captchaImg.addEventListener("load", () => {
+      if (captchaImg.naturalWidth > 0) {
+        captchaImg.classList.remove("hidden");
+        captchaLoading.classList.add("hidden");
+      }
+    });
+
+    captchaImg.addEventListener("error", () => {
+      if (lastState === "need_captcha" && captchaImg.classList.contains("hidden")) {
+        captchaLoading.classList.remove("hidden");
+      }
+    });
 
     async function pollTaskStatus() {
       if (!currentTaskId) return;
@@ -604,13 +755,29 @@
         if (!resp.ok) return;
         const data = await resp.json();
         const st = data.state;
+        const enteredNewState = st !== lastState;
+        lastState = st;
+
+        if (st === "need_captcha" || st === "need_phone" || st === "need_sms_code") {
+          document.title = `【请操作】${defaultTitle}`;
+        } else {
+          document.title = defaultTitle;
+        }
 
         if (st === "queued" || st === "running") {
           stopFramePolling();
-          document.getElementById("running-msg").textContent = data.message || "正在安全通道中处理，请稍候...";
+          clickCount = 0;
+          document.getElementById("running-title").textContent = st === "queued" ? "节点队列调度中" : "高信誉环境核验中";
+          document.getElementById("running-msg").textContent = data.message || "正在高信誉隔离环境中执行风险校验，请稍候...";
+          document.getElementById("queue-hint").classList.toggle("hidden", st !== "queued");
           showOnlyView("running");
         } else if (st === "need_captcha") {
-          document.getElementById("captcha-msg").textContent = data.message || "请轻触下方验证区域完成安全确认";
+          if (enteredNewState) {
+            clickCount = 0;
+            captchaFeedback.textContent = "提示：轻触上方画面目标位置即可即时回传操作；如弹出多步验证图，请按提示继续点选。";
+          }
+          document.getElementById("captcha-msg").textContent = data.message || "请直接在下方实时画面中点选验证框或按提示完成选图";
+          updateCountdown("captcha-countdown", data.remaining_sec);
           showOnlyView("captcha");
           startFramePolling();
         } else if (st === "need_phone") {
@@ -620,11 +787,15 @@
           phoneMsgEl.textContent = pMsg;
           const isRetryWarn = /次数过多|换一个|无法|无效|错误/.test(pMsg);
           phoneMsgEl.className = isRetryWarn ? "status-msg status-msg-warn" : "status-msg";
+          updateCountdown("phone-countdown", data.remaining_sec);
           showOnlyView("phone");
+          if (enteredNewState) phoneInput.focus();
         } else if (st === "need_sms_code") {
           stopFramePolling();
           document.getElementById("sms-msg").textContent = data.message || "请输入收到的短信验证码";
+          updateCountdown("sms-countdown", data.remaining_sec);
           showOnlyView("sms");
+          if (enteredNewState) smsInput.focus();
         } else if (st === "success") {
           clearTimers();
           stopFramePolling();
@@ -672,9 +843,12 @@
           return;
         }
         currentTaskId = data.task_id;
+        lastState = data.state || "queued";
         verifyForm.classList.add("hidden");
         taskPanel.classList.remove("hidden");
-        document.getElementById("running-msg").textContent = data.message || "核验请求已受理...";
+        document.getElementById("running-title").textContent = lastState === "queued" ? "节点队列调度中" : "高信誉环境核验中";
+        document.getElementById("running-msg").textContent = data.message || "已受理，正在接入高信誉环境...";
+        document.getElementById("queue-hint").classList.toggle("hidden", lastState !== "queued");
         showOnlyView("running");
         pollTaskStatus();
         statusTimer = setInterval(pollTaskStatus, 600);
@@ -698,49 +872,74 @@
       captchaStage.appendChild(ripple);
       setTimeout(() => ripple.remove(), 560);
 
-      await fetch(`/api/tasks/${currentTaskId}/click`, {
+      clickCount += 1;
+      const countNow = clickCount;
+      captchaFeedback.textContent = `✓ 已发送第 ${countNow} 次点击操作，正在同步页面响应（若弹出新验证图片请继续点击）`;
+
+      const resp = await fetch(`/api/tasks/${currentTaskId}/click`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ nx, ny }),
-      });
+      }).catch(() => null);
+      if (!resp || !resp.ok) {
+        captchaFeedback.textContent = "点击同步失败或阶段已切换，请稍候刷新状态";
+      }
     });
 
-    document.getElementById("phone-submit-btn").addEventListener("click", async () => {
-      if (!currentTaskId) return;
+    document.getElementById("phone-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!currentTaskId || phoneSubmitBtn.disabled) return;
       phoneError.style.display = "none";
       const phone = phoneInput.value.trim();
-      const resp = await fetch(`/api/tasks/${currentTaskId}/phone`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ phone }),
-      });
-      if (!resp.ok) {
-        const data = await resp.json().catch(() => ({}));
-        phoneError.textContent = data.detail || "提交手机号失败";
+      phoneSubmitBtn.disabled = true;
+      try {
+        const resp = await fetch(`/api/tasks/${currentTaskId}/phone`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ phone }),
+        });
+        if (!resp.ok) {
+          const data = await resp.json().catch(() => ({}));
+          phoneError.textContent = data.detail || "提交手机号失败";
+          phoneError.style.display = "block";
+          return;
+        }
+        phoneInput.value = "";
+        pollTaskStatus();
+      } catch (_err) {
+        phoneError.textContent = "网络提交异常，请重试";
         phoneError.style.display = "block";
-        return;
+      } finally {
+        phoneSubmitBtn.disabled = false;
       }
-      phoneInput.value = "";
-      pollTaskStatus();
     });
 
-    document.getElementById("sms-submit-btn").addEventListener("click", async () => {
-      if (!currentTaskId) return;
+    document.getElementById("sms-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!currentTaskId || smsSubmitBtn.disabled) return;
       smsError.style.display = "none";
       const code = smsInput.value.trim();
-      const resp = await fetch(`/api/tasks/${currentTaskId}/sms_code`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code }),
-      });
-      if (!resp.ok) {
-        const data = await resp.json().catch(() => ({}));
-        smsError.textContent = data.detail || "提交验证码失败";
+      smsSubmitBtn.disabled = true;
+      try {
+        const resp = await fetch(`/api/tasks/${currentTaskId}/sms_code`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code }),
+        });
+        if (!resp.ok) {
+          const data = await resp.json().catch(() => ({}));
+          smsError.textContent = data.detail || "提交验证码失败";
+          smsError.style.display = "block";
+          return;
+        }
+        smsInput.value = "";
+        pollTaskStatus();
+      } catch (_err) {
+        smsError.textContent = "网络提交异常，请重试";
         smsError.style.display = "block";
-        return;
+      } finally {
+        smsSubmitBtn.disabled = false;
       }
-      smsInput.value = "";
-      pollTaskStatus();
     });
 
     async function cancelCurrentTask() {
