@@ -1,0 +1,586 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Google 账号安全登录服务</title>
+  <style>
+    :root {
+      --bg: #f4f6fb;
+      --card: #ffffff;
+      --text: #162033;
+      --muted: #5a6578;
+      --border: #dfe5f0;
+      --primary: #1a73e8;
+      --primary-hover: #1558b3;
+      --warn-bg: #fff8e6;
+      --warn-border: #f5c35c;
+      --warn-text: #7a4b00;
+      --ok-bg: #edf8f1;
+      --ok-border: #7fd49e;
+      --ok-text: #146336;
+      --err-bg: #fef0f0;
+      --err-border: #f3a1a1;
+      --err-text: #9b1c1c;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 28px 16px 48px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.55;
+    }
+    .container {
+      max-width: 780px;
+      margin: 0 auto;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 24px 26px;
+      box-shadow: 0 8px 28px rgba(22, 32, 51, 0.06);
+    }
+    h1 {
+      margin: 0 0 6px;
+      font-size: 22px;
+      font-weight: 700;
+    }
+    .subtitle {
+      margin: 0 0 18px;
+      color: var(--muted);
+      font-size: 14px;
+    }
+    .notice-banner {
+      background: var(--warn-bg);
+      border: 1px solid var(--warn-border);
+      color: var(--warn-text);
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-size: 13.5px;
+      margin-bottom: 20px;
+    }
+    .notice-banner strong {
+      display: block;
+      margin-bottom: 3px;
+      font-size: 14px;
+    }
+    .form-grid {
+      display: grid;
+      gap: 14px;
+    }
+    .field label {
+      display: block;
+      font-size: 13.5px;
+      font-weight: 600;
+      margin-bottom: 6px;
+    }
+    .field label span.req {
+      color: #d93025;
+      margin-left: 3px;
+    }
+    .field input {
+      width: 100%;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 14px;
+      outline: none;
+      transition: border-color 0.15s;
+    }
+    .field input:focus {
+      border-color: var(--primary);
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 10px 18px;
+      border-radius: 8px;
+      border: none;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s, opacity 0.15s;
+    }
+    .btn-primary {
+      background: var(--primary);
+      color: #fff;
+    }
+    .btn-primary:hover:not(:disabled) {
+      background: var(--primary-hover);
+    }
+    .btn-secondary {
+      background: #eef2f8;
+      color: var(--text);
+    }
+    .btn:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+    .form-error {
+      margin-top: 10px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--err-bg);
+      border: 1px solid var(--err-border);
+      color: var(--err-text);
+      font-size: 13.5px;
+      display: none;
+    }
+    .hidden { display: none !important; }
+    .status-box {
+      border-radius: 10px;
+      padding: 16px;
+      border: 1px solid var(--border);
+      background: #f9fbff;
+    }
+    .status-row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .spinner {
+      width: 20px;
+      height: 20px;
+      border: 3px solid #d5e3f8;
+      border-top-color: var(--primary);
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+      flex-shrink: 0;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .status-title {
+      font-weight: 700;
+      font-size: 15px;
+    }
+    .status-msg {
+      color: var(--muted);
+      font-size: 14px;
+      margin-top: 4px;
+    }
+    .captcha-stage {
+      position: relative;
+      margin-top: 14px;
+      border: 2px solid var(--primary);
+      border-radius: 10px;
+      overflow: hidden;
+      background: #0f172a;
+      cursor: crosshair;
+      user-select: none;
+      touch-action: manipulation;
+    }
+    .captcha-stage img {
+      display: block;
+      width: 100%;
+      height: auto;
+      touch-action: manipulation;
+    }
+    @media (max-width: 640px) {
+      body { padding: 14px 10px 32px; }
+      .card { padding: 18px 16px; }
+      .field input, .inline-form input { font-size: 16px; }
+    }
+    .click-ripple {
+      position: absolute;
+      width: 22px;
+      height: 22px;
+      margin-left: -11px;
+      margin-top: -11px;
+      border-radius: 50%;
+      border: 2px solid #ff3b30;
+      background: rgba(255, 59, 48, 0.25);
+      pointer-events: none;
+      animation: ripple 0.55s ease-out forwards;
+    }
+    @keyframes ripple {
+      from { transform: scale(0.5); opacity: 1; }
+      to { transform: scale(1.7); opacity: 0; }
+    }
+    .inline-form {
+      display: flex;
+      gap: 10px;
+      margin-top: 14px;
+      flex-wrap: wrap;
+    }
+    .inline-form input {
+      flex: 1 1 240px;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 14px;
+    }
+    .result-ok {
+      background: var(--ok-bg);
+      border: 1px solid var(--ok-border);
+      color: var(--ok-text);
+    }
+    .result-err {
+      background: var(--err-bg);
+      border: 1px solid var(--err-border);
+      color: var(--err-text);
+    }
+    .shot-preview {
+      margin-top: 14px;
+      border-radius: 8px;
+      border: 1px solid var(--err-border);
+      max-width: 100%;
+      display: block;
+    }
+    .actions {
+      margin-top: 16px;
+      display: flex;
+      gap: 10px;
+    }
+    code.path {
+      background: rgba(0, 0, 0, 0.06);
+      padding: 2px 6px;
+      border-radius: 5px;
+      font-size: 12.5px;
+      word-break: break-all;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="card">
+      <h1>Google 账号安全登录服务</h1>
+      <p class="subtitle">填写访问密钥与 Google 账号信息提交登录；过程中仅在必要验证环节提示你配合。</p>
+
+      <div class="notice-banner">
+        <strong>免责与退款须知</strong>
+        提交任务后系统将立即分配浏览器资源并执行登录操作。若账号本身已被封禁、停用或存在风控异常，恕不退款，请确认账号状态正常后再提交。
+      </div>
+
+      <!-- 表单视图 -->
+      <form id="login-form" class="form-grid">
+        <div class="field">
+          <label for="access-key">访问密钥<span class="req">*</span></label>
+          <input id="access-key" type="password" placeholder="请输入访问密钥" required />
+        </div>
+        <div class="field">
+          <label for="email">Google 账号邮箱<span class="req">*</span></label>
+          <input id="email" type="email" placeholder="例如 example@gmail.com" required />
+        </div>
+        <div class="field">
+          <label for="password">登录密码<span class="req">*</span></label>
+          <input id="password" type="password" placeholder="请输入 Google 账号密码" required />
+        </div>
+        <div class="field">
+          <label for="totp">2FA 密钥（选填）</label>
+          <input id="totp" type="text" placeholder="选填，如有双重验证请输入 Base32 密钥" />
+        </div>
+        <div>
+          <button id="submit-btn" type="submit" class="btn btn-primary">提交登录任务</button>
+        </div>
+        <div id="form-error" class="form-error"></div>
+      </form>
+
+      <!-- 运行态视图（严格白名单渲染） -->
+      <div id="task-panel" class="hidden">
+        <!-- 默认文字进度 -->
+        <div id="view-running" class="status-box hidden">
+          <div class="status-row">
+            <div class="spinner"></div>
+            <div>
+              <div class="status-title">正在执行安全登录</div>
+              <div id="running-msg" class="status-msg">正在处理，请稍候...</div>
+            </div>
+          </div>
+          <div class="actions">
+            <button id="cancel-btn" type="button" class="btn btn-secondary">取消任务</button>
+          </div>
+        </div>
+
+        <!-- 白名单 1：人机验证画面点击 -->
+        <div id="view-captcha" class="status-box hidden">
+          <div class="status-title">需要人工点击人机验证</div>
+          <div id="captcha-msg" class="status-msg">请直接点击下方验证画面完成验证。</div>
+          <div id="captcha-stage" class="captcha-stage">
+            <img id="captcha-img" alt="人机验证实时画面" />
+          </div>
+          <div class="actions">
+            <button id="cancel-captcha-btn" type="button" class="btn btn-secondary">取消任务</button>
+          </div>
+        </div>
+
+        <!-- 白名单 2：输入绑定/验证手机号（不展示浏览器页面） -->
+        <div id="view-phone" class="status-box hidden">
+          <div class="status-title">需要输入手机号码</div>
+          <div id="phone-msg" class="status-msg">Google 要求验证或绑定手机号，请输入手机号码。</div>
+          <div class="inline-form">
+            <input id="phone-input" type="text" placeholder="请输入手机号（建议带区号，如 +8613800138000）" />
+            <button id="phone-submit-btn" type="button" class="btn btn-primary">提交手机号</button>
+          </div>
+          <div id="phone-error" class="form-error"></div>
+        </div>
+
+        <!-- 白名单 3：输入短信验证码（不展示浏览器页面） -->
+        <div id="view-sms" class="status-box hidden">
+          <div class="status-title">需要输入短信验证码</div>
+          <div id="sms-msg" class="status-msg">请输入手机收到的短信验证码。</div>
+          <div class="inline-form">
+            <input id="sms-input" type="text" placeholder="请输入短信验证码" />
+            <button id="sms-submit-btn" type="button" class="btn btn-primary">提交验证码</button>
+          </div>
+          <div id="sms-error" class="form-error"></div>
+        </div>
+
+        <!-- 成功结果 -->
+        <div id="view-success" class="status-box result-ok hidden">
+          <div class="status-title">登录成功</div>
+          <div id="success-msg" class="status-msg"></div>
+          <div style="margin-top:8px;font-size:13px;">会话留存目录：<code id="success-dir" class="path"></code></div>
+          <div class="actions">
+            <button id="reset-ok-btn" type="button" class="btn btn-primary">继续登录下一个账号</button>
+          </div>
+        </div>
+
+        <!-- 失败结果 + 问题截图 -->
+        <div id="view-failed" class="status-box result-err hidden">
+          <div class="status-title">登录未完成</div>
+          <div id="failed-msg" class="status-msg" style="color:inherit;"></div>
+          <img id="failed-shot" class="shot-preview hidden" alt="失败原因截图" />
+          <div class="actions">
+            <button id="reset-err-btn" type="button" class="btn btn-secondary">返回重新提交</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const loginForm = document.getElementById("login-form");
+    const submitBtn = document.getElementById("submit-btn");
+    const formError = document.getElementById("form-error");
+    const taskPanel = document.getElementById("task-panel");
+
+    const views = {
+      running: document.getElementById("view-running"),
+      captcha: document.getElementById("view-captcha"),
+      phone: document.getElementById("view-phone"),
+      sms: document.getElementById("view-sms"),
+      success: document.getElementById("view-success"),
+      failed: document.getElementById("view-failed"),
+    };
+
+    const captchaStage = document.getElementById("captcha-stage");
+    const captchaImg = document.getElementById("captcha-img");
+    const phoneInput = document.getElementById("phone-input");
+    const phoneError = document.getElementById("phone-error");
+    const smsInput = document.getElementById("sms-input");
+    const smsError = document.getElementById("sms-error");
+    const failedShot = document.getElementById("failed-shot");
+
+    let currentTaskId = null;
+    let statusTimer = null;
+    let frameTimer = null;
+
+    function showOnlyView(name) {
+      Object.entries(views).forEach(([k, el]) => {
+        el.classList.toggle("hidden", k !== name);
+      });
+    }
+
+    function showFormError(msg) {
+      formError.textContent = msg;
+      formError.style.display = "block";
+    }
+
+    function clearTimers() {
+      if (statusTimer) { clearInterval(statusTimer); statusTimer = null; }
+      if (frameTimer) { clearInterval(frameTimer); frameTimer = null; }
+    }
+
+    function resetToForm() {
+      clearTimers();
+      currentTaskId = null;
+      captchaImg.removeAttribute("src");
+      failedShot.removeAttribute("src");
+      failedShot.classList.add("hidden");
+      phoneInput.value = "";
+      smsInput.value = "";
+      phoneError.style.display = "none";
+      smsError.style.display = "none";
+      taskPanel.classList.add("hidden");
+      loginForm.classList.remove("hidden");
+      submitBtn.disabled = false;
+    }
+
+    function startFramePolling() {
+      if (frameTimer) return;
+      const loadFrame = () => {
+        if (!currentTaskId) return;
+        captchaImg.src = `/api/tasks/${currentTaskId}/frame?t=${Date.now()}`;
+      };
+      loadFrame();
+      frameTimer = setInterval(loadFrame, 420);
+    }
+
+    function stopFramePolling() {
+      if (frameTimer) {
+        clearInterval(frameTimer);
+        frameTimer = null;
+      }
+      captchaImg.removeAttribute("src");
+    }
+
+    async function pollTaskStatus() {
+      if (!currentTaskId) return;
+      try {
+        const resp = await fetch(`/api/tasks/${currentTaskId}`);
+        if (!resp.ok) return;
+        const data = await resp.json();
+        const st = data.state;
+
+        if (st === "queued" || st === "running") {
+          stopFramePolling();
+          document.getElementById("running-msg").textContent = data.message || "正在执行中...";
+          showOnlyView("running");
+        } else if (st === "need_captcha") {
+          document.getElementById("captcha-msg").textContent = data.message || "请点击下方画面完成人机验证";
+          showOnlyView("captcha");
+          startFramePolling();
+        } else if (st === "need_phone") {
+          stopFramePolling();
+          document.getElementById("phone-msg").textContent = data.message || "请输入手机号码";
+          showOnlyView("phone");
+        } else if (st === "need_sms_code") {
+          stopFramePolling();
+          document.getElementById("sms-msg").textContent = data.message || "请输入短信验证码";
+          showOnlyView("sms");
+        } else if (st === "success") {
+          clearTimers();
+          stopFramePolling();
+          document.getElementById("success-msg").textContent = data.message || "登录成功";
+          document.getElementById("success-dir").textContent = data.profile_dir || "";
+          showOnlyView("success");
+        } else if (st === "failed") {
+          clearTimers();
+          stopFramePolling();
+          document.getElementById("failed-msg").textContent = data.message || "登录失败";
+          if (data.has_screenshot) {
+            failedShot.src = `/api/tasks/${currentTaskId}/screenshot?t=${Date.now()}`;
+            failedShot.classList.remove("hidden");
+          } else {
+            failedShot.classList.add("hidden");
+          }
+          showOnlyView("failed");
+        }
+      } catch (_err) {
+        // 网络短暂抖动时等待下次轮询
+      }
+    }
+
+    loginForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      formError.style.display = "none";
+      submitBtn.disabled = true;
+
+      const payload = {
+        access_key: document.getElementById("access-key").value.trim(),
+        email: document.getElementById("email").value.trim(),
+        password: document.getElementById("password").value,
+        totp_secret: document.getElementById("totp").value.trim(),
+      };
+
+      try {
+        const resp = await fetch("/api/tasks", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          showFormError(data.detail || "提交失败，请检查输入信息");
+          submitBtn.disabled = false;
+          return;
+        }
+        currentTaskId = data.task_id;
+        loginForm.classList.add("hidden");
+        taskPanel.classList.remove("hidden");
+        document.getElementById("running-msg").textContent = data.message || "任务已提交...";
+        showOnlyView("running");
+        pollTaskStatus();
+        statusTimer = setInterval(pollTaskStatus, 600);
+      } catch (_err) {
+        showFormError("无法连接后端服务，请稍后重试");
+        submitBtn.disabled = false;
+      }
+    });
+
+    captchaImg.addEventListener("click", async (e) => {
+      if (!currentTaskId) return;
+      const rect = captchaImg.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const nx = (e.clientX - rect.left) / rect.width;
+      const ny = (e.clientY - rect.top) / rect.height;
+
+      const ripple = document.createElement("div");
+      ripple.className = "click-ripple";
+      ripple.style.left = `${e.clientX - rect.left}px`;
+      ripple.style.top = `${e.clientY - rect.top}px`;
+      captchaStage.appendChild(ripple);
+      setTimeout(() => ripple.remove(), 560);
+
+      await fetch(`/api/tasks/${currentTaskId}/click`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ nx, ny }),
+      });
+    });
+
+    document.getElementById("phone-submit-btn").addEventListener("click", async () => {
+      if (!currentTaskId) return;
+      phoneError.style.display = "none";
+      const phone = phoneInput.value.trim();
+      const resp = await fetch(`/api/tasks/${currentTaskId}/phone`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ phone }),
+      });
+      if (!resp.ok) {
+        const data = await resp.json().catch(() => ({}));
+        phoneError.textContent = data.detail || "提交手机号失败";
+        phoneError.style.display = "block";
+        return;
+      }
+      phoneInput.value = "";
+      pollTaskStatus();
+    });
+
+    document.getElementById("sms-submit-btn").addEventListener("click", async () => {
+      if (!currentTaskId) return;
+      smsError.style.display = "none";
+      const code = smsInput.value.trim();
+      const resp = await fetch(`/api/tasks/${currentTaskId}/sms_code`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code }),
+      });
+      if (!resp.ok) {
+        const data = await resp.json().catch(() => ({}));
+        smsError.textContent = data.detail || "提交验证码失败";
+        smsError.style.display = "block";
+        return;
+      }
+      smsInput.value = "";
+      pollTaskStatus();
+    });
+
+    async function cancelCurrentTask() {
+      if (currentTaskId) {
+        await fetch(`/api/tasks/${currentTaskId}/cancel`, { method: "POST" }).catch(() => {});
+      }
+      resetToForm();
+    }
+
+    document.getElementById("cancel-btn").addEventListener("click", cancelCurrentTask);
+    document.getElementById("cancel-captcha-btn").addEventListener("click", cancelCurrentTask);
+    document.getElementById("reset-ok-btn").addEventListener("click", resetToForm);
+    document.getElementById("reset-err-btn").addEventListener("click", resetToForm);
+  </script>
+</body>
+</html>

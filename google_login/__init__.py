@@ -3,6 +3,7 @@
 
 from google_login.login import (
     GoogleLoginResult,
+    LoginInteractionController,
     get_account_profile_dir,
     login_google_account,
 )
@@ -10,6 +11,7 @@ from google_login.totp import get_totp_code, normalize_totp_secret
 
 __all__ = [
     "GoogleLoginResult",
+    "LoginInteractionController",
     "get_account_profile_dir",
     "get_totp_code",
     "login_google_account",

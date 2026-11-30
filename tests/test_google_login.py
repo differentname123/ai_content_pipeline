@@ -3,16 +3,22 @@
 from contextlib import contextmanager
 from pathlib import Path
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
+from fastapi.testclient import TestClient
+
 from google_login.login import (
     GOOGLE_VERIFY_URL,
+    LoginInteractionController,
     _detect_blocker,
     get_account_profile_dir,
     login_google_account,
 )
 from google_login.totp import get_totp_code, normalize_totp_secret
+from google_login.web_server import LoginTaskManager, create_app, get_lan_ipv4_addresses
 
 
 class _FakeLocator:
@@ -57,7 +63,9 @@ class _FakeLocator:
         return None
 
     def inner_text(self, timeout: int = 0) -> str:
-        return self._page.body_text if self._selector == "body" else ""
+        if self._selector == "body":
+            return self._page.body_text
+        return self._page._texts.get(self._selector, "")
 
     def click(self, timeout: int = 0) -> None:
         self._page._on_click(self._selector)
@@ -81,6 +89,23 @@ class _FakeContext:
         return list(self.cookie_list)
 
 
+class _FakeMouse:
+    def __init__(self, page: "_FakePage") -> None:
+        self._page = page
+        self.pos = (0.0, 0.0)
+
+    def move(self, x: float, y: float, steps: int = 1) -> None:
+        self.pos = (float(x), float(y))
+
+    def down(self) -> None:
+        return None
+
+    def up(self) -> None:
+        self._page.mouse_clicks.append(self.pos)
+        if self._page._step_handler:
+            self._page._step_handler(self._page, "mouse_click", self.pos)
+
+
 class _FakePage:
     def __init__(self, context: _FakeContext, step_handler=None) -> None:
         self.context = context
@@ -90,15 +115,22 @@ class _FakePage:
         self.visible_buttons = {}
         self._input_values = {}
         self._attributes = {}
+        self._texts = {}
         self.typed = []
         self._step_handler = step_handler
         self.screenshots = []
+        self.mouse = _FakeMouse(self)
+        self.mouse_clicks = []
+        self.viewport = {"w": 1000, "h": 700}
 
     def is_closed(self) -> bool:
         return False
 
     def wait_for_timeout(self, ms: int) -> None:
         return None
+
+    def evaluate(self, _expr: str):
+        return dict(self.viewport)
 
     def goto(self, url: str, wait_until: str = "domcontentloaded", timeout: int = 60000) -> None:
         if self._step_handler:
@@ -115,10 +147,13 @@ class _FakePage:
     def inner_text(self, selector: str, timeout: int = 0) -> str:
         return self.body_text if selector == "body" else ""
 
-    def screenshot(self, path: str, full_page: bool = False) -> None:
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        Path(path).write_bytes(b"\x89PNG\r\n\x1a\n")
-        self.screenshots.append(path)
+    def screenshot(self, path: str = None, full_page: bool = False, **kwargs):
+        if path:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_bytes(b"\x89PNG\r\n\x1a\n")
+            self.screenshots.append(path)
+            return b"\x89PNG\r\n\x1a\n"
+        return b"\xff\xd8\xff\xe0FAKEJPEG"
 
     def _count_for(self, selector: str) -> int:
         if selector == "body":
@@ -382,6 +417,289 @@ class TestGoogleLogin(unittest.TestCase):
                 if not expected_success:
                     self.assertIn("人机验证", res.message)
                     self.assertTrue(Path(res.screenshot_path).is_file())
+
+
+class TestInteractiveController(unittest.TestCase):
+    def _auth_cookies(self):
+        return [
+            {"name": "SID", "value": "sid"},
+            {"name": "SAPISID", "value": "sapisid"},
+            {"name": "__Secure-1PSID", "value": "1psid"},
+        ]
+
+    def _fake_chrome_cm(self, ctx, page):
+        @contextmanager
+        def _cm(_profile_dir, _proxy):
+            yield ctx, page
+        return _cm
+
+    def test_interactive_captcha_relays_click_then_finishes_password_and_totp(self):
+        ctx = _FakeContext()
+
+        def handler(p: _FakePage, event: str, target):
+            if event == "goto":
+                p.url = "https://accounts.google.com/v3/signin/identifier"
+                p.visible_selectors = {"input#identifierId", "#identifierNext button"}
+            elif event == "click" and "#identifierNext" in target:
+                p.url = "https://accounts.google.com/v3/signin/challenge/recaptcha"
+                p.visible_selectors = {'iframe[src*="recaptcha"]'}
+                p.body_text = "证明您不是自动程序"
+            elif event == "mouse_click":
+                p.url = "https://accounts.google.com/v3/signin/challenge/pwd"
+                p.visible_selectors = {'input[name="Passwd"]', "#passwordNext button"}
+                p.body_text = "输入密码"
+            elif event == "click" and "#passwordNext" in target:
+                p.url = "https://accounts.google.com/v3/signin/challenge/totp"
+                p.visible_selectors = {"input#totpPin", "#totpNext button"}
+            elif event == "click" and "#totpNext" in target:
+                ctx.cookie_list = self._auth_cookies()
+                p.url = GOOGLE_VERIFY_URL
+                p.visible_selectors = set()
+                p.body_text = "LousteauWeitzel@gmail.com"
+
+        page = _FakePage(ctx, step_handler=handler)
+        ctrl = LoginInteractionController("LousteauWeitzel@gmail.com")
+        observed = {"clicked": False, "saw_frame": False}
+
+        def user_sim():
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                snap = ctrl.snapshot()
+                if snap["state"] == "need_captcha" and ctrl.get_live_frame():
+                    observed["saw_frame"] = True
+                    observed["clicked"] = ctrl.push_click(0.5, 0.5)
+                    return
+                time.sleep(0.02)
+
+        t = threading.Thread(target=user_sim, daemon=True)
+        t.start()
+        with tempfile.TemporaryDirectory() as tmp, patch(
+            "google_login.login._open_safe_chrome", side_effect=self._fake_chrome_cm(ctx, page)
+        ), patch("google_login.login._human_pause", side_effect=lambda *a, **k: time.sleep(0.01)):
+            res = login_google_account(
+                "LousteauWeitzel@gmail.com",
+                "ersn5o0kedm",
+                "37gs lnaz p53x rtyx wxit nvct xehi hodz",
+                profile_base_dir=tmp,
+                controller=ctrl,
+            )
+        t.join(timeout=2.0)
+
+        self.assertTrue(observed["saw_frame"])
+        self.assertTrue(observed["clicked"])
+        self.assertEqual(page.mouse_clicks, [(500.0, 350.0)])
+        self.assertTrue(res.success)
+        self.assertEqual(ctrl.snapshot()["state"], "success")
+        self.assertEqual(ctrl.get_live_frame(), b"")
+
+    def test_interactive_phone_then_sms_code_whitelist_without_frames(self):
+        ctx = _FakeContext()
+
+        def handler(p: _FakePage, event: str, target):
+            if event == "goto":
+                p.url = "https://accounts.google.com/v3/signin/identifier"
+                p.visible_selectors = {"input#identifierId", "#identifierNext button"}
+            elif event == "click" and "#identifierNext" in target:
+                p.url = "https://accounts.google.com/v3/signin/challenge/pwd"
+                p.visible_selectors = {'input[name="Passwd"]', "#passwordNext button"}
+            elif event == "click" and "#passwordNext" in target:
+                p.url = "https://accounts.google.com/v3/signin/challenge/iap"
+                p.visible_selectors = {"input#phoneNumberId", "#idvanyphonecollectNext button"}
+            elif event == "click" and "#idvanyphonecollectNext" in target:
+                p.url = "https://accounts.google.com/v3/signin/challenge/iap/verify"
+                p.visible_selectors = {"input#idvPin", "#idvPreregisteredPhoneNext button"}
+            elif event == "click" and "#idvPreregisteredPhoneNext" in target:
+                ctx.cookie_list = self._auth_cookies()
+                p.url = GOOGLE_VERIFY_URL
+                p.visible_selectors = set()
+                p.body_text = "LousteauWeitzel@gmail.com"
+
+        page = _FakePage(ctx, step_handler=handler)
+        ctrl = LoginInteractionController("LousteauWeitzel@gmail.com")
+        states_seen = []
+
+        def user_sim():
+            sent_phone = False
+            sent_sms = False
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline and not (sent_phone and sent_sms):
+                st = ctrl.snapshot()["state"]
+                states_seen.append(st)
+                self.assertEqual(ctrl.get_live_frame(), b"")
+                if st == "need_phone" and not sent_phone:
+                    sent_phone = ctrl.push_input("need_phone", "phone", "+8613800138000")
+                elif st == "need_sms_code" and not sent_sms:
+                    sent_sms = ctrl.push_input("need_sms_code", "sms_code", "654321")
+                time.sleep(0.02)
+
+        t = threading.Thread(target=user_sim, daemon=True)
+        t.start()
+        with tempfile.TemporaryDirectory() as tmp, patch(
+            "google_login.login._open_safe_chrome", side_effect=self._fake_chrome_cm(ctx, page)
+        ), patch("google_login.login._human_pause", side_effect=lambda *a, **k: time.sleep(0.01)):
+            res = login_google_account(
+                "LousteauWeitzel@gmail.com",
+                "ersn5o0kedm",
+                profile_base_dir=tmp,
+                controller=ctrl,
+            )
+        t.join(timeout=2.0)
+
+        self.assertTrue(res.success)
+        self.assertIn("need_phone", states_seen)
+        self.assertIn("need_sms_code", states_seen)
+        self.assertEqual(page._input_values.get("input#phoneNumberId"), "+8613800138000")
+        self.assertEqual(page._input_values.get("input#idvPin"), "654321")
+
+    def test_interactive_phone_rejection_returns_screenshot_and_reason(self):
+        ctx = _FakeContext()
+
+        def handler(p: _FakePage, event: str, target):
+            if event == "goto":
+                p.url = "https://accounts.google.com/v3/signin/challenge/iap"
+                p.visible_selectors = {"input#phoneNumberId", "#idvanyphonecollectNext button"}
+            elif event == "click" and "#idvanyphonecollectNext" in target:
+                p.visible_selectors = {"input#phoneNumberId", '[role="alert"]'}
+                p._texts['[role="alert"]'] = "此电话号码无法用于进行验证"
+                p.body_text = "此电话号码无法用于进行验证"
+
+        page = _FakePage(ctx, step_handler=handler)
+        ctrl = LoginInteractionController("LousteauWeitzel@gmail.com")
+
+        def user_sim():
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if ctrl.snapshot()["state"] == "need_phone":
+                    ctrl.push_input("need_phone", "phone", "+8613800138000")
+                    return
+                time.sleep(0.02)
+
+        t = threading.Thread(target=user_sim, daemon=True)
+        t.start()
+        with tempfile.TemporaryDirectory() as tmp, patch(
+            "google_login.login._open_safe_chrome", side_effect=self._fake_chrome_cm(ctx, page)
+        ), patch("google_login.login._human_pause", side_effect=lambda *a, **k: time.sleep(0.01)), patch(
+            "google_login.login.SCREENSHOT_DIR", Path(tmp) / "shots"
+        ):
+            res = login_google_account(
+                "LousteauWeitzel@gmail.com",
+                "ersn5o0kedm",
+                profile_base_dir=tmp,
+                controller=ctrl,
+            )
+            t.join(timeout=2.0)
+
+            self.assertFalse(res.success)
+            self.assertIn("手机号提交失败", res.message)
+            self.assertIn("此电话号码无法用于进行验证", res.message)
+            self.assertTrue(Path(res.screenshot_path).is_file())
+
+
+class TestWebServer(unittest.TestCase):
+    def test_index_key_validation_and_whitelist_endpoints(self):
+        events = {"gate": threading.Event(), "shot_path": ""}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            shot_file = Path(tmp) / "fail.png"
+            shot_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+            events["shot_path"] = str(shot_file)
+
+            def fake_runner(*, email, password, totp_secret, profile_base_dir, proxy, controller):
+                controller.set_state("running", "正在输入邮箱...")
+                events["gate"].wait(timeout=3.0)
+                controller.set_state("need_captcha", "请点击人机验证")
+                controller.update_frame(b"\xff\xd8\xff\xe0TEST")
+                nx, ny = controller.click_queue.get(timeout=3.0)
+                controller.set_state("need_phone", "请输入手机号")
+                kind_p, phone = controller.input_queue.get(timeout=3.0)
+                controller.set_state("need_sms_code", "请输入短信验证码")
+                kind_s, code = controller.input_queue.get(timeout=3.0)
+                if code == "000000":
+                    controller.set_state("failed", "短信验证码校验失败", screenshot_path=events["shot_path"])
+                else:
+                    controller.set_state("success", f"成功:{nx},{ny},{kind_p},{phone},{kind_s},{code}")
+
+            manager = LoginTaskManager(profile_base_dir=tmp, task_runner=fake_runner)
+            client = TestClient(create_app(manager))
+
+            # 1. 首页包含密钥输入、账号密码2FA与不退款声明
+            home = client.get("/")
+            self.assertEqual(home.status_code, 200)
+            self.assertIn("访问密钥", home.text)
+            self.assertIn("恕不退款", home.text)
+
+            # 2. 错误密钥拒绝提交
+            bad_key = client.post(
+                "/api/tasks",
+                json={"access_key": "999", "email": "a@gmail.com", "password": "pw"},
+            )
+            self.assertEqual(bad_key.status_code, 403)
+            self.assertIn("密钥错误", bad_key.json()["detail"])
+
+            # 3. 正确密钥 123 创建任务且默认 running 状态下禁止读取画面/提交点击或手机号
+            ok_task = client.post(
+                "/api/tasks",
+                json={"access_key": "123", "email": "a@gmail.com", "password": "secret-pw", "totp_secret": "SECRET2FA"},
+            )
+            self.assertEqual(ok_task.status_code, 200)
+            tid = ok_task.json()["task_id"]
+
+            status_resp = client.get(f"/api/tasks/{tid}")
+            self.assertEqual(status_resp.status_code, 200)
+            self.assertNotIn("secret-pw", status_resp.text)
+            self.assertNotIn("SECRET2FA", status_resp.text)
+            self.assertEqual(client.get(f"/api/tasks/{tid}/frame").status_code, 404)
+            self.assertEqual(client.post(f"/api/tasks/{tid}/click", json={"nx": 0.5, "ny": 0.5}).status_code, 409)
+            self.assertEqual(client.post(f"/api/tasks/{tid}/phone", json={"phone": "123456"}).status_code, 409)
+            self.assertEqual(client.post(f"/api/tasks/{tid}/sms_code", json={"code": "111111"}).status_code, 409)
+
+            # 4. 放行到白名单 1 (need_captcha)：允许拉帧与点击，完成后切到 need_phone 并立刻关闭 /frame
+            events["gate"].set()
+            for _ in range(40):
+                if client.get(f"/api/tasks/{tid}").json()["state"] == "need_captcha":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(client.get(f"/api/tasks/{tid}/frame").status_code, 200)
+            self.assertEqual(client.post(f"/api/tasks/{tid}/click", json={"nx": 0.4, "ny": 0.6}).status_code, 200)
+
+            for _ in range(40):
+                if client.get(f"/api/tasks/{tid}").json()["state"] == "need_phone":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(client.get(f"/api/tasks/{tid}/frame").status_code, 404)
+            self.assertEqual(client.post(f"/api/tasks/{tid}/phone", json={"phone": "+8613800138000"}).status_code, 200)
+
+            # 5. 白名单 3 (need_sms_code)：不开放 /frame，提交错误码进入 failed 并可拉取失败 PNG 截图
+            for _ in range(40):
+                if client.get(f"/api/tasks/{tid}").json()["state"] == "need_sms_code":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(client.get(f"/api/tasks/{tid}/frame").status_code, 404)
+            self.assertEqual(client.post(f"/api/tasks/{tid}/sms_code", json={"code": "000000"}).status_code, 200)
+
+            for _ in range(40):
+                if client.get(f"/api/tasks/{tid}").json()["state"] == "failed":
+                    break
+                time.sleep(0.02)
+            shot_resp = client.get(f"/api/tasks/{tid}/screenshot")
+            self.assertEqual(shot_resp.status_code, 200)
+            self.assertEqual(shot_resp.headers["content-type"], "image/png")
+
+    def test_get_lan_ipv4_addresses_filters_loopback_and_clash_tun(self):
+        fake_addrinfo = [
+            (None, None, None, None, ("127.0.0.1", 0)),
+            (None, None, None, None, ("198.18.0.1", 0)),
+            (None, None, None, None, ("172.24.32.1", 0)),
+            (None, None, None, None, ("192.168.0.102", 0)),
+        ]
+        with patch("google_login.web_server.socket.socket", side_effect=OSError("offline")), patch(
+            "google_login.web_server.socket.getaddrinfo", return_value=fake_addrinfo
+        ):
+            ips = get_lan_ipv4_addresses()
+
+        self.assertEqual(ips, ["192.168.0.102", "172.24.32.1"])
+        self.assertNotIn("127.0.0.1", ips)
+        self.assertNotIn("198.18.0.1", ips)
 
 
 if __name__ == "__main__":
