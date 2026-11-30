@@ -8,9 +8,14 @@ Google 安全核验通道 Web 服务 (`google_login/web_server.py`)。
 - 轮询心跳超时（`HEARTBEAT_TIMEOUT_SEC`）自动回收断开连接的“僵尸任务”释放槽位
 - 同一 IP 连续输错密钥自动冷却防爆破
 """
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+import inspect
+import json
 from pathlib import Path
 import socket
+import struct
 import sys
 import threading
 import time
@@ -21,16 +26,19 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel
 import uvicorn
 
 from google_login.key_store import KeyRejectedError, KeyStore
 from google_login.login import (
+    DEFAULT_MAX_TASK_DURATION_SEC,
     DEFAULT_PROFILE_BASE_DIR,
     GoogleLoginResult,
     LoginInteractionController,
+    _format_task_timeout_message,
     get_account_profile_dir,
     login_google_account,
 )
@@ -46,8 +54,12 @@ PORT = 8088
 MAX_CONCURRENT_BROWSERS = 2         # 同时允许执行的浏览器槽位数（防炸机/防同 IP 高并发风控）
 MAX_QUEUED_TASKS = 10               # 允许排队等待的最大任务数
 BACKGROUND_HEADLESS = True          # 后台零窗口静默核验，避免抢占主机前台焦点与键鼠输入
-INTERACTION_TIMEOUT_SEC = 120.0     # 单步人机/手机等待超时秒数（2 分钟不操作自动结束释放槽位）
-HEARTBEAT_TIMEOUT_SEC = 35.0        # 前端轮询失活自动释放超时秒数
+MAX_TASK_DURATION_SEC = DEFAULT_MAX_TASK_DURATION_SEC  # 单次核验会话总时长硬上限（5 分钟）
+INTERACTION_TIMEOUT_SEC = 300.0     # 单步人机/手机等待上限（受全局 5 分钟硬截止共同约束）
+HEARTBEAT_TIMEOUT_SEC = 45.0        # 前端失活自动释放超时秒数
+WS_FRAME_ACK_TIMEOUT_SEC = 2.0      # WebSocket 帧确认超时兜底（防止丢 ACK 饿死）
+WS_MIN_FRAME_INTERVAL_SEC = 0.08    # WebSocket 帧最小推流间隔（~12.5 FPS 上限）
+WS_STATE_SYNC_INTERVAL_SEC = 1.5    # WebSocket 倒计时/状态周期同步间隔
 BAD_KEY_LIMIT = 10                  # 单 IP 窗口内最多输错密钥次数
 BAD_KEY_WINDOW_SEC = 300.0          # 防猜码冷却窗口（5 分钟）
 MAX_STORED_TASKS = 200
@@ -88,6 +100,7 @@ class LoginTaskManager:
         max_queued: int = MAX_QUEUED_TASKS,
         headless: bool = BACKGROUND_HEADLESS,
         interaction_timeout_sec: float = INTERACTION_TIMEOUT_SEC,
+        max_task_duration_sec: float = MAX_TASK_DURATION_SEC,
         heartbeat_timeout_sec: float = HEARTBEAT_TIMEOUT_SEC,
         task_runner: Optional[Callable[..., Any]] = None,
     ) -> None:
@@ -100,12 +113,14 @@ class LoginTaskManager:
         self.max_queued = max(0, int(max_queued))
         self.headless = bool(headless)
         self.interaction_timeout_sec = float(interaction_timeout_sec)
+        self.max_task_duration_sec = max(0.0, float(max_task_duration_sec))
         self.heartbeat_timeout_sec = float(heartbeat_timeout_sec)
         self._task_runner = task_runner or login_google_account
 
         self._lock = threading.Lock()
         self._tasks: Dict[str, LoginInteractionController] = {}
         self._task_meta: Dict[str, tuple[str, str, str]] = {}
+        self._active_task_info: Dict[str, tuple[str, str, str]] = {}
         self._settled_tasks: Set[str] = set()
         self._task_order: List[str] = []
         self._waiting_order: List[str] = []
@@ -115,6 +130,16 @@ class LoginTaskManager:
             max_workers=self.max_concurrent,
             thread_name_prefix="glogin-worker",
         )
+
+    def _runner_accepts_max_duration(self) -> bool:
+        try:
+            sig = inspect.signature(self._task_runner)
+        except (TypeError, ValueError):
+            return False
+        for param in sig.parameters.values():
+            if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == "max_task_duration_sec":
+                return True
+        return False
 
     def _settle_task_once(
         self,
@@ -157,10 +182,11 @@ class LoginTaskManager:
                     clean_key, email_key, profile_dir = meta
                     self._waiting_order.remove(tid)
                     self._active_emails.discard(email_key)
+                    self._active_task_info.pop(email_key, None)
                     to_refund.append((clean_key, tid, profile_dir, email_key, ctrl))
 
         for clean_key, tid, profile_dir, _email_key, ctrl in to_refund:
-            msg = "排队期间已取消或页面连接断开，未消耗此次次数"
+            msg = "排队期间已取消或页面已关闭，未消耗本次次数"
             ctrl.set_state("failed", msg)
             self._settle_task_once(
                 clean_key,
@@ -213,9 +239,23 @@ class LoginTaskManager:
 
         with self._lock:
             if email_key in self._active_emails:
-                raise HTTPException(status_code=409, detail="该账号正在核验或排队中，请勿重复提交")
+                active_info = self._active_task_info.get(email_key)
+                if active_info is not None:
+                    old_tid, old_key, old_pw = active_info
+                    old_ctrl = self._tasks.get(old_tid)
+                    if (
+                        old_ctrl is not None
+                        and not old_ctrl.is_cancelled()
+                        and old_ctrl.snapshot().get("state") not in ("success", "failed")
+                        and clean_key == old_key
+                        and clean_password == old_pw
+                    ):
+                        # 页面刷新或换新窗口用同一凭据重提时，直接接管回当前仍在运行的任务，避免卡死或重复扣次
+                        old_ctrl.touch_poll()
+                        return old_tid
+                raise HTTPException(status_code=409, detail="该账号正在验证或排队中，请勿重复提交")
             if len(self._active_emails) >= self.max_concurrent + self.max_queued:
-                raise HTTPException(status_code=429, detail="当前核验排队人数已满，请 1 分钟后再试")
+                raise HTTPException(status_code=429, detail="当前排队人数较多，请 1 分钟后再试")
 
         try:
             self.key_store.acquire_for_task(clean_key, clean_email, task_id, client_ip=client_ip)
@@ -236,6 +276,7 @@ class LoginTaskManager:
         with self._lock:
             self._tasks[task_id] = controller
             self._task_meta[task_id] = (clean_key, email_key, profile_dir)
+            self._active_task_info[email_key] = (task_id, clean_key, clean_password)
             self._task_order.append(task_id)
             self._waiting_order.append(task_id)
             self._active_emails.add(email_key)
@@ -257,35 +298,85 @@ class LoginTaskManager:
 
             res: Optional[GoogleLoginResult] = None
             refund_attempt = False
+            mgr_done = threading.Event()
+            mgr_timer: Optional[threading.Timer] = None
+            timeout_msg = _format_task_timeout_message(
+                self.max_task_duration_sec if self.max_task_duration_sec > 0 else MAX_TASK_DURATION_SEC
+            )
             try:
                 if controller.is_cancelled():
                     refund_attempt = True
-                    msg = "排队期间已取消或页面连接断开，未消耗此次次数"
+                    msg = "排队期间已取消或页面已关闭，未消耗本次次数"
                     controller.set_state("failed", msg)
                     res = GoogleLoginResult(False, msg, profile_dir, error_tag="cancelled")
                     return
 
-                res = self._task_runner(
-                    email=clean_email,
-                    password=clean_password,
-                    totp_secret=str(req.totp_secret or "").strip(),
-                    profile_base_dir=self.profile_base_dir,
-                    proxy=self.proxy,
-                    headless=self.headless,
-                    interaction_timeout_sec=self.interaction_timeout_sec,
-                    controller=controller,
-                )
+                if self.max_task_duration_sec > 0:
+                    controller.start_task_deadline(self.max_task_duration_sec)
+
+                    def _on_mgr_timeout() -> None:
+                        if not mgr_done.is_set():
+                            controller.mark_timed_out(timeout_msg)
+
+                    mgr_timer = threading.Timer(self.max_task_duration_sec, _on_mgr_timeout)
+                    mgr_timer.daemon = True
+                    mgr_timer.start()
+
+                runner_kwargs: Dict[str, Any] = {
+                    "email": clean_email,
+                    "password": clean_password,
+                    "totp_secret": str(req.totp_secret or "").strip(),
+                    "profile_base_dir": self.profile_base_dir,
+                    "proxy": self.proxy,
+                    "headless": self.headless,
+                    "interaction_timeout_sec": self.interaction_timeout_sec,
+                    "controller": controller,
+                }
+                if self.max_task_duration_sec > 0 and self._runner_accepts_max_duration():
+                    runner_kwargs["max_task_duration_sec"] = self.max_task_duration_sec
+
+                res = self._task_runner(**runner_kwargs)
             except Exception as exc:
-                err_msg = "核验节点响应异常，请稍后重试"
-                controller.set_state("failed", err_msg)
-                res = GoogleLoginResult(False, f"{err_msg} ({exc})", profile_dir, error_tag="exception")
+                if controller.is_timed_out():
+                    res = GoogleLoginResult(False, timeout_msg, profile_dir, error_tag="task_timeout")
+                else:
+                    err_msg = "服务暂时繁忙，请稍后重试"
+                    controller.set_state("failed", err_msg)
+                    res = GoogleLoginResult(False, f"{err_msg} ({exc})", profile_dir, error_tag="exception")
             finally:
+                mgr_done.set()
+                if mgr_timer is not None:
+                    mgr_timer.cancel()
+
                 with self._lock:
                     if task_id in self._waiting_order:
                         self._waiting_order.remove(task_id)
                     self._active_emails.discard(email_key)
+                    if self._active_task_info.get(email_key, ("",))[0] == task_id:
+                        self._active_task_info.pop(email_key, None)
 
-                if res is not None:
+                if controller.is_timed_out() and (
+                    res is None or res.success or getattr(res, "error_tag", "") != "task_timeout"
+                ):
+                    controller.mark_timed_out(timeout_msg)
+                    snap = controller.snapshot()
+                    self._settle_task_once(
+                        clean_key,
+                        task_id,
+                        success=False,
+                        message=str(snap.get("message") or timeout_msg),
+                        screenshot_path=str(getattr(res, "screenshot_path", "") or controller.screenshot_path or ""),
+                        profile_dir=str(getattr(res, "profile_dir", "") or profile_dir),
+                        error_tag="task_timeout",
+                        refund_attempt=refund_attempt,
+                    )
+                elif res is not None:
+                    if controller.snapshot().get("state") not in ("success", "failed"):
+                        controller.set_state(
+                            "success" if res.success else "failed",
+                            str(res.message),
+                            screenshot_path=str(res.screenshot_path or ""),
+                        )
                     self._settle_task_once(
                         clean_key,
                         task_id,
@@ -315,6 +406,8 @@ class LoginTaskManager:
                 if task_id in self._waiting_order:
                     self._waiting_order.remove(task_id)
                 self._active_emails.discard(email_key)
+                if self._active_task_info.get(email_key, ("",))[0] == task_id:
+                    self._active_task_info.pop(email_key, None)
                 self._tasks.pop(task_id, None)
                 self._task_meta.pop(task_id, None)
             self._settle_task_once(
@@ -347,16 +440,48 @@ class LoginTaskManager:
                     ahead = self._waiting_order.index(task_id)
                     snap["queue_ahead"] = ahead
                     snap["message"] = (
-                        f"当前高信誉节点满载调度中，前面尚余 {ahead} 位等候，请保持页面开启..."
+                        f"前面还有 {ahead} 位正在验证，请留在本页耐心等待..."
                         if ahead > 0
-                        else "即将为您接入专属安全节点，请稍候..."
+                        else "即将为您开始验证，请稍候..."
                     )
         return {"task_id": task_id, **snap}
 
 
+class _SelectiveGZipMiddleware:
+    """仅对文本/JSON 接口启用 GZip，跳过 JPEG/PNG 二进制图片与 WebSocket 以消除压缩 CPU 损耗。"""
+
+    def __init__(self, app: Any, minimum_size: int = 1024) -> None:
+        self.app = app
+        self.gzip_app = GZipMiddleware(app, minimum_size=minimum_size)
+
+    async def __call__(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "http":
+            path = str(scope.get("path") or "")
+            if not path.endswith("/frame") and not path.endswith("/screenshot"):
+                await self.gzip_app(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
 def create_app(task_manager: Optional[LoginTaskManager] = None) -> FastAPI:
-    manager = task_manager or LoginTaskManager()
-    fastapi_app = FastAPI(title="Google 安全核验通道", version="1.0.0")
+    holder: Dict[str, Optional[LoginTaskManager]] = {"mgr": task_manager}
+    mgr_lock = threading.Lock()
+
+    def _get_manager() -> LoginTaskManager:
+        if holder["mgr"] is None:
+            with mgr_lock:
+                if holder["mgr"] is None:
+                    holder["mgr"] = LoginTaskManager()
+        return holder["mgr"]
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        # 仅在真实服务启动时才初始化数据库并自愈残留状态，避免仅 import 模块时误触线上台账
+        _get_manager()
+        yield
+
+    fastapi_app = FastAPI(title="Google 账号验证", version="1.0.0", lifespan=lifespan)
+    fastapi_app.add_middleware(_SelectiveGZipMiddleware, minimum_size=1024)
 
     @fastapi_app.get("/", response_class=HTMLResponse)
     def index() -> HTMLResponse:
@@ -366,36 +491,40 @@ def create_app(task_manager: Optional[LoginTaskManager] = None) -> FastAPI:
 
     @fastapi_app.post("/api/tasks")
     def create_task(req: CreateTaskRequest, request: Request) -> Dict[str, Any]:
+        manager = _get_manager()
         client_ip = request.client.host if request.client else ""
         task_id = manager.create_task(req, client_ip=client_ip)
         return manager.get_task_snapshot(task_id)
 
     @fastapi_app.get("/api/tasks/{task_id}")
     def get_task(task_id: str) -> Dict[str, Any]:
-        return manager.get_task_snapshot(task_id)
+        return _get_manager().get_task_snapshot(task_id)
 
     @fastapi_app.get("/api/tasks/{task_id}/frame")
-    def get_task_frame(task_id: str) -> Response:
-        ctrl = manager.get_controller(task_id)
-        frame = ctrl.get_live_frame()
+    def get_task_frame(task_id: str, request: Request) -> Response:
+        ctrl = _get_manager().get_controller(task_id)
+        frame, frame_seq = ctrl.get_live_frame_with_seq()
         if not frame:
             raise HTTPException(status_code=404, detail="当前状态不开放实时页面画面")
+        etag = f'"{frame_seq}"'
+        if str(request.headers.get("if-none-match") or "").strip() == etag:
+            return Response(status_code=304, headers={"Cache-Control": "no-cache", "ETag": etag})
         return Response(
             content=frame,
             media_type="image/jpeg",
-            headers={"Cache-Control": "no-store"},
+            headers={"Cache-Control": "no-cache", "ETag": etag},
         )
 
     @fastapi_app.post("/api/tasks/{task_id}/click")
     def post_task_click(task_id: str, req: ClickRequest) -> Dict[str, bool]:
-        ctrl = manager.get_controller(task_id)
+        ctrl = _get_manager().get_controller(task_id)
         if not ctrl.push_click(req.nx, req.ny):
             raise HTTPException(status_code=409, detail="当前阶段不接受页面点击")
         return {"ok": True}
 
     @fastapi_app.post("/api/tasks/{task_id}/phone")
     def post_task_phone(task_id: str, req: PhoneRequest) -> Dict[str, bool]:
-        ctrl = manager.get_controller(task_id)
+        ctrl = _get_manager().get_controller(task_id)
         phone = str(req.phone or "").strip()
         if not phone:
             raise HTTPException(status_code=400, detail="手机号码不能为空")
@@ -405,7 +534,7 @@ def create_app(task_manager: Optional[LoginTaskManager] = None) -> FastAPI:
 
     @fastapi_app.post("/api/tasks/{task_id}/sms_code")
     def post_task_sms_code(task_id: str, req: SmsCodeRequest) -> Dict[str, bool]:
-        ctrl = manager.get_controller(task_id)
+        ctrl = _get_manager().get_controller(task_id)
         code = str(req.code or "").strip()
         if not code:
             raise HTTPException(status_code=400, detail="短信验证码不能为空")
@@ -415,13 +544,13 @@ def create_app(task_manager: Optional[LoginTaskManager] = None) -> FastAPI:
 
     @fastapi_app.post("/api/tasks/{task_id}/cancel")
     def post_task_cancel(task_id: str) -> Dict[str, bool]:
-        ctrl = manager.get_controller(task_id)
+        ctrl = _get_manager().get_controller(task_id)
         ctrl.cancel()
         return {"ok": True}
 
     @fastapi_app.get("/api/tasks/{task_id}/screenshot")
     def get_task_screenshot(task_id: str) -> FileResponse:
-        ctrl = manager.get_controller(task_id)
+        ctrl = _get_manager().get_controller(task_id)
         snap = ctrl.snapshot()
         shot_path = ctrl.screenshot_path
         if snap.get("state") != "failed" or not shot_path or not Path(shot_path).is_file():
@@ -431,6 +560,161 @@ def create_app(task_manager: Optional[LoginTaskManager] = None) -> FastAPI:
             media_type="image/png",
             headers={"Cache-Control": "no-store"},
         )
+
+    @fastapi_app.websocket("/ws/tasks/{task_id}")
+    async def ws_task_stream(websocket: WebSocket, task_id: str) -> None:
+        manager = _get_manager()
+        try:
+            ctrl = manager.get_controller(task_id)
+        except HTTPException:
+            await websocket.close(code=4404)
+            return
+
+        await websocket.accept()
+        ctrl.touch_poll()
+
+        loop = asyncio.get_running_loop()
+        wake_event = asyncio.Event()
+        send_lock = asyncio.Lock()
+        flow: Dict[str, Any] = {
+            "acked_seq": 0,
+            "in_flight_seq": 0,
+            "in_flight_since": 0.0,
+            "last_sent_seq": 0,
+            "last_frame_sent_mono": 0.0,
+        }
+
+        def _on_ctrl_update(_kind: str) -> None:
+            try:
+                loop.call_soon_threadsafe(wake_event.set)
+            except RuntimeError:
+                pass
+
+        ctrl.add_listener(_on_ctrl_update)
+
+        async def _send_json(payload: Dict[str, Any]) -> None:
+            async with send_lock:
+                await websocket.send_text(json.dumps(payload, ensure_ascii=False))
+
+        async def _send_binary(data: bytes) -> None:
+            async with send_lock:
+                await websocket.send_bytes(data)
+
+        async def _sender() -> None:
+            last_state_sig: Any = None
+            last_state_sent_mono = 0.0
+            while True:
+                wake_event.clear()
+                try:
+                    snap = manager.get_task_snapshot(task_id)
+                except HTTPException:
+                    try:
+                        await websocket.close(code=4404)
+                    except Exception:
+                        pass
+                    return
+
+                now = time.monotonic()
+                state_sig = (
+                    snap.get("state"),
+                    snap.get("message"),
+                    snap.get("has_live_frame"),
+                    snap.get("has_screenshot"),
+                    snap.get("queue_ahead"),
+                    snap.get("timed_out"),
+                )
+                if state_sig != last_state_sig or (now - last_state_sent_mono) >= WS_STATE_SYNC_INTERVAL_SEC:
+                    await _send_json({"type": "state", **snap})
+                    last_state_sig = state_sig
+                    last_state_sent_mono = now
+
+                wait_timeout = WS_STATE_SYNC_INTERVAL_SEC
+                if snap.get("state") == "need_captcha":
+                    frame_bytes, frame_seq, frame_fmt = ctrl.get_live_frame_with_meta()
+                    if frame_bytes and frame_seq > flow["last_sent_seq"]:
+                        ack_elapsed = now - flow["in_flight_since"]
+                        ack_ready = (
+                            flow["in_flight_seq"] == 0
+                            or flow["acked_seq"] >= flow["in_flight_seq"]
+                            or ack_elapsed >= WS_FRAME_ACK_TIMEOUT_SEC
+                        )
+                        rate_elapsed = now - flow["last_frame_sent_mono"]
+                        rate_ready = rate_elapsed >= WS_MIN_FRAME_INTERVAL_SEC
+                        if ack_ready and rate_ready:
+                            fmt_code = 1 if frame_fmt == "webp" else 0
+                            packet = struct.pack(">IB", frame_seq, fmt_code) + frame_bytes
+                            await _send_binary(packet)
+                            flow["last_sent_seq"] = frame_seq
+                            flow["in_flight_seq"] = frame_seq
+                            flow["in_flight_since"] = now
+                            flow["last_frame_sent_mono"] = now
+                        else:
+                            pending_wait = WS_STATE_SYNC_INTERVAL_SEC
+                            if not rate_ready:
+                                pending_wait = min(pending_wait, max(0.02, WS_MIN_FRAME_INTERVAL_SEC - rate_elapsed))
+                            if not ack_ready:
+                                pending_wait = min(pending_wait, max(0.02, WS_FRAME_ACK_TIMEOUT_SEC - ack_elapsed))
+                            wait_timeout = pending_wait
+
+                if snap.get("state") in ("success", "failed"):
+                    try:
+                        await websocket.close(code=1000)
+                    except Exception:
+                        pass
+                    return
+
+                try:
+                    await asyncio.wait_for(wake_event.wait(), timeout=wait_timeout)
+                except asyncio.TimeoutError:
+                    pass
+
+        async def _receiver() -> None:
+            while True:
+                try:
+                    raw_text = await websocket.receive_text()
+                except (WebSocketDisconnect, RuntimeError):
+                    return
+                ctrl.touch_poll()
+                try:
+                    msg = json.loads(raw_text)
+                except Exception:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                mtype = msg.get("type")
+                if mtype == "click":
+                    try:
+                        nx = float(msg.get("nx"))
+                        ny = float(msg.get("ny"))
+                    except (TypeError, ValueError):
+                        continue
+                    ctrl.push_click(nx, ny)
+                elif mtype == "ack":
+                    try:
+                        seq = int(msg.get("seq", 0))
+                    except (TypeError, ValueError):
+                        continue
+                    if seq > flow["acked_seq"]:
+                        flow["acked_seq"] = seq
+                        wake_event.set()
+                elif mtype == "ping":
+                    await _send_json({"type": "pong", "ts": msg.get("ts")})
+                elif mtype == "cancel":
+                    ctrl.cancel()
+
+        sender_task = asyncio.create_task(_sender())
+        receiver_task = asyncio.create_task(_receiver())
+        try:
+            _done, pending = await asyncio.wait(
+                {sender_task, receiver_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for t in pending:
+                t.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        finally:
+            ctrl.remove_listener(_on_ctrl_update)
 
     return fastapi_app
 
