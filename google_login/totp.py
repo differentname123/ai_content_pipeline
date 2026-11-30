@@ -1,33 +1,18 @@
 # -*- coding: utf-8 -*-
-"""Pure-Python RFC 6238 TOTP generator for Google 2FA."""
+"""纯标准库 RFC 6238 TOTP 生成器（用于 Google 2FA 6 位动态验证码）。"""
 import base64
 import hashlib
 import hmac
 import struct
 import time
-from typing import Callable, Optional, Tuple
-from urllib.parse import parse_qs, urlparse
+from typing import Callable, Optional
 
 
-def normalize_totp_secret(raw_secret: str) -> str:
-    """
-    Normalize a Base32 TOTP secret or `otpauth://` URI into valid uppercase padded Base32.
-    Raises `ValueError` when empty or invalid Base32.
-    """
-    text = str(raw_secret or "").strip()
-    if not text:
-        raise ValueError("TOTP secret is empty.")
-
-    if text.lower().startswith("otpauth://"):
-        parsed = urlparse(text)
-        secret_vals = parse_qs(parsed.query).get("secret")
-        if not secret_vals or not secret_vals[0].strip():
-            raise ValueError("otpauth URI does not contain a `secret` parameter.")
-        text = secret_vals[0].strip()
-
-    cleaned = text.replace(" ", "").replace("-", "").upper()
+def normalize_totp_secret(secret: str) -> str:
+    """规范化 Base32 密钥（去空格/横杠、转大写、补齐长度并校验合法性）。"""
+    cleaned = str(secret or "").strip().replace(" ", "").replace("-", "").upper()
     if not cleaned:
-        raise ValueError("TOTP secret is empty after normalization.")
+        raise ValueError("2FA 密钥不能为空")
 
     pad_len = (-len(cleaned)) % 8
     padded = cleaned + ("=" * pad_len)
@@ -35,74 +20,47 @@ def normalize_totp_secret(raw_secret: str) -> str:
     try:
         decoded = base64.b32decode(padded, casefold=True)
     except Exception as exc:
-        raise ValueError("Invalid Base32 TOTP secret.") from exc
+        raise ValueError("2FA 密钥不是有效的 Base32 格式") from exc
 
     if not decoded:
-        raise ValueError("Decoded TOTP secret is empty.")
-
+        raise ValueError("2FA 密钥解码结果为空")
     return padded
 
 
-def totp_seconds_remaining(period: int = 30, now_ts: Optional[float] = None) -> float:
-    """Return seconds remaining in the current TOTP time step."""
-    step = int(period)
-    if step <= 0:
-        raise ValueError("TOTP period must be positive.")
-    ts = time.time() if now_ts is None else float(now_ts)
-    elapsed = ts % step
-    rem = step - elapsed
-    return float(step) if rem <= 0 else float(rem)
-
-
-def generate_totp(
+def get_totp_code(
     secret: str,
     *,
-    digits: int = 6,
+    min_remaining_sec: float = 6.0,
     period: int = 30,
+    digits: int = 6,
     now_ts: Optional[float] = None,
-) -> str:
-    """Generate an RFC 6238 HMAC-SHA1 TOTP code as a zero-padded string."""
-    if digits <= 0 or digits > 10:
-        raise ValueError("TOTP digits must be between 1 and 10.")
-    step = int(period)
-    if step <= 0:
-        raise ValueError("TOTP period must be positive.")
-
-    normalized = normalize_totp_secret(secret)
-    key = base64.b32decode(normalized, casefold=True)
-    ts = time.time() if now_ts is None else float(now_ts)
-    counter = int(ts // step)
-
-    msg = struct.pack(">Q", counter)
-    digest = hmac.new(key, msg, hashlib.sha1).digest()
-    offset = digest[-1] & 0x0F
-    binary_code = struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF
-    otp = binary_code % (10**digits)
-    return str(otp).zfill(digits)
-
-
-def generate_totp_with_fresh_window(
-    secret: str,
-    *,
-    min_remaining_seconds: float = 6.0,
-    digits: int = 6,
-    period: int = 30,
     sleep_fn: Callable[[float], None] = time.sleep,
     time_fn: Callable[[], float] = time.time,
-) -> Tuple[str, float]:
+) -> str:
     """
-    Generate a TOTP code that has at least `min_remaining_seconds` left before rotation.
-    If the current window is near expiry, sleep across the boundary first.
+    根据 2FA Base32 密钥生成 6 位 RFC 6238 (HMAC-SHA1) 验证码。
+    当未显式传入 `now_ts` 且当前周期剩余时间不足 `min_remaining_sec` 时，
+    会自动等待进入下一个 30 秒窗口后再生成，避免输入途中过期。
     """
-    step = int(period)
-    min_rem = max(0.0, min(float(min_remaining_seconds), float(step) - 0.5))
-    now = float(time_fn())
-    remaining = totp_seconds_remaining(period=step, now_ts=now)
+    if period <= 0:
+        raise ValueError("TOTP 周期必须大于 0")
+    if digits <= 0 or digits > 10:
+        raise ValueError("TOTP 位数必须在 1~10 之间")
 
-    if remaining < min_rem:
-        sleep_fn(remaining + 0.35)
-        now = float(time_fn())
-        remaining = totp_seconds_remaining(period=step, now_ts=now)
+    key = base64.b32decode(normalize_totp_secret(secret), casefold=True)
 
-    code = generate_totp(secret, digits=digits, period=step, now_ts=now)
-    return code, remaining
+    if now_ts is None:
+        ts = float(time_fn())
+        remaining = period - (ts % period)
+        threshold = max(0.0, min(float(min_remaining_sec), float(period) - 0.5))
+        if remaining < threshold:
+            sleep_fn(remaining + 0.35)
+            ts = float(time_fn())
+    else:
+        ts = float(now_ts)
+
+    counter = int(ts // period)
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code_int = struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF
+    return str(code_int % (10**digits)).zfill(digits)

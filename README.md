@@ -76,11 +76,8 @@ ai_content_pipeline/
 │   └── auto_follower.py              # 极简高内聚自动互关脚本（`x_user_profiles` 首页+评论+蓝V粉丝圈评分 + `x_follow_records` 分账号关注）
 │
 ├── google_login/                     # 【独立工具模块】Google 账号安全登录（Patchright + 本机有头 Chrome + 2FA TOTP + 分账号持久化目录）
-│   ├── totp.py                       # 纯标准库 RFC 6238 TOTP 生成与时间窗防过期等待
-│   ├── account.py                    # 账号解析（`邮箱----密码----2FA`）、日志脱敏与分账号会话目录映射
-│   ├── browser.py                    # Patchright + 本机有头 Chrome 持久化会话与拟真物理输入
-│   ├── login.py                      # Google 登录状态机、防误判校验、安全退出留存与异常取证
-│   └── run_login.py                  # 一键运行入口（顶部内置账号配置与留存根目录）
+│   ├── totp.py                       # 纯标准库 RFC 6238 6位动态验证码生成
+│   └── login.py                      # 登录主流程、分账号目录留存与问题截图反馈
 │
 ├── prompt/                           # 当前活跃的 20 个生产/多阶段提示词模板（含 `pipeline_v2/` 8 个与 `x_growth/` 2 个）
 └── tests/                            # 确定性离线单元测试套件（零真实网络/数据库/浏览器副作用）
@@ -136,11 +133,9 @@ playwright install chromium
   # 可选在代码顶部切换 RUN_MODE = "harvest_once" / "follow_once" / "unfollow_once" / "preview" / "status" / "login"
   ```
 - **人工扫码/登录浏览器会话接管**：直接运行 `platforms/binance_playwright.py`、`platforms/okx_playwright.py` 或 `platforms/x_playwright.py`。
-- **独立 Google 账号自动登录与会话持久化**（直接在 [google_login/run_login.py](google_login/run_login.py) 顶部修改 `PROFILE_BASE_DIR` 与 `ACCOUNTS`）：
+- **独立 Google 账号自动登录与会话持久化**（直接在 [google_login/login.py](google_login/login.py) 底部填写 `EMAIL` / `PASSWORD` / `TOTP_SECRET` / `PROFILE_BASE_DIR`）：
   ```bash
-  python google_login/run_login.py                   # 自动使用 Patchright + 本机有头 Chrome 登录并保存至独立账号目录
-  python google_login/run_login.py --keep-open       # 登录后保持窗口开启
-  python google_login/run_login.py --open-only user@gmail.com  # 直接打开已留存的账号浏览器目录
+  python google_login/login.py
   ```
 
 ### 3. 运行单元测试

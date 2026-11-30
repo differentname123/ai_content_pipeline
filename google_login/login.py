@@ -1,156 +1,222 @@
 # -*- coding: utf-8 -*-
 """
-Google Account automated login state machine (`google_login/login.py`).
+精简可靠的 Google 账号安全登录与分账号持久化目录模块 (`google_login/login.py`)。
 
-Uses Patchright + real headed Google Chrome (`GoogleBrowserSession`) with physical
-mouse/keyboard interaction, RFC 6238 TOTP generation, fail-closed safety gates
-(zero CAPTCHA solving/bypassing), and per-account persistent profile directories.
+特性：
+- 使用 Patchright + 本机正版有头 Chrome（无 UA 伪装、无脚本注入、拟真物理键鼠操作）
+- 每个账号使用独立目录持久化保存登录态（默认 `W:\\temp\\google_accounts\\<账号目录>`）
+- 遇到验证码、密码错误、风控拦截或异常时，仅保存 PNG 截图并返回清晰中文原因
+- 支持遇到人机/手机验证时保持浏览器窗口开启，方便人工查看或处理
 """
+from contextlib import contextmanager
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import random
 import re
+import sys
 import time
-from typing import Any, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Iterator, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
-from common.common_utils import setup_logger
-from platforms.playwright_base import _forensics
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
 
-from google_login.account import (
-    GoogleAccount,
-    LoginResult,
-    parse_account_entries,
-    resolve_google_profile_dir,
+from patchright.sync_api import sync_playwright
+
+from common.common_utils import (
+    DEFAULT_LOG_DIR,
+    DEFAULT_SESSION_ROOT,
+    get_proxy_url,
+    resolve_cross_platform_path,
+    setup_logger,
 )
-from google_login.browser import (
-    GoogleBrowserSession,
-    human_click,
-    human_fill_input,
-    human_pause,
-)
-from google_login.totp import generate_totp_with_fresh_window
+from platforms.playwright_base import USER_DATA_LOCK_TIMEOUT_SEC, _user_data_dir_lock
+
+from google_login.totp import get_totp_code
 
 logger = setup_logger(app_name="google_login")
 
-GOOGLE_ACCOUNT_VERIFY_URL = "https://myaccount.google.com/personal-info"
+GOOGLE_VERIFY_URL = "https://myaccount.google.com/personal-info"
 GOOGLE_LOGIN_URL = (
     "https://accounts.google.com/ServiceLogin"
     "?continue=https%3A%2F%2Fmyaccount.google.com%2Fpersonal-info"
 )
+DEFAULT_PROFILE_BASE_DIR = r"W:\temp\google_accounts"
+SCREENSHOT_DIR = DEFAULT_LOG_DIR / "google_login_screenshots"
 
-GOOGLE_AUTH_COOKIE_NAMES = frozenset(
-    {
-        "SID",
-        "HSID",
-        "SSID",
-        "SAPISID",
-        "__Secure-1PSID",
-        "__Secure-3PSID",
-    }
+_AUTH_COOKIE_NAMES = frozenset(
+    {"SID", "HSID", "SSID", "SAPISID", "__Secure-1PSID", "__Secure-3PSID"}
 )
 _CORE_SID_COOKIES = frozenset({"SID", "__Secure-1PSID", "__Secure-3PSID"})
-
-_CAPTCHA_TEXT_HINTS = (
-    "type the text you hear or see",
-    "enter the characters you see",
-    "confirm you're not a robot",
-    "confirm you are not a robot",
-    "请输入您看到或听到的文字",
-    "人机身份验证",
+_EMAIL_RE = re.compile(r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}", re.IGNORECASE)
+_TRY_ANOTHER_WAY_RE = re.compile(r"(尝试其他方式|试试其他方式|try another way)", re.IGNORECASE)
+_DISMISS_RE = re.compile(
+    r"^\s*(以后再说|暂不|跳过|取消|不了|not now|skip|cancel|no thanks)\s*$",
+    re.IGNORECASE,
 )
-_BROWSER_REJECTED_HINTS = (
-    "this browser or app may not be secure",
-    "couldn't sign you in",
-    "could not sign you in",
-    "此浏览器或应用可能不安全",
-    "无法让您登录",
-)
-_ACCOUNT_DISABLED_HINTS = (
-    "your account has been disabled",
-    "account disabled",
-    "您的账号已被停用",
-    "账号已停用",
-)
-_ACCOUNT_NOT_FOUND_HINTS = (
-    "couldn't find your google account",
-    "could not find your google account",
-    "找不到您的 google 账号",
-    "找不到您的google账号",
-)
-_WRONG_PASSWORD_HINTS = (
-    "wrong password",
-    "密码错误",
-    "密码有误",
-)
-_INVALID_TOTP_HINTS = (
-    "wrong code",
-    "invalid code",
-    "验证码有误",
-    "代码有误",
-)
-_PHONE_CHALLENGE_URL_HINTS = (
-    "/challenge/iap",
-    "/challenge/ipp",
-    "/challenge/idv",
-)
-_OTHER_2FA_URL_HINTS = (
-    "/challenge/dp",
-    "/challenge/pwd",
-    "/challenge/sk",
-    "/challenge/webauthn",
-    "/challenge/ootp",
-    "/challenge/bc",
-    "/challenge/az",
-)
-_INTERSTITIAL_URL_HINTS = (
-    "/signin/v2/passkeyenrollment",
-    "passkeyenrollment",
-    "gds.google.com/web/chip",
-    "/interstitials",
+_SPEEDBUMP_RE = re.compile(
+    r"^\s*(我了解|我明白了|接受|同意|继续|i understand|accept|agree|continue)\s*$",
+    re.IGNORECASE,
 )
 
-_TRY_ANOTHER_WAY_RE = re.compile(
-    r"(try another way|尝试其他方式|试试其他方式)",
-    re.IGNORECASE,
-)
-_INTERSTITIAL_DISMISS_RE = re.compile(
-    r"^\s*(not now|skip|cancel|no thanks|以后再说|暂不|跳过|取消|不了)\s*$",
-    re.IGNORECASE,
-)
-_SPEEDBUMP_ACCEPT_RE = re.compile(
-    r"^\s*(i understand|accept|agree|continue|我了解|我明白了|接受|同意|继续)\s*$",
-    re.IGNORECASE,
-)
-_USE_ANOTHER_ACCOUNT_RE = re.compile(
-    r"(use another account|使用其他账号|使用另一个账号)",
-    re.IGNORECASE,
-)
-_TOTP_SELECTION_RE = re.compile(
-    r"(google authenticator|authenticator app|身份验证器|验证码应用|6-digit code)",
-    re.IGNORECASE,
-)
-_EMAIL_IN_TEXT_RE = re.compile(r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}", re.IGNORECASE)
+
+@dataclass
+class GoogleLoginResult:
+    """单次 Google 登录调用结果。"""
+
+    success: bool
+    message: str
+    profile_dir: str
+    screenshot_path: str = ""
 
 
-def _safe_url(page: Any) -> str:
+def get_account_profile_dir(
+    email: str,
+    profile_base_dir: str = DEFAULT_PROFILE_BASE_DIR,
+) -> str:
+    """为每个 Google 账号生成独立的持久化浏览器目录路径。"""
+    clean_email = str(email or "").strip().lower()
+    if not clean_email or "@" not in clean_email:
+        raise ValueError(f"无效的 Google 邮箱: {email!r}")
+    folder_name = re.sub(r"[^a-z0-9_-]+", "_", clean_email).strip("_-")
+    base_root = resolve_cross_platform_path(
+        profile_base_dir,
+        DEFAULT_SESSION_ROOT / "google_accounts",
+    )
+    return str(Path(base_root) / folder_name)
+
+
+def _save_screenshot(page: Any, email: str, tag: str) -> str:
+    """仅保存 PNG 问题现场截图并返回绝对路径。"""
+    if page is None:
+        return ""
     try:
-        return str(getattr(page, "url", "") or "")
-    except Exception:
+        if page.is_closed():
+            return ""
+        SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
+        safe_email = re.sub(r"[^a-z0-9_-]+", "_", str(email or "account").lower()).strip("_-")
+        safe_tag = re.sub(r"[^a-z0-9_-]+", "_", str(tag or "error").lower()).strip("_-")
+        out_path = SCREENSHOT_DIR / f"{safe_email}_{safe_tag}_{int(time.time() * 1000)}.png"
+        page.screenshot(path=str(out_path), full_page=False)
+        return str(out_path.resolve())
+    except Exception as exc:
+        logger.warning(f"[GoogleLogin] 保存截图失败: {exc}")
         return ""
 
 
-def _safe_body_text(page: Any) -> str:
+@contextmanager
+def _open_safe_chrome(profile_dir: str, proxy: Optional[str]) -> Iterator[Tuple[Any, Any]]:
+    """使用 Patchright + 本机正版有头 Chrome 打开指定账号目录，退出时自动释放资源与锁。"""
+    os.makedirs(profile_dir, exist_ok=True)
+    effective_proxy = get_proxy_url() if proxy is None else (proxy.strip() or None)
+
+    with _user_data_dir_lock(profile_dir, timeout=USER_DATA_LOCK_TIMEOUT_SEC):
+        with sync_playwright() as pw:
+            launch_kwargs = {
+                "user_data_dir": profile_dir,
+                "channel": "chrome",
+                "headless": False,
+                "no_viewport": True,
+                "args": [
+                    "--disable-restore-session-state",
+                    "--no-default-browser-check",
+                    "--mute-audio",
+                ],
+            }
+            if effective_proxy:
+                launch_kwargs["proxy"] = {"server": effective_proxy}
+
+            context = pw.chromium.launch_persistent_context(**launch_kwargs)
+            try:
+                context.set_default_timeout(45000)
+                context.set_default_navigation_timeout(60000)
+                page = context.pages[0] if context.pages else context.new_page()
+                for extra_page in list(context.pages):
+                    if extra_page != page:
+                        try:
+                            extra_page.close()
+                        except Exception:
+                            pass
+                try:
+                    page.bring_to_front()
+                except Exception:
+                    pass
+                yield context, page
+            finally:
+                try:
+                    context.close()
+                except Exception:
+                    pass
+
+
+def _human_pause(min_ms: int, max_ms: int, page: Any = None) -> None:
+    ms = random.randint(min_ms, max_ms) if max_ms > min_ms else max(0, min_ms)
+    if ms <= 0:
+        return
+    wait_fn = getattr(page, "wait_for_timeout", None)
+    if callable(wait_fn):
+        try:
+            wait_fn(ms)
+            return
+        except Exception:
+            pass
+    time.sleep(ms / 1000.0)
+
+
+def _human_click(page: Any, locator: Any) -> None:
+    locator.wait_for(state="visible", timeout=10000)
     try:
-        body = page.locator("body").first
-        if body.count() > 0:
-            return str(body.inner_text(timeout=2000) or "")
+        locator.scroll_into_view_if_needed(timeout=4000)
     except Exception:
         pass
+    _human_pause(120, 260, page=page)
+
+    box = None
     try:
-        return str(page.inner_text("body", timeout=2000) or "")
+        box = locator.bounding_box()
     except Exception:
-        return ""
+        box = None
+
+    mouse = getattr(page, "mouse", None)
+    if isinstance(box, dict) and float(box.get("width", 0)) > 2 and float(box.get("height", 0)) > 2 and mouse is not None:
+        tx = float(box["x"]) + float(box["width"]) * random.uniform(0.25, 0.75)
+        ty = float(box["y"]) + float(box["height"]) * random.uniform(0.25, 0.75)
+        mouse.move(tx, ty, steps=random.randint(8, 15))
+        _human_pause(60, 150, page=page)
+        mouse.down()
+        _human_pause(40, 100, page=page)
+        mouse.up()
+        return
+
+    locator.click(timeout=10000)
 
 
-def _find_first_visible(page: Any, selectors: Sequence[str], timeout_ms: int = 300) -> Optional[Any]:
+def _human_type(page: Any, locator: Any, text: str) -> None:
+    _human_click(page, locator)
+    _human_pause(100, 220, page=page)
+    try:
+        if locator.input_value(timeout=1500):
+            locator.press("Control+A", timeout=2000)
+            locator.press("Backspace", timeout=2000)
+            _human_pause(60, 140, page=page)
+    except Exception:
+        pass
+
+    pos = 0
+    val = str(text or "")
+    while pos < len(val):
+        chunk = val[pos : pos + random.randint(1, 2)]
+        pos += len(chunk)
+        delay_ms = random.randint(45, 115)
+        try:
+            locator.press_sequentially(chunk, delay=delay_ms, timeout=30000)
+        except AttributeError:
+            locator.type(chunk, delay=delay_ms, timeout=30000)
+
+
+def _first_visible(page: Any, selectors: Sequence[str], timeout_ms: int = 200) -> Optional[Any]:
     for sel in selectors:
         try:
             loc = page.locator(sel).first
@@ -161,765 +227,437 @@ def _find_first_visible(page: Any, selectors: Sequence[str], timeout_ms: int = 3
     return None
 
 
-def _find_visible_button_by_regex(
-    page: Any,
-    pattern: re.Pattern,
-    *,
-    timeout_ms: int = 250,
-) -> Optional[Any]:
-    makers = (
+def _visible_button(page: Any, pattern: re.Pattern) -> Optional[Any]:
+    for maker in (
         lambda: page.get_by_role("button", name=pattern),
         lambda: page.get_by_role("link", name=pattern),
         lambda: page.locator("button, [role='button'], a").filter(has_text=pattern),
-    )
-    for maker in makers:
+    ):
         try:
             group = maker()
-            cnt = min(group.count(), 5)
-            for idx in range(cnt):
+            for idx in range(min(group.count(), 5)):
                 cand = group.nth(idx)
-                try:
-                    if cand.is_visible(timeout=timeout_ms):
-                        return cand
-                except Exception:
-                    continue
+                if cand.is_visible(timeout=200):
+                    return cand
         except Exception:
             continue
     return None
 
 
-def has_google_auth_cookies(context: Any) -> bool:
-    """Check whether core Google authentication cookies are present in the browser context."""
-    cookies: List[dict] = []
+def _body_text(page: Any) -> str:
     try:
-        cookies = list(
-            context.cookies(
-                ["https://accounts.google.com", "https://myaccount.google.com"]
-            )
-            or []
-        )
-    except TypeError:
-        try:
-            cookies = list(context.cookies() or [])
-        except Exception:
-            cookies = []
-    except Exception:
-        try:
-            cookies = list(context.cookies() or [])
-        except Exception:
-            cookies = []
-
-    present = {
-        str(c.get("name") or "")
-        for c in cookies
-        if isinstance(c, dict) and str(c.get("value") or "").strip()
-    }
-    auth_present = present & GOOGLE_AUTH_COOKIE_NAMES
-    return len(auth_present) >= 2 and bool(auth_present & _CORE_SID_COOKIES)
-
-
-def _extract_visible_account_emails(page: Any) -> List[str]:
-    emails: List[str] = []
-    try:
-        nodes = page.locator('a[aria-label*="@"], button[aria-label*="@"]')
-        cnt = min(nodes.count(), 5)
-        for idx in range(cnt):
-            try:
-                label = str(nodes.nth(idx).get_attribute("aria-label") or "")
-                for match in _EMAIL_IN_TEXT_RE.findall(label):
-                    low = match.lower()
-                    if low not in emails:
-                        emails.append(low)
-            except Exception:
-                continue
+        body = page.locator("body").first
+        if body.count() > 0:
+            return str(body.inner_text(timeout=1500) or "")
     except Exception:
         pass
-    return emails
+    try:
+        return str(page.inner_text("body", timeout=1500) or "")
+    except Exception:
+        return ""
 
 
-def verify_google_logged_in(
-    page: Any,
-    context: Any,
-    expected_email: str = "",
-) -> Tuple[bool, str]:
-    """
-    Verify that `page` is authenticated on `myaccount.google.com` (excluding `/intro`),
-    core Google auth cookies exist, and the signed-in account does not conflict with `expected_email`.
-    """
-    raw_url = _safe_url(page)
-    parsed = urlparse(raw_url)
-    host = (parsed.netloc or "").lower()
-    path = (parsed.path or "").lower()
+def _is_logged_in(page: Any, context: Any, email: str) -> bool:
+    url = str(getattr(page, "url", "") or "")
+    parsed = urlparse(url)
+    if parsed.netloc.lower() != "myaccount.google.com":
+        return False
+    if parsed.path.lower().startswith("/intro"):
+        return False
 
-    if host != "myaccount.google.com":
-        return False, f"Not on myaccount.google.com ({raw_url})"
-    if path.startswith("/intro"):
-        return False, f"On logged-out intro page ({raw_url})"
-    if not has_google_auth_cookies(context):
-        return False, "Missing core Google auth cookies"
+    try:
+        cookies = list(context.cookies(["https://accounts.google.com", "https://myaccount.google.com"]) or [])
+    except TypeError:
+        cookies = list(context.cookies() or [])
+    except Exception:
+        cookies = []
 
-    target = str(expected_email or "").strip().lower()
-    if not target:
-        return True, f"Authenticated at {raw_url}"
+    names = {str(c.get("name") or "") for c in cookies if isinstance(c, dict) and str(c.get("value") or "").strip()}
+    auth_names = names & _AUTH_COOKIE_NAMES
+    if len(auth_names) < 2 or not (auth_names & _CORE_SID_COOKIES):
+        return False
 
-    body_low = _safe_body_text(page).lower()
-    aria_emails = _extract_visible_account_emails(page)
+    target = email.strip().lower()
+    body_low = _body_text(page).lower()
+    if target in body_low:
+        return True
 
-    if target in aria_emails or target in body_low:
-        return True, f"Verified signed in as {expected_email}"
+    try:
+        nodes = page.locator('a[aria-label*="@"], button[aria-label*="@"]')
+        for idx in range(min(nodes.count(), 5)):
+            label = str(nodes.nth(idx).get_attribute("aria-label") or "").lower()
+            if target in label:
+                return True
+            if _EMAIL_RE.search(label):
+                return False
+    except Exception:
+        pass
 
-    if aria_emails and target not in aria_emails:
-        return False, f"Signed in as different account {aria_emails[0]} (expected {expected_email})"
-
-    if not body_low.strip():
-        return False, "Account page DOM still loading"
-
-    return False, f"Account email {expected_email} not yet visible on {raw_url}"
+    return False
 
 
-def detect_google_login_state(
-    page: Any,
-    context: Any,
-    expected_email: str = "",
-) -> Tuple[str, str]:
-    """
-    Determine the current Google login flow state in strict priority order.
-    Returns `(state, detail)`.
-    """
-    logged_ok, logged_msg = verify_google_logged_in(page, context, expected_email=expected_email)
-    if logged_ok:
-        return "logged_in", logged_msg
-
-    raw_url = _safe_url(page)
-    low_url = raw_url.lower()
-    body_text = _safe_body_text(page)
-    low_body = body_text.lower()
+def _detect_blocker(page: Any) -> Optional[Tuple[str, str]]:
+    """检测 Google 明确的拦截或错误状态，返回 `(标签, 中文说明)`。"""
+    low_url = str(getattr(page, "url", "") or "").lower()
+    low_body = _body_text(page).lower()
 
     if (
         "/challenge/captcha" in low_url
         or "/challenge/recaptcha" in low_url
-        or _find_first_visible(
-            page,
-            (
-                'iframe[src*="recaptcha"]',
-                'iframe[title*="reCAPTCHA"]',
-                "#captchaimg",
-                'input[name="ca"]',
-            ),
-            timeout_ms=200,
-        )
+        or _first_visible(page, ('iframe[src*="recaptcha"]', 'iframe[title*="reCAPTCHA"]', "#captchaimg", 'input[name="ca"]'))
+        or any(h in low_body for h in ("type the text you hear or see", "confirm you're not a robot", "请输入您看到或听到的文字", "人机身份验证", "证明您不是自动程序"))
     ):
-        return "captcha_required", f"CAPTCHA challenge detected ({raw_url})"
-    for hint in _CAPTCHA_TEXT_HINTS:
-        if hint in low_body:
-            return "captcha_required", f"CAPTCHA prompt detected: {hint}"
+        return "captcha", "触发 Google 人机验证（reCAPTCHA），需要人工处理"
 
-    if "/signin/rejected" in low_url:
-        return "browser_rejected", f"Google rejected browser session ({raw_url})"
-    for hint in _BROWSER_REJECTED_HINTS:
-        if hint in low_body:
-            return "browser_rejected", f"Google browser security warning: {hint}"
+    if "/signin/rejected" in low_url or any(
+        h in low_body for h in ("this browser or app may not be secure", "couldn't sign you in", "此浏览器或应用可能不安全", "无法让您登录")
+    ):
+        return "browser_rejected", "浏览器被 Google 安全拦截（提示此浏览器或应用可能不安全）"
 
-    if "/disabled" in low_url:
-        return "account_disabled", f"Google account disabled ({raw_url})"
-    for hint in _ACCOUNT_DISABLED_HINTS:
-        if hint in low_body:
-            return "account_disabled", f"Google account disabled: {hint}"
+    if "/disabled" in low_url or any(h in low_body for h in ("your account has been disabled", "account disabled", "账号已停用", "您的账号已被停用")):
+        return "account_disabled", "该 Google 账号已被停用"
 
-    for hint in _ACCOUNT_NOT_FOUND_HINTS:
-        if hint in low_body:
-            return "account_not_found", f"Google account not found: {hint}"
+    if any(h in low_body for h in ("couldn't find your google account", "找不到您的 google 账号", "找不到您的google账号")):
+        return "account_not_found", "找不到该 Google 账号"
 
-    for hint in _WRONG_PASSWORD_HINTS:
-        if hint in low_body:
-            return "wrong_password", f"Wrong password reported by Google: {hint}"
+    if any(h in low_body for h in ("wrong password", "密码错误", "密码有误")):
+        return "wrong_password", "密码错误，Google 拒绝登录"
 
-    totp_loc = _find_first_visible(
-        page,
-        (
-            "input#totpPin",
-            'input[name="totpPin"]',
-            'input[autocomplete="one-time-code"]',
-        ),
-        timeout_ms=200,
-    )
+    totp_loc = _first_visible(page, ("input#totpPin", 'input[name="totpPin"]'))
     if "/challenge/totp" in low_url or totp_loc is not None:
-        for hint in _INVALID_TOTP_HINTS:
-            if hint in low_body:
-                return "invalid_totp", f"Google rejected TOTP code: {hint}"
+        if any(h in low_body for h in ("wrong code", "invalid code", "验证码有误", "代码有误")):
+            return "invalid_totp", "2FA 验证码被 Google 拒绝，请检查 2FA 密钥或本机系统时间"
 
     if totp_loc is None and "/challenge/totp" not in low_url:
-        for hint in _PHONE_CHALLENGE_URL_HINTS:
-            if hint in low_url:
-                return "phone_verification_required", f"Phone/identity verification required ({raw_url})"
-        if _find_first_visible(
-            page,
-            ("input#phoneNumberId", 'input[name="phoneNumber"]', 'input[autocomplete="tel"]'),
-            timeout_ms=200,
+        if any(h in low_url for h in ("/challenge/iap", "/challenge/ipp", "/challenge/idv")) or _first_visible(
+            page, ("input#phoneNumberId", 'input[name="phoneNumber"]', 'input[autocomplete="tel"]')
         ):
-            return "phone_verification_required", f"Phone number verification input detected ({raw_url})"
+            return "phone_verify", "触发 Google 手机或身份验证，需要人工处理"
 
-    if any(hint in low_url for hint in _INTERSTITIAL_URL_HINTS) or (
-        "passkey" in low_body and _find_visible_button_by_regex(page, _INTERSTITIAL_DISMISS_RE) is not None
-    ):
-        if _find_visible_button_by_regex(page, _INTERSTITIAL_DISMISS_RE) is not None:
-            return "interstitial", f"Post-login interstitial detected ({raw_url})"
-
-    if "speedbump" in low_url and _find_visible_button_by_regex(page, _SPEEDBUMP_ACCEPT_RE) is not None:
-        return "interstitial", f"Speedbump notice detected ({raw_url})"
-
-    if totp_loc is not None and (
-        "/challenge/totp" in low_url
-        or _find_first_visible(page, ("input#totpPin", 'input[name="totpPin"]'), timeout_ms=150) is not None
-    ):
-        return "totp_input", f"TOTP 2FA input visible ({raw_url})"
-
-    if "/challenge/selection" in low_url or _find_first_visible(
-        page, ('[data-challengetype="6"]',), timeout_ms=200
-    ):
-        return "challenge_selection", f"2FA challenge selection page ({raw_url})"
-
-    if "/challenge/" in low_url or any(hint in low_url for hint in _OTHER_2FA_URL_HINTS):
-        if _find_visible_button_by_regex(page, _TRY_ANOTHER_WAY_RE) is not None:
-            return "other_2fa_challenge", f"Alternative 2FA challenge active ({raw_url})"
-
-    # Check password BEFORE email because Google keeps #identifierId in DOM during slide transitions.
-    if _find_first_visible(page, ('input[name="Passwd"]', 'input[type="password"]'), timeout_ms=200):
-        return "password_input", f"Password input visible ({raw_url})"
-
-    if _find_first_visible(page, ("input#identifierId", 'input[type="email"]'), timeout_ms=200):
-        return "email_input", f"Email input visible ({raw_url})"
-
-    if "/accountchooser" in low_url or _find_first_visible(page, ("[data-identifier]",), timeout_ms=200):
-        return "account_chooser", f"Account chooser visible ({raw_url})"
-
-    if not raw_url or raw_url == "about:blank" or not low_body.strip():
-        return "loading", f"Page loading ({raw_url or 'about:blank'})"
-
-    return "unknown", f"Unrecognized login page state ({raw_url})"
+    return None
 
 
-def _click_next_or_submit(page: Any, next_selectors: Sequence[str], input_locator: Any) -> None:
-    btn = _find_first_visible(page, next_selectors, timeout_ms=1000)
+def _wait_until(page: Any, context: Any, email: str, selectors: Sequence[str], timeout_sec: float = 12.0) -> Tuple[str, Any]:
+    """轮询等待目标元素出现、已登录、或触发拦截。"""
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if _is_logged_in(page, context, email):
+            return "logged_in", None
+        blocker = _detect_blocker(page)
+        if blocker:
+            return "blocked", blocker
+        loc = _first_visible(page, selectors)
+        if loc is not None:
+            return "ready", loc
+        _human_pause(350, 500, page=page)
+    return "timeout", None
+
+
+def _wait_until_browser_closed(context: Any, page: Any, email: str) -> bool:
+    """保持浏览器打开直到用户手动关闭窗口，期间检测用户是否顺手完成了登录。"""
+    logged_in = False
+    while True:
+        try:
+            pages = list(context.pages or [])
+        except Exception:
+            break
+        if not pages:
+            break
+
+        if not logged_in:
+            try:
+                if _is_logged_in(page, context, email):
+                    logged_in = True
+                    logger.info(f"[GoogleLogin] 检测到已在窗口内完成人工登录，关闭浏览器即可保存退出 | email={email}")
+            except Exception:
+                pass
+
+        try:
+            pages[-1].wait_for_event("close", timeout=1000)
+        except Exception:
+            continue
+    return logged_in
+
+
+def _submit_with_next(page: Any, next_selectors: Sequence[str], input_loc: Any) -> None:
+    btn = _first_visible(page, next_selectors, timeout_ms=800)
     if btn is not None:
-        human_click(page, btn, timeout_ms=8000)
+        _human_click(page, btn)
         return
     try:
-        input_locator.press("Enter", timeout=3000)
+        input_loc.press("Enter", timeout=3000)
     except Exception:
         page.keyboard.press("Enter")
 
 
-def _handle_account_chooser(page: Any, account: GoogleAccount) -> bool:
-    target_email = account.email.strip()
-    try:
+def _step_enter_email(page: Any, context: Any, email: str) -> Optional[Tuple[str, str]]:
+    """步骤 1：处理账号选择器并输入邮箱。"""
+    if _first_visible(page, ('input[name="Passwd"]', 'input[type="password"]', "input#totpPin", 'input[name="totpPin"]')):
+        return None
+
+    if "/accountchooser" in str(page.url or "").lower() or _first_visible(page, ("[data-identifier]",)):
         items = page.locator("[data-identifier]")
-        cnt = min(items.count(), 10)
-        for idx in range(cnt):
+        clicked = False
+        for idx in range(min(items.count(), 10)):
             item = items.nth(idx)
-            try:
-                ident = str(item.get_attribute("data-identifier") or "").strip()
-                if ident.lower() == target_email.lower() and item.is_visible(timeout=400):
-                    human_click(page, item, timeout_ms=8000)
-                    return True
-            except Exception:
-                continue
-    except Exception:
-        pass
+            ident = str(item.get_attribute("data-identifier") or "").strip()
+            if ident.lower() == email.strip().lower() and item.is_visible(timeout=300):
+                _human_click(page, item)
+                clicked = True
+                break
+        if not clicked:
+            other = _visible_button(page, re.compile(r"(使用其他账号|使用另一个账号|use another account)", re.IGNORECASE))
+            if other is not None:
+                _human_click(page, other)
+        _human_pause(800, 1300, page=page)
 
-    another_btn = _find_visible_button_by_regex(page, _USE_ANOTHER_ACCOUNT_RE, timeout_ms=500)
-    if another_btn is not None:
-        human_click(page, another_btn, timeout_ms=8000)
-        return True
-    return False
-
-
-def _handle_challenge_selection(page: Any) -> bool:
-    auth_tile = _find_first_visible(page, ('[data-challengetype="6"]',), timeout_ms=1000)
-    if auth_tile is not None:
-        human_click(page, auth_tile, timeout_ms=8000)
-        return True
-
-    fallback_btn = _find_visible_button_by_regex(page, _TOTP_SELECTION_RE, timeout_ms=500)
-    if fallback_btn is not None:
-        human_click(page, fallback_btn, timeout_ms=8000)
-        return True
-    return False
-
-
-def _handle_interstitial(page: Any) -> bool:
-    low_url = _safe_url(page).lower()
-    if "speedbump" in low_url:
-        btn = _find_visible_button_by_regex(page, _SPEEDBUMP_ACCEPT_RE, timeout_ms=500)
-        if btn is not None:
-            human_click(page, btn, timeout_ms=8000)
-            return True
-
-    btn = _find_visible_button_by_regex(page, _INTERSTITIAL_DISMISS_RE, timeout_ms=500)
-    if btn is not None:
-        human_click(page, btn, timeout_ms=8000)
-        return True
-    return False
-
-
-def _capture_safe_forensics(page: Any, state: str, account: GoogleAccount, detail: str) -> str:
-    """Capture diagnostics for failures without ever including password or TOTP secret."""
-    try:
-        return _forensics(
-            page,
-            f"google_login_{state}",
-            extra={
-                "email": account.email,
-                "state": state,
-                "detail": detail,
-            },
-        )
-    except Exception as exc:
-        logger.warning(f"[GoogleLogin] Failed to save forensics for {account.email}: {exc}")
-        return ""
-
-
-def _wait_until_challenge_cleared(
-    page: Any,
-    context: Any,
-    account: GoogleAccount,
-    challenge_state: str,
-    detail: str,
-) -> bool:
-    """
-    Pause while the user resolves a manual challenge in the visible Chrome window.
-    Returns True as soon as the page leaves `challenge_state` so automated login resumes,
-    or False if the browser window is closed.
-    """
-    logger.warning(
-        f"[GoogleLogin] Manual action required for {account.email} ({challenge_state}): {detail}. "
-        "Please complete the challenge in the open Chrome window; password and 2FA TOTP will resume automatically once cleared."
+    status, payload = _wait_until(
+        page, context, email, ("input#identifierId", 'input[type="email"]', 'input[name="Passwd"]', 'input[type="password"]'), timeout_sec=15.0
     )
-    while True:
-        try:
-            if page.is_closed():
-                return False
-        except Exception:
-            return False
+    if status == "logged_in":
+        return None
+    if status == "blocked":
+        return payload
+    if status != "ready":
+        return "email_timeout", f"未出现邮箱输入框，当前页面：{page.url}"
 
-        cur_state, _ = detect_google_login_state(page, context, expected_email=account.email)
-        if cur_state not in (challenge_state, "loading"):
-            logger.info(
-                f"[GoogleLogin] Challenge cleared ({challenge_state} -> {cur_state}); resuming automated login | email={account.email}"
-            )
-            return True
-        human_pause(900, 1200, page=page)
+    if _first_visible(page, ('input[name="Passwd"]', 'input[type="password"]')):
+        return None
+
+    logger.info(f"[GoogleLogin] 正在输入邮箱: {email}")
+    _human_type(page, payload, email)
+    _human_pause(350, 700, page=page)
+    _submit_with_next(page, ("#identifierNext button", "#identifierNext"), payload)
+
+    next_status, next_payload = _wait_until(
+        page,
+        context,
+        email,
+        ('input[name="Passwd"]', 'input[type="password"]', "input#totpPin", 'input[name="totpPin"]', '[data-challengetype="6"]'),
+        timeout_sec=15.0,
+    )
+    if next_status == "blocked":
+        return next_payload
+    if next_status == "timeout":
+        return "after_email_timeout", f"提交邮箱后页面未跳转到下一步，当前页面：{page.url}"
+    return None
+
+
+def _step_enter_password(page: Any, context: Any, email: str, password: str) -> Optional[Tuple[str, str]]:
+    """步骤 2：输入密码并提交。"""
+    if _is_logged_in(page, context, email):
+        return None
+    if _first_visible(page, ("input#totpPin", 'input[name="totpPin"]', '[data-challengetype="6"]')):
+        return None
+
+    status, payload = _wait_until(page, context, email, ('input[name="Passwd"]', 'input[type="password"]'), timeout_sec=10.0)
+    if status == "logged_in":
+        return None
+    if status == "blocked":
+        return payload
+    if status != "ready":
+        return "password_timeout", f"未出现密码输入框，当前页面：{page.url}"
+
+    logger.info(f"[GoogleLogin] 正在输入密码: {email}")
+    _human_type(page, payload, password)
+    _human_pause(350, 700, page=page)
+    _submit_with_next(page, ("#passwordNext button", "#passwordNext"), payload)
+
+    _human_pause(1000, 1600, page=page)
+    blocker = _detect_blocker(page)
+    if blocker:
+        return blocker
+    return None
+
+
+def _step_enter_totp(page: Any, context: Any, email: str, totp_secret: str) -> Optional[Tuple[str, str]]:
+    """步骤 3：处理 2FA 验证（必要时切换为 Authenticator，再填入 6 位 TOTP 验证码）。"""
+    deadline = time.monotonic() + 25.0
+    totp_submitted = False
+
+    while time.monotonic() < deadline:
+        if _is_logged_in(page, context, email):
+            return None
+        blocker = _detect_blocker(page)
+        if blocker:
+            return blocker
+
+        totp_loc = _first_visible(page, ("input#totpPin", 'input[name="totpPin"]'))
+        if totp_loc is not None:
+            if totp_submitted:
+                _human_pause(600, 1000, page=page)
+                continue
+            if not str(totp_secret or "").strip():
+                return "missing_totp", "账号需要 2FA 验证码，但未提供 2FA 密钥"
+            try:
+                code = get_totp_code(totp_secret)
+            except ValueError as exc:
+                return "invalid_totp_secret", str(exc)
+
+            logger.info(f"[GoogleLogin] 正在输入 2FA 6位验证码: {email}")
+            _human_type(page, totp_loc, code)
+            _human_pause(350, 650, page=page)
+            _submit_with_next(page, ("#totpNext button", "#totpNext"), totp_loc)
+            totp_submitted = True
+            _human_pause(1200, 2000, page=page)
+            return None
+
+        low_url = str(page.url or "").lower()
+        auth_tile = _first_visible(page, ('[data-challengetype="6"]',))
+        if "/challenge/selection" in low_url or auth_tile is not None:
+            if auth_tile is not None:
+                _human_click(page, auth_tile)
+                _human_pause(1000, 1600, page=page)
+                continue
+
+        if "/challenge/" in low_url:
+            try_btn = _visible_button(page, _TRY_ANOTHER_WAY_RE)
+            if try_btn is not None:
+                _human_click(page, try_btn)
+                _human_pause(1000, 1600, page=page)
+                continue
+
+        if any(h in low_url for h in ("passkeyenrollment", "/interstitials", "gds.google.com/web/chip", "speedbump")):
+            return None
+
+        _human_pause(500, 800, page=page)
+
+    return None
+
+
+def _step_confirm_logged_in(page: Any, context: Any, email: str, timeout_sec: float = 18.0) -> Optional[Tuple[str, str]]:
+    """步骤 4：跳过可选弹窗并确认最终处于已登录态。"""
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if _is_logged_in(page, context, email):
+            _human_pause(1400, 2000, page=page)
+            return None
+
+        blocker = _detect_blocker(page)
+        if blocker:
+            return blocker
+
+        low_url = str(page.url or "").lower()
+        if "speedbump" in low_url:
+            btn = _visible_button(page, _SPEEDBUMP_RE)
+            if btn is not None:
+                _human_click(page, btn)
+                _human_pause(1000, 1600, page=page)
+                continue
+
+        if any(h in low_url for h in ("passkeyenrollment", "/interstitials", "gds.google.com/web/chip")) or "passkey" in _body_text(page).lower():
+            btn = _visible_button(page, _DISMISS_RE)
+            if btn is not None:
+                _human_click(page, btn)
+                _human_pause(1000, 1600, page=page)
+                continue
+
+        if "myaccount.google.com/intro" in low_url:
+            page.goto(GOOGLE_VERIFY_URL, wait_until="domcontentloaded", timeout=60000)
+            _human_pause(800, 1300, page=page)
+            continue
+
+        _human_pause(500, 900, page=page)
+
+    return "confirm_timeout", f"未能在 {int(timeout_sec)} 秒内确认登录成功，当前页面：{page.url}"
 
 
 def login_google_account(
-    account: Union[GoogleAccount, str, dict],
-    *,
-    base_dir: Optional[str] = None,
-    use_proxy: bool = True,
-    proxy: Optional[str] = None,
-    keep_browser_open: bool = False,
-    wait_for_manual_on_challenge: bool = False,
-    timeout_sec: int = 120,
-) -> LoginResult:
-    """
-    Log into a single Google account inside a dedicated, persistent Chrome profile directory.
-    If the profile is already authenticated, returns `already_logged_in=True` without re-entering credentials.
-    """
-    acc = account if isinstance(account, GoogleAccount) else parse_account_entries([account])[0]
-    profile_dir = resolve_google_profile_dir(
-        acc.email,
-        base_dir=base_dir,
-        custom_dir=acc.profile_dir,
-    )
-    effective_proxy = acc.proxy if acc.proxy is not None else proxy
-
-    logger.info(
-        f"[GoogleLogin] Starting login check | email={acc.email} | profile_dir={profile_dir}"
-    )
-
-    with GoogleBrowserSession(
-        profile_dir,
-        use_proxy=use_proxy,
-        proxy=effective_proxy,
-    ) as session:
-        page = session.page
-        context = session.context
-
-        page.goto(GOOGLE_ACCOUNT_VERIFY_URL, wait_until="domcontentloaded", timeout=60000)
-        human_pause(1200, 2000, page=page)
-
-        init_state, init_detail = detect_google_login_state(page, context, expected_email=acc.email)
-        if init_state == "logged_in":
-            logger.info(
-                f"[GoogleLogin] Already logged in | email={acc.email} | profile_dir={profile_dir}"
-            )
-            human_pause(800, 1200, page=page)
-            if keep_browser_open:
-                logger.info(
-                    f"[GoogleLogin] Keeping browser open for manual inspection | email={acc.email}"
-                )
-                session.wait_until_closed()
-            return LoginResult(
-                email=acc.email,
-                success=True,
-                status="already_logged_in",
-                message=init_detail,
-                profile_dir=profile_dir,
-                final_url=_safe_url(page),
-                already_logged_in=True,
-            )
-
-        counts = {
-            "email": 0,
-            "password": 0,
-            "totp": 0,
-            "try_another_way": 0,
-            "challenge_select": 0,
-            "interstitial": 0,
-            "account_chooser": 0,
-        }
-        deadline = time.monotonic() + max(15, int(timeout_sec))
-
-        while time.monotonic() < deadline:
-            state, detail = detect_google_login_state(page, context, expected_email=acc.email)
-
-            if state == "logged_in":
-                if urlparse(_safe_url(page)).netloc.lower() != "myaccount.google.com":
-                    page.goto(GOOGLE_ACCOUNT_VERIFY_URL, wait_until="domcontentloaded", timeout=60000)
-                    human_pause(1000, 1600, page=page)
-                # Pause briefly so Chromium flushes session cookies/IndexedDB before closing.
-                human_pause(1500, 2200, page=page)
-                final_url = _safe_url(page)
-                logger.info(
-                    f"[GoogleLogin] Login succeeded | email={acc.email} | profile_dir={profile_dir} | url={final_url}"
-                )
-                if keep_browser_open:
-                    logger.info(
-                        f"[GoogleLogin] Keeping browser open as requested | email={acc.email}"
-                    )
-                    session.wait_until_closed()
-                return LoginResult(
-                    email=acc.email,
-                    success=True,
-                    status="logged_in",
-                    message=detail,
-                    profile_dir=profile_dir,
-                    final_url=final_url,
-                    already_logged_in=False,
-                )
-
-            if state in (
-                "captcha_required",
-                "phone_verification_required",
-                "browser_rejected",
-                "wrong_password",
-                "account_not_found",
-                "account_disabled",
-            ):
-                forensics_prefix = _capture_safe_forensics(page, state, acc, detail)
-                if wait_for_manual_on_challenge and state in (
-                    "captcha_required",
-                    "phone_verification_required",
-                ):
-                    if _wait_until_challenge_cleared(page, context, acc, state, detail):
-                        deadline = time.monotonic() + max(30, int(timeout_sec))
-                        continue
-                    return LoginResult(
-                        email=acc.email,
-                        success=False,
-                        status=state,
-                        message=f"Browser closed before manual verification completed ({detail})",
-                        profile_dir=profile_dir,
-                        final_url=_safe_url(page),
-                        forensics_prefix=forensics_prefix,
-                    )
-                logger.error(f"[GoogleLogin] Login blocked | email={acc.email} | state={state} | {detail}")
-                return LoginResult(
-                    email=acc.email,
-                    success=False,
-                    status=state,
-                    message=detail,
-                    profile_dir=profile_dir,
-                    final_url=_safe_url(page),
-                    forensics_prefix=forensics_prefix,
-                )
-
-            if state == "invalid_totp":
-                if counts["totp"] >= 2:
-                    forensics_prefix = _capture_safe_forensics(page, state, acc, detail)
-                    logger.error(f"[GoogleLogin] TOTP rejected twice | email={acc.email} | {detail}")
-                    return LoginResult(
-                        email=acc.email,
-                        success=False,
-                        status="invalid_totp",
-                        message=detail,
-                        profile_dir=profile_dir,
-                        final_url=_safe_url(page),
-                        forensics_prefix=forensics_prefix,
-                    )
-                state = "totp_input"
-
-            if state == "account_chooser":
-                if counts["account_chooser"] >= 2:
-                    forensics_prefix = _capture_safe_forensics(page, state, acc, detail)
-                    return LoginResult(
-                        email=acc.email,
-                        success=False,
-                        status="account_chooser_stuck",
-                        message="Exceeded max account chooser clicks.",
-                        profile_dir=profile_dir,
-                        final_url=_safe_url(page),
-                        forensics_prefix=forensics_prefix,
-                    )
-                counts["account_chooser"] += 1
-                _handle_account_chooser(page, acc)
-                human_pause(900, 1500, page=page)
-                continue
-
-            if state == "email_input":
-                if counts["email"] >= 2:
-                    forensics_prefix = _capture_safe_forensics(page, state, acc, detail)
-                    return LoginResult(
-                        email=acc.email,
-                        success=False,
-                        status="email_submit_stuck",
-                        message="Exceeded max email submit attempts.",
-                        profile_dir=profile_dir,
-                        final_url=_safe_url(page),
-                        forensics_prefix=forensics_prefix,
-                    )
-                email_loc = _find_first_visible(
-                    page, ("input#identifierId", 'input[type="email"]'), timeout_ms=2000
-                )
-                if email_loc is not None:
-                    counts["email"] += 1
-                    logger.info(f"[GoogleLogin] Entering email | email={acc.email}")
-                    human_fill_input(page, email_loc, acc.email)
-                    human_pause(450, 900, page=page)
-                    _click_next_or_submit(
-                        page, ("#identifierNext button", "#identifierNext"), email_loc
-                    )
-                    human_pause(1400, 2200, page=page)
-                    continue
-
-            if state == "password_input":
-                if counts["password"] >= 1:
-                    human_pause(700, 1200, page=page)
-                    continue
-                pwd_loc = _find_first_visible(
-                    page, ('input[name="Passwd"]', 'input[type="password"]'), timeout_ms=2000
-                )
-                if pwd_loc is not None:
-                    counts["password"] += 1
-                    logger.info(f"[GoogleLogin] Entering password | email={acc.email}")
-                    human_fill_input(page, pwd_loc, acc.password)
-                    human_pause(450, 900, page=page)
-                    _click_next_or_submit(
-                        page, ("#passwordNext button", "#passwordNext"), pwd_loc
-                    )
-                    human_pause(1600, 2500, page=page)
-                    continue
-
-            if state == "other_2fa_challenge":
-                if counts["try_another_way"] >= 2:
-                    forensics_prefix = _capture_safe_forensics(page, state, acc, detail)
-                    if wait_for_manual_on_challenge:
-                        if _wait_until_challenge_cleared(page, context, acc, state, detail):
-                            deadline = time.monotonic() + max(30, int(timeout_sec))
-                            continue
-                        return LoginResult(
-                            email=acc.email,
-                            success=False,
-                            status=state,
-                            message=f"Browser closed before manual verification completed ({detail})",
-                            profile_dir=profile_dir,
-                            final_url=_safe_url(page),
-                            forensics_prefix=forensics_prefix,
-                        )
-                    return LoginResult(
-                        email=acc.email,
-                        success=False,
-                        status="unsupported_2fa_challenge",
-                        message=detail,
-                        profile_dir=profile_dir,
-                        final_url=_safe_url(page),
-                        forensics_prefix=forensics_prefix,
-                    )
-                try_btn = _find_visible_button_by_regex(page, _TRY_ANOTHER_WAY_RE, timeout_ms=1000)
-                if try_btn is not None:
-                    counts["try_another_way"] += 1
-                    logger.info(f"[GoogleLogin] Switching 2FA method via 'Try another way' | email={acc.email}")
-                    human_click(page, try_btn, timeout_ms=8000)
-                    human_pause(1200, 2000, page=page)
-                    continue
-
-            if state == "challenge_selection":
-                if counts["challenge_select"] >= 2:
-                    forensics_prefix = _capture_safe_forensics(page, state, acc, detail)
-                    return LoginResult(
-                        email=acc.email,
-                        success=False,
-                        status="totp_option_unavailable",
-                        message="Could not select Authenticator TOTP option on challenge selection page.",
-                        profile_dir=profile_dir,
-                        final_url=_safe_url(page),
-                        forensics_prefix=forensics_prefix,
-                    )
-                counts["challenge_select"] += 1
-                if _handle_challenge_selection(page):
-                    logger.info(f"[GoogleLogin] Selected Authenticator app 2FA option | email={acc.email}")
-                    human_pause(1200, 2000, page=page)
-                    continue
-
-            if state == "totp_input":
-                if not acc.totp_secret.strip():
-                    forensics_prefix = _capture_safe_forensics(
-                        page, "missing_totp_secret", acc, "2FA TOTP requested but no totp_secret configured."
-                    )
-                    return LoginResult(
-                        email=acc.email,
-                        success=False,
-                        status="missing_totp_secret",
-                        message="2FA TOTP required by Google but no TOTP secret was provided.",
-                        profile_dir=profile_dir,
-                        final_url=_safe_url(page),
-                        forensics_prefix=forensics_prefix,
-                    )
-                if counts["totp"] >= 2:
-                    forensics_prefix = _capture_safe_forensics(page, "totp_submit_stuck", acc, detail)
-                    return LoginResult(
-                        email=acc.email,
-                        success=False,
-                        status="totp_submit_stuck",
-                        message="Exceeded max TOTP submission attempts.",
-                        profile_dir=profile_dir,
-                        final_url=_safe_url(page),
-                        forensics_prefix=forensics_prefix,
-                    )
-
-                totp_loc = _find_first_visible(
-                    page,
-                    ("input#totpPin", 'input[name="totpPin"]', 'input[autocomplete="one-time-code"]'),
-                    timeout_ms=2000,
-                )
-                if totp_loc is not None:
-                    try:
-                        code, rem = generate_totp_with_fresh_window(
-                            acc.totp_secret,
-                            min_remaining_seconds=6.0,
-                        )
-                    except ValueError as exc:
-                        forensics_prefix = _capture_safe_forensics(
-                            page, "invalid_totp_secret", acc, str(exc)
-                        )
-                        return LoginResult(
-                            email=acc.email,
-                            success=False,
-                            status="invalid_totp_secret",
-                            message=str(exc),
-                            profile_dir=profile_dir,
-                            final_url=_safe_url(page),
-                            forensics_prefix=forensics_prefix,
-                        )
-                    counts["totp"] += 1
-                    logger.info(
-                        f"[GoogleLogin] Entering 2FA TOTP code (window remaining ~{rem:.1f}s) | email={acc.email}"
-                    )
-                    human_fill_input(page, totp_loc, code)
-                    human_pause(400, 800, page=page)
-                    _click_next_or_submit(
-                        page, ("#totpNext button", "#totpNext"), totp_loc
-                    )
-                    human_pause(1800, 2600, page=page)
-                    continue
-
-            if state == "interstitial":
-                if counts["interstitial"] < 4 and _handle_interstitial(page):
-                    counts["interstitial"] += 1
-                    logger.info(f"[GoogleLogin] Dismissed post-login interstitial | email={acc.email}")
-                    human_pause(1400, 2200, page=page)
-                    continue
-
-            # If we landed on myaccount.google.com/intro:
-            # - With auth cookies -> go directly to /personal-info to verify session.
-            # - Without auth cookies -> click Sign in link or go to ServiceLogin.
-            cur_url = _safe_url(page).lower()
-            if "myaccount.google.com/intro" in cur_url:
-                if has_google_auth_cookies(context):
-                    page.goto(GOOGLE_ACCOUNT_VERIFY_URL, wait_until="domcontentloaded", timeout=60000)
-                else:
-                    signin_link = _find_first_visible(
-                        page,
-                        ('a[href*="accounts.google.com/ServiceLogin"]',),
-                        timeout_ms=500,
-                    )
-                    if signin_link is not None:
-                        logger.info(f"[GoogleLogin] Clicking Sign-In on intro page | email={acc.email}")
-                        human_click(page, signin_link, timeout_ms=8000)
-                    else:
-                        logger.info(f"[GoogleLogin] Navigating from intro page to ServiceLogin | email={acc.email}")
-                        page.goto(GOOGLE_LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
-                human_pause(1000, 1800, page=page)
-                continue
-
-            human_pause(700, 1100, page=page)
-
-        forensics_prefix = _capture_safe_forensics(page, "timeout", acc, f"Login timed out after {timeout_sec}s")
-        return LoginResult(
-            email=acc.email,
-            success=False,
-            status="timeout",
-            message=f"Login flow did not finish within {timeout_sec}s",
-            profile_dir=profile_dir,
-            final_url=_safe_url(page),
-            forensics_prefix=forensics_prefix,
-        )
-
-
-def login_google_accounts(
-    accounts: Iterable[Union[GoogleAccount, str, dict]],
-    *,
-    base_dir: Optional[str] = None,
-    use_proxy: bool = True,
-    proxy: Optional[str] = None,
-    keep_browser_open: bool = False,
-    wait_for_manual_on_challenge: bool = False,
-    timeout_sec: int = 120,
-    delay_between_accounts_sec: Tuple[float, float] = (2.0, 4.0),
-) -> List[LoginResult]:
-    """Sequentially log into multiple Google accounts, each in its own isolated profile directory."""
-    parsed = parse_account_entries(accounts)
-    results: List[LoginResult] = []
-    lo, hi = delay_between_accounts_sec
-    for idx, acc in enumerate(parsed):
-        if idx > 0 and hi > 0:
-            human_pause(int(max(0.0, lo) * 1000), int(max(lo, hi) * 1000))
-        res = login_google_account(
-            acc,
-            base_dir=base_dir,
-            use_proxy=use_proxy,
-            proxy=proxy,
-            keep_browser_open=keep_browser_open,
-            wait_for_manual_on_challenge=wait_for_manual_on_challenge,
-            timeout_sec=timeout_sec,
-        )
-        results.append(res)
-    return results
-
-
-def open_google_profile(
     email: str,
+    password: str,
+    totp_secret: str = "",
     *,
-    base_dir: Optional[str] = None,
-    custom_dir: Optional[str] = None,
-    url: str = GOOGLE_ACCOUNT_VERIFY_URL,
-    use_proxy: bool = True,
+    profile_base_dir: str = DEFAULT_PROFILE_BASE_DIR,
     proxy: Optional[str] = None,
-) -> str:
-    """Open an account's persisted Chrome profile directory in Patchright Chrome until closed."""
-    profile_dir = resolve_google_profile_dir(email, base_dir=base_dir, custom_dir=custom_dir)
-    logger.info(f"[GoogleLogin] Opening profile | email={email} | profile_dir={profile_dir}")
-    with GoogleBrowserSession(profile_dir, use_proxy=use_proxy, proxy=proxy) as session:
-        session.page.goto(url, wait_until="domcontentloaded", timeout=60000)
-        session.wait_until_closed()
-    return profile_dir
+    keep_open_on_captcha: bool = False,
+) -> GoogleLoginResult:
+    """
+    使用安全真实浏览器登录指定 Google 账号并留存到该账号的独立目录。
+
+    :param email: Google 邮箱
+    :param password: 登录密码
+    :param totp_secret: 2FA Base32 密钥（可含空格）
+    :param profile_base_dir: 账号留存根目录（每个账号自动落盘在独立子目录）
+    :param proxy: 代理地址；`None` 使用 `config/config.json` 默认代理，`""` 表示直连
+    :param keep_open_on_captcha: 遇人机/手机验证时是否保持窗口开启等待人工查看或关闭
+    """
+    clean_email = str(email or "").strip()
+    clean_password = str(password or "").strip()
+    if not clean_email or "@" not in clean_email:
+        return GoogleLoginResult(False, f"邮箱格式无效：{email!r}", "")
+    if not clean_password:
+        return GoogleLoginResult(False, "登录密码不能为空", "")
+
+    profile_dir = get_account_profile_dir(clean_email, profile_base_dir)
+    logger.info(f"[GoogleLogin] 开始检查/登录 | email={clean_email} | dir={profile_dir}")
+
+    current_page: Any = None
+    try:
+        with _open_safe_chrome(profile_dir, proxy) as (context, page):
+            current_page = page
+            page.goto(GOOGLE_VERIFY_URL, wait_until="domcontentloaded", timeout=60000)
+            _human_pause(1000, 1600, page=page)
+
+            if _is_logged_in(page, context, clean_email):
+                logger.info(f"[GoogleLogin] 已处于登录状态 | email={clean_email}")
+                return GoogleLoginResult(True, "已处于登录状态，无需重复登录", profile_dir)
+
+            if "myaccount.google.com/intro" in str(page.url or "").lower():
+                signin_link = _first_visible(page, ('a[href*="accounts.google.com/ServiceLogin"]',), timeout_ms=800)
+                if signin_link is not None:
+                    _human_click(page, signin_link)
+                else:
+                    page.goto(GOOGLE_LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
+                _human_pause(1000, 1600, page=page)
+
+            for step_fn in (
+                lambda: _step_enter_email(page, context, clean_email),
+                lambda: _step_enter_password(page, context, clean_email, clean_password),
+                lambda: _step_enter_totp(page, context, clean_email, totp_secret),
+                lambda: _step_confirm_logged_in(page, context, clean_email),
+            ):
+                err = step_fn()
+                if err is not None:
+                    tag, cn_msg = err
+                    _human_pause(900, 1200, page=page)
+                    shot = _save_screenshot(page, clean_email, tag)
+                    logger.error(f"[GoogleLogin] 登录受阻 | email={clean_email} | 原因={cn_msg} | 截图={shot}")
+                    if keep_open_on_captcha and tag in ("captcha", "phone_verify"):
+                        notice = "已保留截图，浏览器窗口保持打开供你查看/处理；关闭浏览器窗口后程序自动结束。"
+                        logger.info(f"[GoogleLogin] {notice}")
+                        print(notice)
+                        if _wait_until_browser_closed(context, page, clean_email):
+                            return GoogleLoginResult(True, "人工处理后已登录成功，会话已保存到指定目录", profile_dir)
+                    return GoogleLoginResult(False, cn_msg, profile_dir, shot)
+
+            logger.info(f"[GoogleLogin] 登录成功并已保存会话 | email={clean_email} | dir={profile_dir}")
+            return GoogleLoginResult(True, "登录成功，会话已保存到指定目录", profile_dir)
+    except Exception as exc:
+        shot = _save_screenshot(current_page, clean_email, "exception")
+        msg = f"登录过程发生异常：{exc}"
+        logger.error(f"[GoogleLogin] {msg} | 截图={shot}")
+        return GoogleLoginResult(False, msg, profile_dir, shot)
+
+
+if __name__ == "__main__":
+    # 直接在此填写账号信息并运行，无需任何命令行参数
+    EMAIL = "LousteauWeitzel@gmail.com"
+    PASSWORD = "ersn5o0kedm"
+    TOTP_SECRET = "37gs lnaz p53x rtyx wxit nvct xehi hodz"
+    PROFILE_BASE_DIR = r"W:\temp\google_accounts"
+    PROXY = None                  # None=使用 config/config.json 默认代理；""=直连不用代理
+    KEEP_OPEN_ON_CAPTCHA = True   # 遇人机/手机验证时不自动关闭窗口，方便自己先查看处理
+
+    result = login_google_account(
+        email=EMAIL,
+        password=PASSWORD,
+        totp_secret=TOTP_SECRET,
+        profile_base_dir=PROFILE_BASE_DIR,
+        proxy=PROXY,
+        keep_open_on_captcha=KEEP_OPEN_ON_CAPTCHA,
+    )
+    print(f"是否成功: {result.success}")
+    print(f"结果说明: {result.message}")
+    print(f"留存目录: {result.profile_dir}")
+    if result.screenshot_path:
+        print(f"问题截图: {result.screenshot_path}")
