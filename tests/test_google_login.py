@@ -241,6 +241,28 @@ class TestTotp(unittest.TestCase):
         with self.assertRaises(ValueError):
             normalize_totp_secret("bad!secret")
 
+    def test_direct_6_digit_code_used_directly_without_wait(self):
+        from google_login.totp import extract_direct_totp_code, resolve_totp_code
+
+        self.assertEqual(extract_direct_totp_code("089123"), "089123")
+        self.assertEqual(extract_direct_totp_code(" 123 456 "), "123456")
+        self.assertEqual(extract_direct_totp_code("123-456"), "123456")
+        self.assertEqual(extract_direct_totp_code("37gs lnaz p53x rtyx wxit nvct xehi hodz"), "")
+
+        slept = []
+        code, is_direct = resolve_totp_code(
+            " 089 123 ",
+            min_remaining_sec=30.0,
+            sleep_fn=slept.append,
+        )
+        self.assertEqual(code, "089123")
+        self.assertTrue(is_direct)
+        self.assertEqual(slept, [])
+
+        gen_code, gen_direct = resolve_totp_code("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", now_ts=59)
+        self.assertEqual(gen_code, "287082")
+        self.assertFalse(gen_direct)
+
 
 class TestGoogleLogin(unittest.TestCase):
     def _auth_cookies(self):
@@ -450,6 +472,64 @@ class TestGoogleLogin(unittest.TestCase):
             )
 
         self.assertTrue(res.success)
+
+    def test_direct_6_digit_totp_code_succeeds_and_rejects_cleanly_without_base32(self):
+        # 1. 含 0/1/8/9 等非 Base32 字符的 6 位数字验证码应直接填入并登录成功
+        ctx_ok = _FakeContext()
+
+        def ok_handler(p: _FakePage, event: str, target: str):
+            if event == "goto":
+                p.url = "https://accounts.google.com/v3/signin/challenge/totp"
+                p.visible_selectors = {"input#totpPin", "#totpNext button"}
+            elif event == "click" and "#totpNext" in target:
+                ctx_ok.cookie_list = self._auth_cookies()
+                p.url = GOOGLE_VERIFY_URL
+                p.visible_selectors = set()
+                p.body_text = "direct@gmail.com"
+
+        page_ok = _FakePage(ctx_ok, step_handler=ok_handler)
+        with tempfile.TemporaryDirectory() as tmp, patch(
+            "google_login.login._open_safe_chrome", side_effect=self._fake_chrome_cm(ctx_ok, page_ok)
+        ), patch("google_login.login._human_pause", return_value=None):
+            res_ok = login_google_account(
+                "direct@gmail.com",
+                "pw",
+                "089 123",
+                profile_base_dir=tmp,
+            )
+
+        self.assertTrue(res_ok.success)
+        self.assertEqual(page_ok._input_values.get("input#totpPin"), "089123")
+
+        # 2. 若提供的 6 位静态数字已过期或错误，应直接失败提示重新获取，不得用同一旧码重复撞第 2 次
+        ctx_bad = _FakeContext()
+        submit_calls = {"cnt": 0}
+
+        def bad_handler(p: _FakePage, event: str, target: str):
+            if event == "goto":
+                p.url = "https://accounts.google.com/v3/signin/challenge/totp"
+                p.visible_selectors = {"input#totpPin", "#totpNext button"}
+            elif event == "click" and "#totpNext" in target:
+                submit_calls["cnt"] += 1
+                p.body_text = "验证码有误。请重试。"
+
+        page_bad = _FakePage(ctx_bad, step_handler=bad_handler)
+        with tempfile.TemporaryDirectory() as tmp, patch(
+            "google_login.login._open_safe_chrome", side_effect=self._fake_chrome_cm(ctx_bad, page_bad)
+        ), patch("google_login.login._human_pause", return_value=None), patch(
+            "google_login.login.SCREENSHOT_DIR", Path(tmp) / "shots"
+        ):
+            res_bad = login_google_account(
+                "direct@gmail.com",
+                "pw",
+                "999000",
+                profile_base_dir=tmp,
+            )
+
+        self.assertFalse(res_bad.success)
+        self.assertEqual(submit_calls["cnt"], 1)
+        self.assertEqual(res_bad.error_tag, "invalid_totp")
+        self.assertIn("过期", res_bad.message)
 
     def test_blocker_returns_chinese_reason_and_png_screenshot(self):
         for url, body, expected_kw in (

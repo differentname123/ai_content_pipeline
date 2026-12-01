@@ -38,7 +38,7 @@ from common.common_utils import (
 )
 from platforms.playwright_base import USER_DATA_LOCK_TIMEOUT_SEC, _user_data_dir_lock
 
-from google_login.totp import get_totp_code
+from google_login.totp import extract_direct_totp_code, resolve_totp_code
 
 logger = setup_logger(app_name="google_login")
 
@@ -1121,7 +1121,7 @@ def _classify_page(
     totp_loc = _first_visible(page, ("input#totpPin", 'input[name="totpPin"]'))
     if "/challenge/totp" in low_url or totp_loc is not None:
         if any(h in low_body for h in ("wrong code", "invalid code", "验证码有误", "代码有误", "验证码错误")):
-            return "invalid_totp", "两步验证码有误，请核对 2FA 密钥是否正确"
+            return "invalid_totp", "两步验证码有误或已过期，请核对 2FA 密钥或重新获取 6 位验证码后重试"
         if totp_loc is not None:
             return "totp_input", totp_loc
 
@@ -1886,7 +1886,7 @@ def login_google_account(
 
     :param email: Google 邮箱
     :param password: 登录密码
-    :param totp_secret: 2FA Base32 密钥（可含空格）
+    :param totp_secret: 2FA Base32 密钥（可含空格）或直接提供的 6 位两步验证数字
     :param profile_base_dir: 账号留存根目录（每个账号自动落盘在独立子目录）
     :param proxy: 代理地址；`None` 使用 `config/config.json` 默认代理，`""` 表示直连
     :param keep_open_on_captcha: 遇人机/手机验证时是否保持窗口开启等待人工查看或关闭
@@ -2217,7 +2217,7 @@ def login_google_account(
 
                 if kind == "totp_selection":
                     if not str(totp_secret or "").strip():
-                        return _fail_with_shot("missing_totp", "该账号需要两步验证，请填写 2FA 密钥后重试")
+                        return _fail_with_shot("missing_totp", "该账号需要两步验证，请填写 2FA 密钥或 6 位验证码后重试")
                     if totp_selection_clicks >= 3:
                         return _fail_with_shot("confirm_timeout", "验证结果确认超时，请重试")
                     _notify_controller(controller, "running", "正在校验两步验证码...")
@@ -2229,15 +2229,24 @@ def login_google_account(
 
                 if kind == "totp_input":
                     if not str(totp_secret or "").strip():
-                        return _fail_with_shot("missing_totp", "该账号需要两步验证，请填写 2FA 密钥后重试")
-                    if totp_submits >= 2:
-                        return _fail_with_shot("invalid_totp", "两步验证码有误，请核对 2FA 密钥是否正确")
+                        return _fail_with_shot("missing_totp", "该账号需要两步验证，请填写 2FA 密钥或 6 位验证码后重试")
+                    is_direct_totp = bool(extract_direct_totp_code(totp_secret))
+                    if totp_submits >= (1 if is_direct_totp else 2):
+                        err_hint = (
+                            "6 位两步验证码有误或已过期，请获取最新 6 位验证码后重试"
+                            if is_direct_totp
+                            else "两步验证码有误或已过期，请核对 2FA 密钥是否正确"
+                        )
+                        return _fail_with_shot("invalid_totp", err_hint)
                     try:
-                        code = get_totp_code(totp_secret)
+                        code, is_direct_totp = resolve_totp_code(totp_secret)
                     except ValueError as exc:
                         return _fail_with_shot("invalid_totp_secret", str(exc))
                     _notify_controller(controller, "running", "正在校验两步验证码...")
-                    logger.info(f"[GoogleLogin] 正在输入 2FA 6位验证码: {clean_email}")
+                    if is_direct_totp:
+                        logger.info(f"[GoogleLogin] 正在填入用户提供的 6 位 2FA 验证码: {clean_email}")
+                    else:
+                        logger.info(f"[GoogleLogin] 正在输入 2FA 6位验证码: {clean_email}")
                     pre_alerts = _snapshot_alert_texts(page)
                     _human_type(page, payload, code)
                     _human_pause(200, 380, page=page)
@@ -2258,9 +2267,19 @@ def login_google_account(
                     if new_kind == "cancelled":
                         return _fail_with_shot("cancelled", "页面已关闭或已取消验证")
                     if new_kind == "invalid_totp":
-                        return _fail_with_shot("invalid_totp", str(new_payload))
+                        return _fail_with_shot(
+                            "invalid_totp",
+                            "6 位两步验证码有误或已过期，请获取最新 6 位验证码后重试"
+                            if is_direct_totp
+                            else str(new_payload),
+                        )
                     if new_kind == "totp_input" and err_txt:
-                        return _fail_with_shot("invalid_totp", "两步验证码有误，请核对 2FA 密钥是否正确")
+                        return _fail_with_shot(
+                            "invalid_totp",
+                            "6 位两步验证码有误或已过期，请获取最新 6 位验证码后重试"
+                            if is_direct_totp
+                            else "两步验证码有误或已过期，请核对 2FA 密钥或重新获取 6 位验证码后重试",
+                        )
                     pending_kind = ""
                     continue
 

@@ -1,11 +1,14 @@
 # -*- coding: utf-8 -*-
-"""纯标准库 RFC 6238 TOTP 生成器（用于 Google 2FA 6 位动态验证码）。"""
+"""纯标准库 RFC 6238 TOTP 生成器（支持 Base32 密钥自动算码及直接透传 6 位动态数字）。"""
 import base64
 import hashlib
 import hmac
+import re
 import struct
 import time
-from typing import Callable, Optional
+from typing import Any, Callable, Optional, Tuple
+
+_DIRECT_6_DIGIT_RE = re.compile(r"\d{6}")
 
 
 def normalize_totp_secret(secret: str) -> str:
@@ -64,3 +67,23 @@ def get_totp_code(
     offset = digest[-1] & 0x0F
     code_int = struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF
     return str(code_int % (10**digits)).zfill(digits)
+
+
+def extract_direct_totp_code(raw_input: str) -> str:
+    """识别用户直接提供的 6 位 2FA 数字验证码（允许空格或横杠分隔），非纯 6 位则返回空串。"""
+    cleaned = re.sub(r"[\s\-]+", "", str(raw_input or "").strip())
+    if _DIRECT_6_DIGIT_RE.fullmatch(cleaned):
+        return cleaned
+    return ""
+
+
+def resolve_totp_code(secret_or_code: str, **kwargs: Any) -> Tuple[str, bool]:
+    """
+    统一解析用户提供的 2FA 凭据：
+    - 若输入为 6 位纯数字（无原始 Base32 密钥时直接填的动态码），直接返回 `(6位数字, True)`，不等待也不重新算码；
+    - 否则按标准 Base32 密钥生成当前 6 位 TOTP，返回 `(6位数字, False)`。
+    """
+    direct = extract_direct_totp_code(secret_or_code)
+    if direct:
+        return direct, True
+    return get_totp_code(secret_or_code, **kwargs), False
