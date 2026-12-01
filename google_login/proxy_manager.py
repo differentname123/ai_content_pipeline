@@ -25,6 +25,11 @@ import urllib.parse
 import urllib.request
 import yaml
 
+if sys.platform == "win32":
+    import winreg
+else:  # pragma: no cover - non-Windows fallback
+    winreg = None
+
 DEFAULT_CLASH_EXE = Path(r"D:\edge\Win2011\resources\static\files\win\x64\clash-win64.exe")
 DEFAULT_CLASH_MMDB = Path.home() / ".config" / "clash" / "Country.mmdb"
 DEFAULT_PROXY_PROFILE = Path.home() / ".config" / "clash" / "profiles" / "1796119085275.yml"
@@ -254,6 +259,46 @@ def make_cached_proxy_checker(
             return bool(ok), str(err or "")
 
     return _check
+
+
+def get_windows_system_proxy_conflict(
+    target_proxy_url: Optional[str],
+    *,
+    read_registry_fn: Optional[Callable[[], Tuple[int, str]]] = None,
+) -> str:
+    """只读检测 Windows 系统代理是否占用了指定专用端口（防止其他浏览器/脚本偷跑流量）。"""
+    clean_url = str(target_proxy_url or "").strip()
+    if not clean_url:
+        return ""
+    parsed = urllib.parse.urlparse(clean_url if "://" in clean_url else f"http://{clean_url}")
+    target_port = parsed.port
+    if not target_port:
+        return ""
+
+    if read_registry_fn is not None:
+        proxy_enable, proxy_server = read_registry_fn()
+    else:
+        if sys.platform != "win32" or winreg is None:
+            return ""
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            ) as key:
+                proxy_enable, _ = winreg.QueryValueEx(key, "ProxyEnable")
+                proxy_server, _ = winreg.QueryValueEx(key, "ProxyServer")
+        except OSError:
+            return ""
+
+    if int(proxy_enable or 0) != 1:
+        return ""
+    srv_text = str(proxy_server or "").strip()
+    if f":{target_port}" in srv_text:
+        return (
+            f"检测到 Windows「系统代理」当前仍指向 {srv_text}，本机其他浏览器/软件会共用该代理并消耗流量！"
+            f"请在代理客户端里关闭「系统代理」与「允许局域网」，仅保留本服务专用 http://127.0.0.1:{target_port}。"
+        )
+    return ""
 
 
 class DedicatedProxySupervisor:

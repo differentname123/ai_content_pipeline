@@ -4,6 +4,7 @@ from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 import io
 import pathlib
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
@@ -14,7 +15,9 @@ from platforms.x_browser import (
     BusinessErrorException,
     ChallengeRequiredError,
     XAccountCircuitBreaker,
+    XBrowserSession,
     assert_x_page_healthy,
+    default_desktop_ignore_args,
     human_click,
     human_type,
     inspect_x_page_health,
@@ -22,11 +25,13 @@ from platforms.x_browser import (
 from platforms.x_playwright import (
     _detect_x_response_risk,
     _dismiss_x_overlays,
+    browse_x_home_on_page,
     follow_on_x_page,
     pin_on_x_page,
 )
 from platforms.x_ops_daemon import (
     DEFAULT_ACCOUNT,
+    WARMUP_SAFE_LIMITS,
     XAccountStateStore,
     XOpsDaemon,
     enqueue_x_action,
@@ -306,10 +311,95 @@ class TestXBrowserPrimitives(unittest.TestCase):
         editor.press.assert_called_once_with("Enter", timeout=3000)
         self.assertGreaterEqual(len(dismiss_calls), 3)
 
+    def test_default_desktop_ignore_args_and_session_removes_no_sandbox_without_disabling_stealth(self):
+        with patch("platforms.x_browser.os.name", "nt"), patch("platforms.x_browser.sys.platform", "win32"):
+            self.assertEqual(default_desktop_ignore_args(), ("--no-sandbox", "--disable-infobars"))
+        with patch("platforms.x_browser.os.name", "posix"), patch("platforms.x_browser.sys.platform", "darwin"):
+            self.assertEqual(default_desktop_ignore_args(), ("--no-sandbox", "--disable-infobars"))
+        with patch("platforms.x_browser.os.name", "posix"), patch("platforms.x_browser.sys.platform", "linux"):
+            self.assertEqual(default_desktop_ignore_args(), ())
+        self.assertNotIn("--disable-blink-features=AutomationControlled", default_desktop_ignore_args())
+
+        captured_kwargs = []
+        fake_page = MagicMock()
+        fake_ctx = MagicMock()
+        fake_ctx.pages = [fake_page]
+        fake_pw = MagicMock()
+        fake_pw.chromium.launch_persistent_context.side_effect = lambda **kw: (
+            captured_kwargs.append(kw) or fake_ctx
+        )
+        fake_cm = MagicMock()
+        fake_cm.__enter__.return_value = fake_pw
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("platforms.x_browser.sys.platform", "win32"), patch(
+                "platforms.x_browser.sync_playwright", return_value=fake_cm
+            ):
+                sess = XBrowserSession(tmpdir, use_proxy=False)
+                sess.start()
+                sess.close()
+
+                sess_override = XBrowserSession(
+                    tmpdir,
+                    use_proxy=False,
+                    ignore_default_args=["--custom-ignored"],
+                )
+                sess_override.start()
+                sess_override.close()
+
+        self.assertEqual(len(captured_kwargs), 2)
+        self.assertEqual(captured_kwargs[0]["ignore_default_args"], ["--no-sandbox", "--disable-infobars"])
+        self.assertNotIn("--disable-blink-features=AutomationControlled", captured_kwargs[0]["ignore_default_args"])
+        self.assertEqual(captured_kwargs[1]["ignore_default_args"], ["--custom-ignored"])
+
+    def test_browse_x_home_on_page_is_strictly_read_only(self):
+        import platforms.x_playwright as x_pw_mod
+
+        link_loc = MagicMock()
+        link_loc.count.return_value = 1
+        link_loc.is_visible.return_value = True
+
+        article_item = MagicMock()
+        article_item.locator.return_value.first = link_loc
+
+        articles_loc = MagicMock()
+        articles_loc.count.return_value = 2
+        articles_loc.nth.return_value = article_item
+
+        page = MagicMock()
+        page.url = "https://x.com/home"
+        page.locator.side_effect = lambda sel: articles_loc if 'article[data-testid="tweet"]' in sel else MagicMock()
+
+        with patch.object(x_pw_mod, "_wait_x_home_ready"), patch.object(
+            x_pw_mod, "_dismiss_overlays"
+        ), patch.object(x_pw_mod, "assert_x_page_healthy"), patch.object(
+            x_pw_mod, "check_for_crash"
+        ), patch.object(x_pw_mod, "human_scroll") as m_scroll, patch.object(
+            x_pw_mod, "human_click"
+        ) as m_click, patch.object(
+            x_pw_mod, "human_pause"
+        ), patch.object(
+            x_pw_mod, "_wait_x_post_detail_ready"
+        ), patch.object(x_pw_mod, "_navigate_spa_or_goto") as m_nav:
+            res = browse_x_home_on_page(
+                page,
+                scroll_rounds=3,
+                open_posts=1,
+                min_pause_ms=400,
+                max_pause_ms=600,
+                account_name="x_hafi",
+            )
+
+        self.assertEqual(res, {"scrolled_rounds": 3, "opened_posts": 1})
+        self.assertEqual(m_scroll.call_count, 4)  # 3 home rounds + 1 detail dwell scroll
+        m_click.assert_called_once_with(page, link_loc)
+        m_nav.assert_called_once()
+
 
 class TestXOpsDaemon(unittest.TestCase):
     def test_default_account_is_strictly_x_myself(self):
         self.assertEqual(DEFAULT_ACCOUNT["name"], "x_myself")
+        self.assertIn(DEFAULT_ACCOUNT["stage"], ("standard", "warmup"))
         self.assertNotIn("dahao", DEFAULT_ACCOUNT["user_data_dir"].lower())
 
     def test_custom_plugin_and_post_quotas_and_result_lookup(self):
@@ -780,9 +870,100 @@ class TestXOpsDaemon(unittest.TestCase):
                 x_ops_daemon_mod.main("status")
         out = buf.getvalue()
         self.assertIn("XOpsDaemon Status (x_myself", out)
+        self.assertIn("Stage       : standard", out)
         with self.assertRaises(ValueError):
             with patch.object(x_ops_daemon_mod, "XOpsDaemon", return_value=fake_daemon):
                 x_ops_daemon_mod.main("invalid_mode")
+
+    def test_warmup_stage_enforces_strict_low_frequency_guardrails(self):
+        db = _FakeDB()
+        base_ts = _ts_cn(2026, 12, 1, 10, 0)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            daemon = XOpsDaemon(
+                account={
+                    "name": "x_hafi",
+                    "user_data_dir": tmpdir,
+                    "screen_name": "have_fun_Zzz",
+                    "stage": "warmup",
+                },
+                db=db,
+                session=_FakeSession(),
+            )
+            self.assertEqual(daemon.cfg["stage"], "warmup")
+            for k, v in WARMUP_SAFE_LIMITS.items():
+                self.assertEqual(daemon.cfg[k], v)
+
+            daemon.state_store.record_action("x_hafi", "post", now_ts=base_ts - 5000)
+            q_cool = enqueue_x_action(
+                "x_hafi", "post", {"content": "间隔不足 4h 应延后"}, db=db, now_ts=base_ts
+            )
+            res_cool = daemon.run_once(now_ts=base_ts + 10)
+            self.assertEqual(res_cool["deferred"], 1)
+            q_cool_doc = get_x_action(q_cool, db=db)
+            self.assertEqual(q_cool_doc["status"], "pending")
+            self.assertIn("post_interval_cooldown", q_cool_doc["error"])
+
+            daemon._update_queue_item(q_cool, status="cancelled", now_ts=base_ts + 20)
+            daemon.state_store.record_action("x_hafi", "post", now_ts=base_ts + 20000)
+            q_cap = enqueue_x_action(
+                "x_hafi", "post", {"content": "第 3 条测试贴应触发日上限拦截"}, db=db, now_ts=base_ts + 40000
+            )
+            res_cap = daemon.run_once(now_ts=base_ts + 40005)
+            self.assertEqual(res_cap["skipped"], 1)
+            self.assertIn("post_daily_cap_reached", get_x_action(q_cap, db=db)["error"])
+
+            std_daemon = XOpsDaemon(
+                account={"name": "x_std", "user_data_dir": tmpdir, "screen_name": "std_user"},
+                db=db,
+                session=_FakeSession(),
+            )
+            self.assertEqual(std_daemon.cfg["stage"], "standard")
+            self.assertEqual(std_daemon.cfg["max_posts_per_day"], 5)
+
+            with self.assertRaises(ValueError):
+                XOpsDaemon(
+                    account={"name": "x_bad", "user_data_dir": tmpdir, "stage": "bogus"},
+                    db=db,
+                    session=_FakeSession(),
+                )
+
+    def test_browse_action_queues_and_skips_inter_write_delay(self):
+        db = _FakeDB()
+        sleeps = []
+        sess = _FakeSession()
+        sess.page.url = "https://x.com/home"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            daemon = XOpsDaemon(
+                account={
+                    "name": "x_hafi",
+                    "user_data_dir": tmpdir,
+                    "screen_name": "have_fun_Zzz",
+                    "stage": "warmup",
+                },
+                db=db,
+                session=sess,
+                sleep_fn=sleeps.append,
+            )
+            q1 = enqueue_x_action("x_hafi", "browse", {"scroll_rounds": 4, "open_posts": 1}, db=db)
+            q2 = enqueue_x_action("x_hafi", "browse", {"scroll_rounds": 2, "open_posts": 0}, db=db)
+
+            with patch.object(
+                x_ops_daemon_mod,
+                "browse_x_home_on_page",
+                side_effect=[
+                    {"scrolled_rounds": 4, "opened_posts": 1},
+                    {"scrolled_rounds": 2, "opened_posts": 0},
+                ],
+            ) as m_browse:
+                summary = daemon.run_once()
+
+        self.assertEqual(summary["executed"], 2)
+        self.assertEqual(sleeps, [])
+        self.assertEqual(m_browse.call_count, 2)
+        self.assertEqual(get_x_action(q1, db=db)["status"], "done")
+        self.assertEqual(get_x_action(q1, db=db)["result"], {"scrolled_rounds": 4, "opened_posts": 1})
+        self.assertEqual(get_x_action(q2, db=db)["status"], "done")
 
 
 if __name__ == "__main__":

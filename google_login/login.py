@@ -2420,7 +2420,7 @@ if __name__ == "__main__":
     PASSWORD = "ersn5o0kedm"
     TOTP_SECRET = "37gs lnaz p53x rtyx wxit nvct xehi hodz"
     PROFILE_BASE_DIR = r"W:\temp\google_accounts"
-    PROXY = None                  # None=使用 config/config.json 默认代理；""=直连不用代理
+    PROXY = "http://127.0.0.1:7891"                  # None=使用 config/config.json 默认代理；""=直连不用代理
     KEEP_OPEN_ON_CAPTCHA = True   # 遇人机/手机验证时不自动关闭窗口，方便自己先查看处理
 
     result = login_google_account(

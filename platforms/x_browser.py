@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 import random
+import sys
 import time
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
@@ -108,6 +109,7 @@ __all__ = [
     "_user_data_dir_lock",
     "assert_x_page_healthy",
     "check_for_crash",
+    "default_desktop_ignore_args",
     "expect",
     "human_click",
     "human_pause",
@@ -445,6 +447,17 @@ def human_scroll(
         human_pause(p_lo, p_hi, page=page)
 
 
+def default_desktop_ignore_args() -> Tuple[str, ...]:
+    """
+    Windows / macOS 本地桌面正版 Chrome 忽略 Playwright 默认的 `--no-sandbox` 与 `--disable-infobars`：
+    - 保留原生 OS 进程沙盒，消除顶部黄色「不受支持的命令行标记: --no-sandbox」告警条；
+    - 保留 `--disable-blink-features=AutomationControlled` 以维持 `navigator.webdriver === false`。
+    """
+    if os.name == "nt" or sys.platform == "darwin":
+        return ("--no-sandbox", "--disable-infobars")
+    return ()
+
+
 class XBrowserSession:
     """
     Unified real headed Google Chrome session for X automation via Patchright.
@@ -458,6 +471,7 @@ class XBrowserSession:
         use_proxy: bool = True,
         proxy: Optional[str] = None,
         args: Optional[Sequence[str]] = None,
+        ignore_default_args: Optional[Sequence[str]] = None,
         lock_timeout: int = USER_DATA_LOCK_TIMEOUT_SEC,
         default_timeout_ms: int = 60000,
         navigation_timeout_ms: int = 60000,
@@ -470,6 +484,11 @@ class XBrowserSession:
         )
         self.proxy = proxy if proxy is not None else (get_proxy_url() if use_proxy else None)
         self.extra_args = list(args or [])
+        self.ignore_default_args = (
+            list(default_desktop_ignore_args())
+            if ignore_default_args is None
+            else [str(x).strip() for x in ignore_default_args if str(x or "").strip()]
+        )
         self.lock_timeout = int(lock_timeout)
         self.default_timeout_ms = int(default_timeout_ms)
         self.navigation_timeout_ms = int(navigation_timeout_ms)
@@ -513,6 +532,8 @@ class XBrowserSession:
                 "no_viewport": True,
                 "args": self._build_launch_args(),
             }
+            if self.ignore_default_args:
+                launch_kwargs["ignore_default_args"] = self.ignore_default_args
             if isinstance(self.proxy, str) and self.proxy.strip():
                 launch_kwargs["proxy"] = {"server": self.proxy.strip()}
             elif isinstance(self.proxy, dict) and self.proxy.get("server"):

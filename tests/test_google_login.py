@@ -2747,6 +2747,33 @@ class TestProxyManager(unittest.TestCase):
             finally:
                 manager._executor.shutdown(wait=True)
 
+    def test_windows_system_proxy_conflict_detection(self):
+        from google_login.proxy_manager import get_windows_system_proxy_conflict
+
+        # 1. 系统代理开启且同端口 7891 -> 发出省流告警
+        msg = get_windows_system_proxy_conflict(
+            "http://127.0.0.1:7891",
+            read_registry_fn=lambda: (1, "127.0.0.1:7891"),
+        )
+        self.assertIn("7891", msg)
+        self.assertIn("系统代理", msg)
+
+        # 2. 系统代理已关闭或指向其他端口 (7890) -> 独占安全，无告警
+        self.assertEqual(
+            get_windows_system_proxy_conflict(
+                "http://127.0.0.1:7891",
+                read_registry_fn=lambda: (0, "127.0.0.1:7891"),
+            ),
+            "",
+        )
+        self.assertEqual(
+            get_windows_system_proxy_conflict(
+                "http://127.0.0.1:7891",
+                read_registry_fn=lambda: (1, "127.0.0.1:7890"),
+            ),
+            "",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1763,6 +1763,87 @@ def sniff_notifications_on_page(
     }
 
 
+def browse_x_home_on_page(
+    page,
+    *,
+    scroll_rounds: int = 4,
+    open_posts: int = 1,
+    min_pause_ms: int = 2500,
+    max_pause_ms: int = 5500,
+    account_name=None,
+    breaker=None,
+):
+    """
+    纯只读拟人浏览 X 首页时间线与随机帖子详情（零点赞、零回复、零关注），
+    用于新号冷启动期由上层主动排期积累真实阅读停留 (`dwell_time`) 信号。
+    """
+    rounds = max(1, min(12, safe_int(scroll_rounds, 4)))
+    opens = max(0, min(3, safe_int(open_posts, 1)))
+    p_lo = max(400, safe_int(min_pause_ms, 2500))
+    p_hi = max(p_lo, safe_int(max_pause_ms, 5500))
+
+    cur = str(getattr(page, "url", "") or "").lower().rstrip("/")
+    if cur != "https://x.com/home":
+        _navigate_spa_or_goto(page, 'a[data-testid="AppTabBar_Home_Link"]', X_HOME_URL, timeout_ms=60000)
+    _wait_x_home_ready(page)
+    _dismiss_overlays(page, aggressive=False, desc="x-browse-home")
+    assert_x_page_healthy(page, account_name=account_name, breaker=breaker)
+    check_for_crash(page)
+
+    for _ in range(rounds):
+        human_scroll(page, rounds=1, dy_range=(360, 820), pause_range_ms=(p_lo, p_hi))
+        assert_x_page_healthy(page, account_name=account_name, breaker=breaker)
+        check_for_crash(page)
+
+    opened_cnt = 0
+    for _ in range(opens):
+        clicked = False
+        try:
+            articles = page.locator('article[data-testid="tweet"]')
+            art_cnt = min(int(articles.count() or 0), 8)
+            if art_cnt <= 0:
+                break
+            indices = list(range(art_cnt))
+            random.shuffle(indices)
+            for idx in indices:
+                try:
+                    art = articles.nth(idx)
+                    link = art.locator('a[href*="/status/"]:has(time)').first
+                    if link.count() == 0:
+                        link = art.locator('a[href*="/status/"]').first
+                    if link.count() == 0 or not link.is_visible():
+                        continue
+                    human_click(page, link)
+                    clicked = True
+                    break
+                except Exception:
+                    continue
+            if not clicked:
+                break
+            _wait_x_post_detail_ready(page)
+            assert_x_page_healthy(page, account_name=account_name, breaker=breaker)
+            human_pause(2500, 5000, page=page)
+            human_scroll(page, rounds=1, dy_range=(280, 560), pause_range_ms=(1500, 3200))
+            opened_cnt += 1
+            _navigate_spa_or_goto(page, 'a[data-testid="AppTabBar_Home_Link"]', X_HOME_URL, timeout_ms=30000)
+            _wait_x_home_ready(page)
+        except (ChallengeRequiredError, BusinessErrorException):
+            raise
+        except Exception as e:
+            logger.debug(f"[只读浏览] 点入推文详情跳过 ({e})")
+            if clicked:
+                try:
+                    _navigate_spa_or_goto(page, 'a[data-testid="AppTabBar_Home_Link"]', X_HOME_URL, timeout_ms=30000)
+                    _wait_x_home_ready(page)
+                except Exception:
+                    pass
+
+    return {
+        "scrolled_rounds": rounds,
+        "opened_posts": opened_cnt,
+    }
+
+
 # ==============================================================================
 #                     主控入口函数 (发帖 / 评论 / 登录与人工接管)
 # ==============================================================================

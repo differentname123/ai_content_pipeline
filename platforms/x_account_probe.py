@@ -41,6 +41,7 @@ from platforms.x_browser import (
     UserDataDirLockTimeoutError,
     XBrowserSession,
     _user_data_dir_lock,
+    default_desktop_ignore_args,
     human_pause,
     inspect_x_page_health,
     sync_playwright,
@@ -851,6 +852,7 @@ class _HeadlessBurnerSession:
         try:
             self._pw_cm = sync_playwright()
             p = self._pw_cm.__enter__()
+            ignore_args = list(default_desktop_ignore_args())
             launch_kwargs: Dict[str, Any] = {
                 "user_data_dir": self.user_data_dir,
                 "channel": "chrome",
@@ -862,6 +864,8 @@ class _HeadlessBurnerSession:
                     "--mute-audio",
                 ],
             }
+            if ignore_args:
+                launch_kwargs["ignore_default_args"] = ignore_args
             if isinstance(self.proxy, str) and self.proxy.strip():
                 launch_kwargs["proxy"] = {"server": self.proxy.strip()}
             elif isinstance(self.proxy, dict) and self.proxy.get("server"):

@@ -42,7 +42,9 @@ from google_login.proxy_manager import (
     DEFAULT_PROXY_PORT,
     DEFAULT_PROXY_PROFILE,
     DedicatedProxySupervisor,
+    get_windows_system_proxy_conflict,
     make_cached_proxy_checker,
+    probe_proxy_connectivity,
 )
 from google_login.login import (
     DEFAULT_MAX_TASK_DURATION_SEC,
@@ -59,7 +61,7 @@ from google_login.login import (
 # 常用服务配置（直接修改此处常量即可，无需命令行参数）
 # ==============================================================================
 PROFILE_BASE_DIR = DEFAULT_PROFILE_BASE_DIR
-PROXY: Optional[str] = None         # None=使用 config/config.json 默认代理；""=直连
+PROXY: Optional[str] = "http://127.0.0.1:7891"  # 固定使用 7891 独立代理端口；None=启用独立Clash或config默认；""=直连
 HOST = "0.0.0.0"
 PORT = 8088
 
@@ -84,8 +86,8 @@ FRPC_EXE_PATH = TUNNEL_DIR / ("frpc.exe" if sys.platform == "win32" else "frpc")
 FRPC_CONFIG_PATH = TUNNEL_DIR / "frpc.toml"
 PUBLIC_VERIFY_URL = "https://ai.easyeverything.cn"
 
-# 核验专用独立代理配置（与本机日常 Clash 7890 完全隔离，避免影响海外 AI 使用）
-DEDICATED_PROXY_ENABLED = True
+# 核验专用独立代理配置（仅当上面 PROXY = None 时启用；直连 7891 独立客户端时保持 False 即可）
+DEDICATED_PROXY_ENABLED = False
 DEDICATED_PROXY_PORT = DEFAULT_PROXY_PORT
 DEDICATED_PROXY_CLASH_EXE = DEFAULT_CLASH_EXE
 DEDICATED_PROXY_PROFILE = DEFAULT_PROXY_PROFILE
@@ -1108,13 +1110,21 @@ if __name__ == "__main__":
             )
         )
     elif PROXY is not None:
+        print(f"[Proxy] 使用手动指定代理: {PROXY or '直连'}")
+        conflict_tip = get_windows_system_proxy_conflict(PROXY)
+        if conflict_tip:
+            print(f"[Proxy/省流警告] {conflict_tip}")
+        ok, ms, probe_err = probe_proxy_connectivity(PROXY, timeout_sec=6.0)
+        if ok:
+            print(f"[Proxy] 指定代理连通性自检通过 (Google 响应 {ms}ms)")
+        else:
+            print(f"[Proxy/警告] 指定代理暂未连通 ({probe_err})，客户提交时将提示联系客服")
         run_app = create_app(
             LoginTaskManager(
                 proxy=PROXY,
                 proxy_health_checker=make_cached_proxy_checker(PROXY),
             )
         )
-        print(f"[Proxy] 使用手动指定代理: {PROXY or '直连'}")
     else:
         fallback_proxy = get_proxy_url()
         run_app = create_app(
