@@ -75,13 +75,6 @@ ai_content_pipeline/
 │   ├── comment_publisher.py          # 【生产守护进程 4】主号神评消费、防爆楼（<=15 评 / >=75 分）与免登指标回流
 │   └── auto_follower.py              # 极简高内聚自动互关脚本（`x_user_profiles` 首页+评论+蓝V粉丝圈评分 + `x_follow_records` 分账号关注）
 │
-├── google_login/                     # 【独立工具模块】Google 安全核验通道（高信誉环境过风险 / 2FA TOTP / Web 白名单交互）
-│   ├── totp.py                       # 纯标准库 RFC 6238 6位动态验证码生成
-│   ├── key_store.py                  # SQLite 单文件密钥绑定、限次控制、崩盘自愈与全程审计留痕
-│   ├── login.py                      # 自动化核验流程、分账号目录留存与白名单交互控制器
-│   ├── web_server.py                 # FastAPI Web 服务（队列限流、密钥校验、白名单画面/手机/验证码转发）
-│   └── static/index.html             # 精简前端页面（过验证提交、免责提示、白名单交互）
-│
 ├── prompt/                           # 当前活跃的 20 个生产/多阶段提示词模板（含 `pipeline_v2/` 8 个与 `x_growth/` 2 个）
 └── tests/                            # 确定性离线单元测试套件（零真实网络/数据库/浏览器副作用）
 ```
@@ -136,12 +129,6 @@ playwright install chromium
   # 可选在代码顶部切换 RUN_MODE = "harvest_once" / "follow_once" / "unfollow_once" / "preview" / "status" / "login"
   ```
 - **人工扫码/登录浏览器会话接管**：直接运行 `platforms/binance_playwright.py`、`platforms/okx_playwright.py` 或 `platforms/x_playwright.py`。
-- **独立 Google 账号过验证与密钥审计**（密钥批生成/复盘直接在 [google_login/key_store.py](google_login/key_store.py) 顶部修改 `ACTION`）：
-  ```bash
-  python google_login/key_store.py                   # 查看/生成单次核验密钥与审计记录
-  python google_login/login.py                       # 本地直接登录测试
-  python google_login/web_server.py                  # 启动前端 Web 核验服务（单进程队列限流，默认 8088 端口）
-  ```
 
 ### 3. 运行单元测试
 

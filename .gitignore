@@ -17,12 +17,6 @@ parser/forensics_logs/
 # Playwright 浏览器持久化会话目录
 browser_sessions/
 
-# 本地内网穿透客户端二进制与密钥配置
-google_login/tunnel/
-
-# 验证服务专用独立代理运行目录（含自动提取的节点配置与密码，严禁入库）
-google_login/proxy/
-
 # 临时锁文件与原子写临时文件
 *.lock
 *.tmp
