@@ -94,10 +94,14 @@ def get_default_targets() -> List[Tuple[str, str]]:
     """从项目配置解析被观察账号列表 `(别名, handle)`。"""
     dahao = _clean_handle(get_config("x_dahao_screen_name", "2434954452qqc")) or "2434954452qqc"
     myself = _clean_handle(get_config("x_myself_screen_name", "peterzhu1003")) or "peterzhu1003"
-    return [
+    targets: List[Tuple[str, str]] = [
         ("x_dahao", dahao),
         ("x_myself", myself),
     ]
+    hafi = _clean_handle(get_config("x_hafi_screen_name", ""))
+    if hafi and hafi.lower() not in {h.lower() for _, h in targets}:
+        targets.append(("x_hafi", hafi))
+    return targets
 
 
 TARGET_ACCOUNTS: List[Tuple[str, str]] = get_default_targets()
@@ -109,9 +113,9 @@ TARGET_ACCOUNTS: List[Tuple[str, str]] = get_default_targets()
 
 def assert_safe_probe_session_dir(user_data_dir: Optional[str]) -> str:
     """
-    强制校验探测脚本使用的浏览器目录绝不是被观察账号目录（`x_myself` / `x_dahao`）。
+    强制校验探测脚本使用的浏览器目录绝不是被观察账号目录（`x_myself` / `x_dahao` / `x_hafi`）。
     """
-    # 【保留过滤原因说明】严禁只读状态探测器触碰被限流/静养中的 x_myself 或 x_dahao 目录，避免并发目录锁或触发写前风控升级。
+    # 【保留过滤原因说明】严禁只读状态探测器触碰被观察/静养中的账号目录（x_myself / x_dahao / x_hafi），避免并发目录锁或触发写前风控升级。
     raw = str(user_data_dir or "").strip()
     if not raw:
         raise AccountIsolationError(
@@ -124,16 +128,17 @@ def assert_safe_probe_session_dir(user_data_dir: Optional[str]) -> str:
     norm_abs = str(Path(raw).resolve()).replace("\\", "/").lower()
     parts_raw = {p.lower() for p in Path(norm_raw).parts if p}
     parts_abs = {p.lower() for p in Path(norm_abs).parts if p}
-    if (
-        "x_dahao" in parts_raw
-        or "x_dahao" in parts_abs
-        or "/x_dahao" in norm_raw
-        or "/x_dahao" in norm_abs
-        or "x_dahao" in norm_raw
-    ):
-        raise AccountIsolationError(
-            f"安全隔离红线拦截 [platforms.x_account_probe]：禁止状态探测器触碰大号目录 `{raw}` (x_dahao)！"
-        )
+    for protected in ("x_dahao", "x_hafi"):
+        if (
+            protected in parts_raw
+            or protected in parts_abs
+            or f"/{protected}" in norm_raw
+            or f"/{protected}" in norm_abs
+            or protected in norm_raw
+        ):
+            raise AccountIsolationError(
+                f"安全隔离红线拦截 [platforms.x_account_probe]：禁止状态探测器触碰被观察账号目录 `{raw}` ({protected})！"
+            )
     return raw
 
 

@@ -205,6 +205,57 @@ def build_runtime_clash_config(
     return cfg
 
 
+def probe_proxy_connectivity(
+    proxy_url: Optional[str],
+    *,
+    timeout_sec: float = 3.0,
+) -> Tuple[bool, int, str]:
+    """探测指定代理（或直连）访问 Google 连通性检查端点的可用性与耗时。"""
+    clean_proxy = str(proxy_url or "").strip()
+    handlers = (
+        urllib.request.ProxyHandler({"http": clean_proxy, "https": clean_proxy})
+        if clean_proxy
+        else urllib.request.ProxyHandler({})
+    )
+    opener = urllib.request.build_opener(handlers)
+    t0 = time.monotonic()
+    try:
+        resp = opener.open(_HEALTH_CHECK_URL, timeout=max(0.5, float(timeout_sec)))
+        ms = int((time.monotonic() - t0) * 1000)
+        ok = 200 <= getattr(resp, "status", 0) < 400
+        return ok, ms, "" if ok else f"HTTP {getattr(resp, 'status', 0)}"
+    except Exception as exc:
+        return False, -1, str(exc)
+
+
+def make_cached_proxy_checker(
+    proxy_url: Optional[str],
+    *,
+    timeout_sec: float = 3.0,
+    healthy_ttl_sec: float = 5.0,
+    unhealthy_ttl_sec: float = 8.0,
+) -> Callable[[], Tuple[bool, str]]:
+    """构造带短时缓存与冷却自愈能力的代理可用性检查函数。"""
+    lock = threading.Lock()
+    state: Dict[str, Any] = {"ts": 0.0, "ok": False, "err": ""}
+
+    def _check() -> Tuple[bool, str]:
+        with lock:
+            now = time.monotonic()
+            ts = float(state["ts"])
+            if ts > 0.0:
+                ttl = healthy_ttl_sec if state["ok"] else unhealthy_ttl_sec
+                if (now - ts) < max(0.0, float(ttl)):
+                    return bool(state["ok"]), str(state["err"])
+            ok, _ms, err = probe_proxy_connectivity(proxy_url, timeout_sec=timeout_sec)
+            state["ts"] = time.monotonic()
+            state["ok"] = bool(ok)
+            state["err"] = str(err or "")
+            return bool(ok), str(err or "")
+
+    return _check
+
+
 class DedicatedProxySupervisor:
     """随核验主服务启停的独立 Clash 代理守护器（Fail-Closed，不回退宿主机日常代理）。"""
 
@@ -244,6 +295,8 @@ class DedicatedProxySupervisor:
         self._config_path: Optional[Path] = None
         self._selected_node_names: List[str] = []
         self._resolved_interface: str = ""
+        self._probe_lock = threading.Lock()
+        self._probe_cache: Optional[Tuple[float, bool, str]] = None
 
     @property
     def proxy_url(self) -> str:
@@ -380,6 +433,8 @@ class DedicatedProxySupervisor:
 
     def start(self, wait_ready_sec: float = 8.0) -> bool:
         """校验配置、拉起独立 Clash 进程并等待本地端口就绪；失败直接抛异常不静默降级。"""
+        with self._probe_lock:
+            self._probe_cache = None
         self.prepare_runtime_config()
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
@@ -401,20 +456,34 @@ class DedicatedProxySupervisor:
 
     def probe_connectivity(self, timeout_sec: float = 6.0) -> Tuple[bool, int, str]:
         """探测独立代理到 Google 的端到端连通性与耗时。"""
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": self.proxy_url, "https": self.proxy_url})
-        )
-        t0 = time.monotonic()
-        try:
-            resp = opener.open(_HEALTH_CHECK_URL, timeout=max(1.0, float(timeout_sec)))
-            ms = int((time.monotonic() - t0) * 1000)
-            ok = 200 <= getattr(resp, "status", 0) < 400
-            return ok, ms, "" if ok else f"HTTP {getattr(resp, 'status', 0)}"
-        except Exception as exc:
-            return False, -1, str(exc)
+        ok, ms, err = probe_proxy_connectivity(self.proxy_url, timeout_sec=timeout_sec)
+        with self._probe_lock:
+            self._probe_cache = (time.monotonic(), ok, err)
+        return ok, ms, err
+
+    def check_available(
+        self,
+        *,
+        timeout_sec: float = 3.0,
+        healthy_ttl_sec: float = 5.0,
+        unhealthy_ttl_sec: float = 8.0,
+    ) -> Tuple[bool, str]:
+        """供提交入口调用的轻量可用性检查（带短时缓存避免并发重复探测与失败自愈恢复）。"""
+        with self._probe_lock:
+            cached = self._probe_cache
+            if cached is not None:
+                ts, prev_ok, prev_err = cached
+                ttl = healthy_ttl_sec if prev_ok else unhealthy_ttl_sec
+                if (time.monotonic() - ts) < max(0.0, float(ttl)):
+                    return prev_ok, prev_err
+            ok, _ms, err = probe_proxy_connectivity(self.proxy_url, timeout_sec=timeout_sec)
+            self._probe_cache = (time.monotonic(), ok, err)
+            return ok, err
 
     def stop(self) -> None:
         self._stop_event.set()
+        with self._probe_lock:
+            self._probe_cache = None
         with self._lock:
             proc = self._proc
             self._proc = None

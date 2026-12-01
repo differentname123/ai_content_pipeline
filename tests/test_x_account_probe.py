@@ -164,9 +164,39 @@ class TestXAccountProbe(unittest.TestCase):
             r"W:\TEMP\X_MYSELF",
             r"W:\temp\x_dahao",
             "w:/temp/X_DAHAO/",
+            r"W:\temp\x_hafi",
+            "w:/temp/X_HAFI/",
         ):
             with self.assertRaises(AccountIsolationError, msg=f"Should reject {bad!r}"):
                 probe.assert_safe_probe_session_dir(bad)
+
+    def test_get_default_targets_includes_optional_x_hafi(self):
+        with patch("platforms.x_account_probe.get_config") as m_cfg:
+            m_cfg.side_effect = lambda key, default="": {
+                "x_dahao_screen_name": "2434954452qqc",
+                "x_myself_screen_name": "@peterzhu1003",
+                "x_hafi_screen_name": "@have_fun_Zzz",
+            }.get(key, default)
+            targets_with_hafi = probe.get_default_targets()
+        self.assertEqual(
+            targets_with_hafi,
+            [
+                ("x_dahao", "2434954452qqc"),
+                ("x_myself", "peterzhu1003"),
+                ("x_hafi", "have_fun_Zzz"),
+            ],
+        )
+
+        with patch("platforms.x_account_probe.get_config") as m_cfg:
+            m_cfg.side_effect = lambda key, default="": {
+                "x_dahao_screen_name": "2434954452qqc",
+                "x_myself_screen_name": "@peterzhu1003",
+            }.get(key, default)
+            targets_no_hafi = probe.get_default_targets()
+        self.assertEqual(
+            targets_no_hafi,
+            [("x_dahao", "2434954452qqc"), ("x_myself", "peterzhu1003")],
+        )
 
     def test_extract_search_timeline_tweets_handles_both_schemas_and_dedups(self):
         payload = {
@@ -632,7 +662,7 @@ class TestXAccountProbe(unittest.TestCase):
         self.assertIn("🔴", rendered_banned)
 
     def test_headless_burner_session_rejects_monitored_dirs(self):
-        for bad in (r"W:\temp\x_myself", r"W:\temp\x_dahao", ""):
+        for bad in (r"W:\temp\x_myself", r"W:\temp\x_dahao", r"W:\temp\x_hafi", ""):
             with self.assertRaises(AccountIsolationError):
                 probe._HeadlessBurnerSession(bad)
 

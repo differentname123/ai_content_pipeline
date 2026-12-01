@@ -2657,6 +2657,96 @@ class TestProxyManager(unittest.TestCase):
             finally:
                 srv.close()
 
+    def test_proxy_health_check_caching_cooldown_and_recovery(self):
+        from google_login.proxy_manager import make_cached_proxy_checker
+
+        outcomes = [
+            (True, 180, ""),
+            (False, -1, "WinError 10054"),
+            (True, 220, ""),
+        ]
+        probe_calls = {"cnt": 0}
+
+        def fake_probe(_proxy_url, *, timeout_sec=3.0):
+            idx = min(probe_calls["cnt"], len(outcomes) - 1)
+            probe_calls["cnt"] += 1
+            return outcomes[idx]
+
+        with patch("google_login.proxy_manager.probe_proxy_connectivity", side_effect=fake_probe):
+            checker = make_cached_proxy_checker(
+                "http://127.0.0.1:17890",
+                timeout_sec=1.0,
+                healthy_ttl_sec=0.06,
+                unhealthy_ttl_sec=0.08,
+            )
+            # 1. 首次健康探测 + 短缓存命中（不重复触发探测）
+            self.assertEqual(checker(), (True, ""))
+            self.assertEqual(checker(), (True, ""))
+            self.assertEqual(probe_calls["cnt"], 1)
+
+            # 2. 健康缓存过期后探测到断网 -> 冷却期内直接拒绝且不高频撞击代理
+            time.sleep(0.08)
+            ok2, err2 = checker()
+            self.assertFalse(ok2)
+            self.assertIn("10054", err2)
+            self.assertEqual(checker()[0], False)
+            self.assertEqual(probe_calls["cnt"], 2)
+
+            # 3. 冷却期过后自动复查并恢复可用
+            time.sleep(0.10)
+            self.assertEqual(checker(), (True, ""))
+            self.assertEqual(probe_calls["cnt"], 3)
+
+    def test_submit_blocked_with_support_contact_when_proxy_unavailable(self):
+        health_state = {"ok": False, "err": "ERR_CONNECTION_RESET"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = KeyStore(Path(tmp) / "audit.db")
+            store.create_keys(count=0, max_attempts=3, custom_keys=["GV-HEALTH-1"])
+
+            def dummy_runner(
+                *, email, password, totp_secret, profile_base_dir, proxy, controller, headless=False, interaction_timeout_sec=300.0
+            ):
+                controller.set_state("success", "ok")
+                return GoogleLoginResult(True, "ok", str(profile_base_dir))
+
+            manager = LoginTaskManager(
+                key_store=store,
+                profile_base_dir=tmp,
+                proxy="http://127.0.0.1:17890",
+                task_runner=dummy_runner,
+                proxy_health_checker=lambda: (health_state["ok"], health_state["err"]),
+            )
+            client = TestClient(create_app(manager))
+            try:
+                # 1. 通道不可用时提交直接返回 503 并提示联系客服，且完全不消耗密钥次数/不绑号
+                resp_down = client.post(
+                    "/api/tasks",
+                    json={"access_key": "GV-HEALTH-1", "email": "user@gmail.com", "password": "pw"},
+                )
+                self.assertEqual(resp_down.status_code, 503)
+                detail = resp_down.json()["detail"]
+                self.assertIn("联系客服", detail)
+                self.assertIn("2912883162", detail)
+                self.assertIn("不扣次数", detail)
+
+                info_after_reject = store.inspect_key("GV-HEALTH-1")
+                self.assertEqual(info_after_reject["status"], "unused")
+                self.assertEqual(info_after_reject["used_attempts"], 0)
+                self.assertEqual(info_after_reject["bound_email"], "")
+
+                # 2. 通道恢复后同一密钥正常受理并执行
+                health_state["ok"] = True
+                health_state["err"] = ""
+                resp_up = client.post(
+                    "/api/tasks",
+                    json={"access_key": "GV-HEALTH-1", "email": "user@gmail.com", "password": "pw"},
+                )
+                self.assertEqual(resp_up.status_code, 200)
+                self.assertIn("task_id", resp_up.json())
+            finally:
+                manager._executor.shutdown(wait=True)
+
 
 if __name__ == "__main__":
     unittest.main()

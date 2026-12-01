@@ -975,6 +975,7 @@
       taskPanel.classList.add("hidden");
       verifyForm.classList.remove("hidden");
       submitBtn.disabled = false;
+      submitBtn.textContent = "开始验证";
       if (mainContainer) mainContainer.classList.remove("wide");
     }
 
@@ -1221,6 +1222,7 @@
       e.preventDefault();
       formError.style.display = "none";
       submitBtn.disabled = true;
+      submitBtn.textContent = "正在提交，请稍候...";
 
       const payload = {
         access_key: document.getElementById("access-key").value.trim(),
@@ -1239,6 +1241,7 @@
         if (!resp.ok) {
           showFormError(data.detail || "提交失败，请检查填写内容");
           submitBtn.disabled = false;
+          submitBtn.textContent = "开始验证";
           return;
         }
         clearTimers();
@@ -1249,6 +1252,7 @@
         pendingFrameSeq = 0;
         inFlightFrameSeq = 0;
         burstUntilMs = Date.now() + 4000;
+        submitBtn.textContent = "开始验证";
         showImmediateRunning(
           lastState === "queued" ? "排队等待中 · 请留在本页" : "正在验证 · 请勿离开",
           data.message || "已提交，请稍候...",
@@ -1258,6 +1262,7 @@
       } catch (_err) {
         showFormError("服务连接异常，请稍后重试");
         submitBtn.disabled = false;
+        submitBtn.textContent = "开始验证";
       }
     });
 

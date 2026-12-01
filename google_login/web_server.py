@@ -22,7 +22,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import uuid
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -35,12 +35,14 @@ from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel
 import uvicorn
 
+from common.common_utils import get_proxy_url
 from google_login.key_store import KeyRejectedError, KeyStore
 from google_login.proxy_manager import (
     DEFAULT_CLASH_EXE,
     DEFAULT_PROXY_PORT,
     DEFAULT_PROXY_PROFILE,
     DedicatedProxySupervisor,
+    make_cached_proxy_checker,
 )
 from google_login.login import (
     DEFAULT_MAX_TASK_DURATION_SEC,
@@ -49,6 +51,7 @@ from google_login.login import (
     LoginInteractionController,
     _format_task_timeout_message,
     get_account_profile_dir,
+    logger,
     login_google_account,
 )
 
@@ -137,6 +140,7 @@ class LoginTaskManager:
         max_task_duration_sec: float = MAX_TASK_DURATION_SEC,
         heartbeat_timeout_sec: float = HEARTBEAT_TIMEOUT_SEC,
         task_runner: Optional[Callable[..., Any]] = None,
+        proxy_health_checker: Optional[Callable[[], Tuple[bool, str]]] = None,
     ) -> None:
         self.key_store = key_store or KeyStore()
         self.key_store.recover_stale_tasks()
@@ -150,6 +154,7 @@ class LoginTaskManager:
         self.max_task_duration_sec = max(0.0, float(max_task_duration_sec))
         self.heartbeat_timeout_sec = float(heartbeat_timeout_sec)
         self._task_runner = task_runner or login_google_account
+        self._proxy_health_checker = proxy_health_checker
 
         self._lock = threading.Lock()
         self._tasks: Dict[str, LoginInteractionController] = {}
@@ -306,6 +311,17 @@ class LoginTaskManager:
                 raise HTTPException(status_code=409, detail="该账号正在验证或排队中，请勿重复提交")
             if len(self._active_emails) >= self.max_concurrent + self.max_queued:
                 raise HTTPException(status_code=429, detail="当前排队人数较多，请 1 分钟后再试")
+
+        if self._proxy_health_checker is not None:
+            proxy_ok, proxy_err = self._proxy_health_checker()
+            if not proxy_ok:
+                logger.warning(
+                    f"[WebServer] 验证通道当前不可用，已拒绝新建任务（未扣次）| email={email_key} | err={proxy_err}"
+                )
+                raise HTTPException(
+                    status_code=503,
+                    detail="当前验证服务暂不可用，请联系客服（QQ：2912883162）处理（本次不扣次数）",
+                )
 
         try:
             self.key_store.acquire_for_task(
@@ -1085,10 +1101,28 @@ if __name__ == "__main__":
             print(f"[Proxy] 节点连通性自检通过 (Google 响应 {ms}ms)")
         else:
             print(f"[Proxy/警告] 启动自检暂未连通 ({probe_err})，将依赖备用组自动切换或请检查节点状态")
-        run_app = create_app(LoginTaskManager(proxy=proxy_supervisor.proxy_url))
+        run_app = create_app(
+            LoginTaskManager(
+                proxy=proxy_supervisor.proxy_url,
+                proxy_health_checker=proxy_supervisor.check_available,
+            )
+        )
     elif PROXY is not None:
-        run_app = create_app(LoginTaskManager(proxy=PROXY))
+        run_app = create_app(
+            LoginTaskManager(
+                proxy=PROXY,
+                proxy_health_checker=make_cached_proxy_checker(PROXY),
+            )
+        )
         print(f"[Proxy] 使用手动指定代理: {PROXY or '直连'}")
+    else:
+        fallback_proxy = get_proxy_url()
+        run_app = create_app(
+            LoginTaskManager(
+                proxy=None,
+                proxy_health_checker=make_cached_proxy_checker(fallback_proxy),
+            )
+        )
 
     tunnel = TunnelSupervisor()
     if AUTO_START_TUNNEL and tunnel.start():
