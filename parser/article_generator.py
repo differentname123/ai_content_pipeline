@@ -74,21 +74,6 @@ from parser.post_ingestion import (
 _LEAKED_ARTIFACT_RE = re.compile(r"\[(?:ASSET_IMG|IMAGE|VIDEO)_\d+\]|\[\s*cite\s*:[^\]]*\]", re.IGNORECASE)
 
 
-def _get_active_viral_sources() -> Tuple[str, ...]:
-    """
-    【保留过滤原因说明】单帖娱乐搬运受同源互斥限制（source=S 不可发往同平台 S）；
-    仅保留至少存在一个非同源活跃发布目标（PLATFORM_ACCOUNTS[T] 非空且 T != S）的原帖来源，
-    避免某平台停发时仍白白为该目标平台消耗一阶段粗筛与二阶段洗稿算力。
-    """
-    active_targets = {str(plat).strip().lower() for plat, accs in PLATFORM_ACCOUNTS.items() if accs}
-    if not active_targets:
-        return ()
-    return tuple(
-        src for src in POST_SOURCES
-        if any(tgt != str(src).strip().lower() for tgt in active_targets)
-    )
-
-
 def _get_recent_unconsumed_analysis_keys(article_manager: Any) -> set:
     """
     【保留过滤原因说明】单币分析仅面向当前活跃发布平台；若同一 (coin, stance) 在有效发布窗内
@@ -292,10 +277,6 @@ def batch_screen_viral_posts(posts: Sequence[Dict[str, Any]], post_manager: Any)
 def screen_viral_posts_once(post_manager: Optional[Any] = None) -> Tuple[int, int, int, int]:
     """单轮娱乐帖高流量一阶段粗筛任务，返回 `(待筛数, 通过数, 淘汰数, 建议休眠秒)`。"""
     started = time.monotonic()
-    active_sources = _get_active_viral_sources()
-    if not active_sources:
-        logger.info("[高流量粗筛/轮询] 当前无跨平台可发目标账号，跳过娱乐粗筛 | 下次扫描: [60s后]")
-        return 0, 0, 0, 60
     if post_manager is None:
         post_manager = UniversalPostManager(gen_db_object())
     lookback_hours = VIRAL_POST_MAX_AGE_HOURS + 2
@@ -307,7 +288,7 @@ def screen_viral_posts_once(post_manager: Optional[Any] = None) -> Tuple[int, in
             extra_query={"publish_time": {"$gte": min_publish_ts}},
         )
         or []
-        for source in active_sources
+        for source in POST_SOURCES
     ]
     posts = [post for batch in source_batches for post in batch]
     if not posts:
@@ -917,15 +898,11 @@ def get_remodeled_viral_post_ids(article_manager: Any, source: Any, post_ids: Se
 def extract_valid_viral_posts(article_manager: Any) -> List[Dict[str, Any]]:
     """筛出通过一阶段粗筛的近 24h 高互动原帖，按热度加权排序并实施同源事件限额冷却（<=2）。"""
     started = time.monotonic()
-    active_sources = _get_active_viral_sources()
-    if not active_sources:
-        logger.info("[高流量/选材] 当前无跨平台可发目标账号，跳过二阶段精改")
-        return []
     post_manager = UniversalPostManager(gen_db_object())
     now = time.time()
     posts = _find_posts_by_sources(
         post_manager,
-        sources=active_sources,
+        sources=POST_SOURCES,
         limit=POST_QUERY_LIMIT,
         extra_query={"publish_time": {"$gte": now - (VIRAL_POST_MAX_AGE_HOURS + 2) * 3600}},
     )
@@ -934,7 +911,7 @@ def extract_valid_viral_posts(article_manager: Any) -> List[Dict[str, Any]]:
     recent_viral_articles = (
         article_manager.find_articles(
             query={
-                "source": {"$in": list(active_sources)},
+                "source": {"$in": list(POST_SOURCES)},
                 "type": ARTICLE_TYPE_VIRAL,
                 "prompt_version": prompt_version,
                 "status": "ok",
@@ -994,7 +971,7 @@ def extract_valid_viral_posts(article_manager: Any) -> List[Dict[str, Any]]:
         candidates.append((post, hot_weight, publish_time))
 
     candidate_ids = [item[0].get("post_id") for item in candidates if item[0].get("post_id") is not None]
-    processed_ids = get_remodeled_viral_post_ids(article_manager, active_sources, candidate_ids)
+    processed_ids = get_remodeled_viral_post_ids(article_manager, POST_SOURCES, candidate_ids)
     unprocessed = [item for item in candidates if str(item[0].get("post_id", "")).strip() not in processed_ids]
     unprocessed.sort(key=lambda item: (item[1], item[2]), reverse=True)
 

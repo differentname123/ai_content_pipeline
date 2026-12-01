@@ -20,7 +20,7 @@ import re
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 from urllib.parse import urlparse
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -57,7 +57,11 @@ _CORE_SID_COOKIES = frozenset({"SID", "__Secure-1PSID", "__Secure-3PSID"})
 _EMAIL_RE = re.compile(r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}", re.IGNORECASE)
 _TRY_ANOTHER_WAY_RE = re.compile(r"(尝试其他方式|试试其他方式|try another way)", re.IGNORECASE)
 _DISMISS_RE = re.compile(
-    r"^\s*(以后再说|暂不|稍后再说|跳过|跳过此步|取消|不了|not now|skip|cancel|no thanks|remind me later|later)\s*$",
+    r"^\s*(以后再说|暂不|稍后再说|跳过|跳过此步|取消|不了|不需要|not now|skip|skip for now|cancel|no thanks|no, thanks|remind me later|later|don't save)\s*$",
+    re.IGNORECASE,
+)
+_GDS_CONFIRM_FALLBACK_RE = re.compile(
+    r"^\s*(确认|完成|confirm|done)\s*$",
     re.IGNORECASE,
 )
 _SPEEDBUMP_RE = re.compile(
@@ -66,6 +70,10 @@ _SPEEDBUMP_RE = re.compile(
 )
 _PHONE_SUBMIT_RE = re.compile(
     r"^\s*(下一步|获取验证码|发送|继续|验证|next|send|get code|verify|continue)\s*$",
+    re.IGNORECASE,
+)
+_PHONE_SMS_CHOICE_BTN_RE = re.compile(
+    r"^\s*(短信|发送短信|通过短信发送|text|text me|send text|发送|send)\s*$",
     re.IGNORECASE,
 )
 _SMS_SUBMIT_RE = re.compile(
@@ -81,13 +89,12 @@ _SMS_CODE_SELECTORS = (
     'input[autocomplete="one-time-code"]',
     'input[name*="idvPin" i]',
     'input[id*="idvPin" i]',
-    'input[name*="Pin" i]',
-    'input[id*="Pin" i]',
-    'input[aria-label*="验证码"]',
-    'input[aria-label*="code" i]',
 )
-_INTERSTITIAL_HINTS = ("passkeyenrollment", "/interstitials", "gds.google.com/web/chip", "speedbump")
+_DISMISS_INTERSTITIAL_HINTS = ("passkeyenrollment", "/interstitials", "gds.google.com/web/")
+_SPEEDBUMP_URL_HINT = "speedbump"
+_INTERSTITIAL_HINTS = (*_DISMISS_INTERSTITIAL_HINTS, _SPEEDBUMP_URL_HINT)
 _CN_OPTION_RE = re.compile(r"(\+86|中国|China)", re.IGNORECASE)
+_MASKED_PHONE_RE = re.compile(r"(?:[•*·●]{2,}[\s\-]*)+(\d{2,4})")
 _PHONE_RETRYABLE_HINTS = (
     "次数过多",
     "换个电话号码",
@@ -97,6 +104,10 @@ _PHONE_RETRYABLE_HINTS = (
     "不可用",
     "格式",
     "无效",
+    "不正确",
+    "不匹配",
+    "有误",
+    "错误",
     "too many",
     "already used",
     "different phone",
@@ -108,9 +119,55 @@ _PHONE_RETRYABLE_HINTS = (
     "not valid",
     "enter a valid",
     "invalid",
+    "does not match",
+    "doesn't match",
+    "wrong number",
+    "incorrect",
 )
-_GENERIC_NOTICE_PREFIXES = ("验证身份", "verify it's you", "verify your identity")
-_MAX_PHONE_ATTEMPTS = 3
+_CODE_RETRYABLE_HINTS = (
+    "错误",
+    "有误",
+    "不正确",
+    "位数",
+    "重试",
+    "失效",
+    "过期",
+    "wrong",
+    "invalid",
+    "incorrect",
+    "digits",
+    "try again",
+    "didn't work",
+    "expired",
+)
+_KNOWN_ERROR_HINTS = (
+    *_PHONE_RETRYABLE_HINTS,
+    *_CODE_RETRYABLE_HINTS,
+    "暂不可用",
+    "无法完成",
+    "出错",
+    "失败",
+    "unavailable",
+    "something went wrong",
+    "error",
+    "couldn't",
+)
+_GENERIC_NOTICE_PREFIXES = (
+    "验证身份",
+    "账号恢复",
+    "两步验证",
+    "为了保护您的账号安全",
+    "为了保障您的账号安全",
+    "verify it's you",
+    "verify your identity",
+    "account recovery",
+    "2-step verification",
+    "to help keep your account safe",
+    "google wants to make sure it's really you",
+    "confirm it's you",
+)
+_MAX_PHONE_ATTEMPTS = 5
+_MAX_CODE_ATTEMPTS = 3
 DEFAULT_MAX_TASK_DURATION_SEC = 300.0
 HARD_KILL_GRACE_SEC = 3.0
 CAPTCHA_FRAME_JPEG_QUALITY = 82
@@ -224,6 +281,7 @@ class LoginInteractionController:
         profile_dir: str = "",
         *,
         heartbeat_timeout_sec: float = 0.0,
+        external_heartbeat_timeout_sec: Optional[float] = None,
         on_event: Optional[Callable[[str, str], None]] = None,
     ) -> None:
         self._lock = threading.Lock()
@@ -236,8 +294,15 @@ class LoginInteractionController:
         self.frame_seq = 0
         self.frame_format = "jpeg"
         self.cancelled = False
+        self.timeout_requested = False
         self.timed_out = False
         self.heartbeat_timeout_sec = max(0.0, float(heartbeat_timeout_sec))
+        if external_heartbeat_timeout_sec is not None:
+            self.external_heartbeat_timeout_sec = max(0.0, float(external_heartbeat_timeout_sec))
+        elif self.heartbeat_timeout_sec >= 10.0:
+            self.external_heartbeat_timeout_sec = max(self.heartbeat_timeout_sec, 120.0)
+        else:
+            self.external_heartbeat_timeout_sec = self.heartbeat_timeout_sec
         self.last_poll_mono = time.monotonic()
         self.action_deadline_mono: Optional[float] = None
         self.task_deadline_mono: Optional[float] = None
@@ -294,22 +359,40 @@ class LoginInteractionController:
         with self._lock:
             return self.task_deadline_mono
 
+    def _active_heartbeat_limit_locked(self) -> float:
+        if self.state in ("need_phone", "need_sms_code"):
+            return self.external_heartbeat_timeout_sec
+        return self.heartbeat_timeout_sec
+
     def is_timed_out(self) -> bool:
         with self._lock:
-            if self.timed_out:
+            if self.timed_out or self.timeout_requested:
                 return True
             if self.task_deadline_mono is not None and time.monotonic() >= self.task_deadline_mono:
                 return True
             return False
 
-    def mark_timed_out(self, message: str) -> bool:
+    def request_timeout(self, message: str = "") -> None:
+        """发出内部超时中断信号但不立即推 failed 关 WS，留出宽限窗口供工作线程拍完现场截图。"""
+        with self._lock:
+            if self.state == "success" or self.timed_out:
+                return
+            self.timeout_requested = True
+            self.cancelled = True
+            if message and not self.message:
+                self.message = message
+
+    def mark_timed_out(self, message: str, *, screenshot_path: str = "") -> bool:
         with self._lock:
             if self.state == "success" or self.timed_out:
                 return False
+            self.timeout_requested = True
             self.timed_out = True
             self.cancelled = True
             self.state = "failed"
             self.message = message
+            if screenshot_path:
+                self.screenshot_path = screenshot_path
             self.live_frame_bytes = b""
             self.frame_seq = 0
             self.action_deadline_mono = None
@@ -319,9 +402,10 @@ class LoginInteractionController:
 
     def is_heartbeat_stale(self) -> bool:
         with self._lock:
-            if self.heartbeat_timeout_sec <= 0:
+            limit = self._active_heartbeat_limit_locked()
+            if limit <= 0:
                 return False
-            return (time.monotonic() - self.last_poll_mono) > self.heartbeat_timeout_sec
+            return (time.monotonic() - self.last_poll_mono) > limit
 
     def record_audit(self, state: str, note: str) -> None:
         cb = self._on_event
@@ -367,7 +451,7 @@ class LoginInteractionController:
     def update_frame(self, frame_bytes: bytes, fmt: str = "jpeg") -> None:
         updated = False
         with self._lock:
-            if self.state == "need_captcha" and not self.cancelled and not self.timed_out:
+            if self.state == "need_captcha" and not self.cancelled and not self.timed_out and not self.timeout_requested:
                 new_bytes = bytes(frame_bytes or b"")
                 # 仅当画面字节实际发生变化时递增帧号，静止画面不触发前端重复下载
                 if new_bytes and new_bytes != self.live_frame_bytes:
@@ -396,7 +480,7 @@ class LoginInteractionController:
     def push_click(self, nx: float, ny: float) -> bool:
         with self._lock:
             self.last_poll_mono = time.monotonic()
-            if self.state != "need_captcha" or self.cancelled or self.timed_out:
+            if self.state != "need_captcha" or self.cancelled or self.timed_out or self.timeout_requested:
                 return False
         cx = max(0.0, min(1.0, float(nx)))
         cy = max(0.0, min(1.0, float(ny)))
@@ -406,7 +490,7 @@ class LoginInteractionController:
     def push_input(self, expected_state: str, kind: str, value: str) -> bool:
         with self._lock:
             self.last_poll_mono = time.monotonic()
-            if self.state != expected_state or self.cancelled or self.timed_out:
+            if self.state != expected_state or self.cancelled or self.timed_out or self.timeout_requested:
                 return False
             # 收到用户输入立即切回 running 并清空倒计时，防止前端回弹或重复提交
             self.state = "running"
@@ -425,11 +509,12 @@ class LoginInteractionController:
 
     def is_cancelled(self) -> bool:
         with self._lock:
-            if self.cancelled or self.timed_out:
+            if self.cancelled or self.timed_out or self.timeout_requested:
                 return True
             if self.task_deadline_mono is not None and time.monotonic() >= self.task_deadline_mono:
                 return True
-            if self.heartbeat_timeout_sec > 0 and (time.monotonic() - self.last_poll_mono) > self.heartbeat_timeout_sec:
+            limit = self._active_heartbeat_limit_locked()
+            if limit > 0 and (time.monotonic() - self.last_poll_mono) > limit:
                 self.cancelled = True
                 self.live_frame_bytes = b""
                 self.frame_seq = 0
@@ -741,9 +826,29 @@ def _normalize_text(text: str) -> str:
     return str(text or "").replace("’", "'").replace("‘", "'").lower()
 
 
-def _extract_google_error_text(page: Any) -> str:
-    """读取页面字段级内联错误提示（避开左侧“验证身份”说明文案）。"""
-    for sel in (".Ekjuhf", ".o6cuMc", '[jsname="B34EJ"]', '[id$="-error"]', '[role="alert"]', '[aria-live="assertive"]'):
+def _snapshot_alert_texts(page: Any) -> Set[str]:
+    """提交前采集页面已有的提示容器文案，用于区分静态说明与提交后新产生的报错。"""
+    seen: Set[str] = set()
+    for sel in (".Ekjuhf", '[jsname="B34EJ"]', '[id$="-error"]', ".o6cuMc", '[role="alert"]', '[aria-live="assertive"]'):
+        try:
+            nodes = page.locator(sel)
+            for idx in range(min(nodes.count(), 4)):
+                item = nodes.nth(idx)
+                if item.is_visible(timeout=100):
+                    txt = re.sub(r"\s+", " ", str(item.inner_text(timeout=300) or "")).strip()
+                    if txt:
+                        seen.add(_normalize_text(txt))
+        except Exception:
+            continue
+    return seen
+
+
+def _extract_google_error_text(page: Any, *, ignore_texts: Optional[Set[str]] = None) -> str:
+    """读取页面字段级内联错误提示（过滤左侧静态标题及提交前已存在的说明文案）。"""
+    ignored = ignore_texts or set()
+    strict_selectors = (".Ekjuhf", '[jsname="B34EJ"]', '[id$="-error"]', ".o6cuMc")
+    fallback_selectors = ('[role="alert"]', '[aria-live="assertive"]')
+    for sel in (*strict_selectors, *fallback_selectors):
         try:
             nodes = page.locator(sel)
             for idx in range(min(nodes.count(), 4)):
@@ -753,7 +858,10 @@ def _extract_google_error_text(page: Any) -> str:
                     if not txt:
                         continue
                     low_txt = _normalize_text(txt)
-                    if low_txt.startswith(_GENERIC_NOTICE_PREFIXES) and not any(h in low_txt for h in _PHONE_RETRYABLE_HINTS):
+                    has_known_err = any(h in low_txt for h in _KNOWN_ERROR_HINTS)
+                    if low_txt.startswith(_GENERIC_NOTICE_PREFIXES) and not has_known_err:
+                        continue
+                    if low_txt in ignored and not has_known_err:
                         continue
                     return txt[:150]
         except Exception:
@@ -763,37 +871,141 @@ def _extract_google_error_text(page: Any) -> str:
     for phrase in (
         "此号码用于验证的次数过多。请换个电话号码",
         "此电话号码无法用于进行验证",
+        "此电话号码无法用于验证",
         "this phone number has already been used too many times",
         "this phone number cannot be used for verification",
         "this phone number can't be used",
+        "位数不正确",
+        "验证码错误",
+        "验证码有误",
+        "wrong number of digits",
+        "wrong code",
+        "incorrect code",
     ):
         if phrase in low_body:
             return phrase
     return ""
 
 
-def _detect_sms_code_input(page: Any, *, low_body: Optional[str] = None) -> Optional[Any]:
-    low_url = str(getattr(page, "url", "") or "").lower()
+def _is_non_sms_input_element(loc: Any) -> bool:
+    """排除邮箱/密码/2FA TOTP/手机号输入框，防止泛化输入选择器误撞。"""
+    try:
+        el_id = str(loc.get_attribute("id") or "").lower()
+        el_name = str(loc.get_attribute("name") or "").lower()
+        el_type = str(loc.get_attribute("type") or "").lower()
+    except Exception:
+        return False
+    combined = f"{el_id} {el_name}"
+    if any(tok in combined for tok in ("totp", "passwd", "password", "identifier", "phonenumber")):
+        return True
+    if el_type in ("password", "email"):
+        return True
+    return False
+
+
+def _detect_sms_code_input(
+    page: Any,
+    *,
+    low_body: Optional[str] = None,
+    low_url: Optional[str] = None,
+) -> Optional[Any]:
+    if low_url is None:
+        low_url = str(getattr(page, "url", "") or "").lower()
     if "/challenge/totp" in low_url or _first_visible(page, ("input#totpPin", 'input[name="totpPin"]')) is not None:
         return None
-    direct = _first_visible(page, _SMS_CODE_SELECTORS)
-    if direct is not None:
-        return direct
-    # 新版 Material 短信核验页（常见带 G- 前缀）可能不带固定 id/name，结合页面上下文做语言无关兜底识别
     if _first_visible(page, _PHONE_SELECTORS) is not None:
         return None
     if _first_visible(page, ("input#identifierId", 'input[name="Passwd"]', 'input[type="password"]')) is not None:
         return None
+    parsed = urlparse(low_url)
+    if parsed.netloc == "gds.google.com":
+        return None
+
     if low_body is None:
         low_body = _normalize_text(_body_text(page))
-    is_idv_page = any(h in low_url for h in ("/challenge/iap", "/challenge/ipp", "/challenge/idv"))
-    has_sms_hint = any(
+    if "身份验证器" in low_body or "authenticator" in low_body:
+        return None
+
+    direct = _first_visible(page, _SMS_CODE_SELECTORS)
+    if direct is not None and not _is_non_sms_input_element(direct):
+        return direct
+
+    if "/challenge/selection" in low_url or "/challenge/dp" in low_url:
+        return None
+
+    # 新版 Material 短信/安全码核验页可能不带固定 id/name，结合页面上下文兜底识别
+    is_idv_page = any(h in low_url for h in ("/challenge/iap", "/challenge/ipp", "/challenge/idv", "/challenge/ootp"))
+    has_code_hint = any(
         h in low_body
-        for h in ("g-", "验证码", "verification code", "enter the code", "enter code", "6-digit", "text message")
+        for h in (
+            "g-",
+            "验证码",
+            "安全码",
+            "verification code",
+            "security code",
+            "enter the code",
+            "enter code",
+            "6-digit",
+            "6 位数",
+            "6位数",
+            "text message",
+        )
     )
-    if is_idv_page or has_sms_hint:
-        return _first_visible(page, ('input[type="tel"]', 'input[type="number"]', 'input[type="text"]'))
+    if is_idv_page or has_code_hint:
+        cand = _first_visible(page, ('input[type="tel"]', 'input[type="number"]', 'input[type="text"]'))
+        if cand is not None and not _is_non_sms_input_element(cand):
+            return cand
     return None
+
+
+def _is_qr_verify_page(low_url: str, low_body: str) -> bool:
+    if "g.co/verify/" in low_body:
+        return True
+    return any(
+        h in low_body
+        for h in (
+            "扫描二维码",
+            "使用您的手机扫描二维码",
+            "扫描上方二维码",
+            "scan the qr",
+            "scan qr code",
+            "scan this qr",
+        )
+    )
+
+
+def _is_device_security_code_page(low_url: str, low_body: str) -> bool:
+    if "/challenge/ootp" in low_url:
+        return True
+    if "安全码" in low_body and any(
+        h in low_body for h in ("设置应用", "安全性与登录", "管理您的 google 账号", "打开您的")
+    ):
+        return True
+    if "security code" in low_body and any(
+        h in low_body for h in ("settings app", "manage your google account", "signing in to google", "security")
+    ):
+        return True
+    return False
+
+
+def _extract_device_name(body_text: str) -> str:
+    txt = str(body_text or "")
+    for pat in (
+        r"打开您的\s*([^\r\n•·]{2,36})",
+        r"open the settings app on your\s+([^\r\n.,;]{2,36})",
+        r"on your\s+([^\r\n.,;]{2,36}),?\s+open",
+    ):
+        m = re.search(pat, txt, re.IGNORECASE)
+        if m:
+            dev = re.sub(r"\s+", " ", m.group(1)).strip(" .,:;，。：")
+            if dev and "google" not in dev.lower() and "设置" not in dev:
+                return dev
+    return ""
+
+
+def _extract_masked_phone_tail(body_text: str) -> str:
+    m = _MASKED_PHONE_RE.search(str(body_text or ""))
+    return m.group(1) if m else ""
 
 
 def _has_auth_cookies(context: Any) -> bool:
@@ -839,20 +1051,32 @@ def _is_logged_in(page: Any, context: Any, email: str) -> bool:
     return False
 
 
-def _detect_blocker(page: Any) -> Optional[Tuple[str, str]]:
-    """检测 Google 明确的拦截或错误状态，返回 `(标签, 中文说明)`。URL 优先快速判定减少 DOM IPC。"""
-    low_url = str(getattr(page, "url", "") or "").lower()
+def _classify_page(
+    page: Any,
+    context: Any = None,
+    email: str = "",
+) -> Tuple[str, Any]:
+    """
+    单一真源页面状态分类器：一次采样 URL 与页面正文，按互斥优先级判定当前页面所属状态，
+    消除多步骤函数重复探测导致的竞态误判（如 TOTP/SMS 串台、GDS 引导页误跳重输邮箱）。
+    """
+    url = str(getattr(page, "url", "") or "")
+    low_url = url.lower()
+    parsed = urlparse(low_url)
+    host = parsed.netloc
+    body_text = _body_text(page)
+    low_body = _normalize_text(body_text)
 
-    if "/challenge/captcha" in low_url or "/challenge/recaptcha" in low_url:
-        return "captcha", "触发 Google 人机验证（reCAPTCHA），需要人工处理"
-    if "/signin/rejected" in low_url:
-        return "browser_rejected", "当前通道触发风控拦截，请更换环境或稍后重试"
-    if "/disabled" in low_url:
+    if context is not None and email and _is_logged_in(page, context, email):
+        return "logged_in", None
+
+    # 1. 终局拦截（不可自动通过，需明确提示并截图交给售后）
+    if "/disabled" in low_url or any(
+        h in low_body for h in ("your account has been disabled", "account disabled", "账号已停用", "您的账号已被停用")
+    ):
         return "account_disabled", "该 Google 账号已被停用（账号本身异常，按规则不予退款）"
 
-    low_body = _normalize_text(_body_text(page))
-
-    if any(
+    if "/signin/rejected" in low_url or any(
         h in low_body
         for h in (
             "this browser or app may not be secure",
@@ -865,77 +1089,159 @@ def _detect_blocker(page: Any) -> Optional[Tuple[str, str]]:
     ):
         return "browser_rejected", "当前账号暂无法通过自动验证，请稍后重试或联系客服"
 
-    if any(h in low_body for h in ("your account has been disabled", "account disabled", "账号已停用", "您的账号已被停用")):
-        return "account_disabled", "该 Google 账号已被停用（账号本身异常，按规则不予退款）"
-
     if any(h in low_body for h in ("couldn't find your google account", "找不到您的 google 账号", "找不到您的google账号")):
         return "account_not_found", "未找到该 Google 账号，请核对邮箱"
 
-    if any(h in low_body for h in ("wrong password", "incorrect password", "密码错误", "密码有误")):
+    pwd_loc = _first_visible(page, ('input[name="Passwd"]', 'input[type="password"]'))
+    if (
+        ("/challenge/pwd" in low_url or pwd_loc is not None)
+        and any(h in low_body for h in ("wrong password", "incorrect password", "密码错误", "密码有误"))
+    ):
         return "wrong_password", "账号密码错误，请核对后重试"
 
-    next_inputs = _first_visible(
-        page,
-        ('input[name="Passwd"]', 'input[type="password"]', "input#totpPin", 'input[name="totpPin"]'),
-    )
-    if next_inputs is None and (
-        _first_visible(page, ('iframe[src*="recaptcha"]', 'iframe[title*="reCAPTCHA"]', "#captchaimg", 'input[name="ca"]'))
+    # 2. 扫码验证直接失败交售后（禁止把扫码转交给客户）
+    if _is_qr_verify_page(low_url, low_body):
+        return "qr_verify", "当前账号触发手机扫码验证，系统暂不支持自动处理，请联系售后协助"
+
+    # 3. 登录后引导/资料补全页（必须在邮箱/密码/手机选择器之前判定，防止 GDS 辅助邮箱框撞登录框）
+    if any(h in low_url for h in _DISMISS_INTERSTITIAL_HINTS) or (
+        host == "accounts.google.com"
+        and "/challenge/" not in low_url
+        and ("passkey" in low_body or "通行密钥" in low_body)
+    ):
+        return "interstitial_dismiss", None
+
+    if _SPEEDBUMP_URL_HINT in low_url and "/challenge/" not in low_url:
+        return "interstitial_speedbump", None
+
+    if host == "myaccount.google.com" and parsed.path.startswith("/intro"):
+        return "intro_unauth", None
+
+    # 4. 标准登录/2FA 步骤（TOTP 严格优先于 SMS 与 reCAPTCHA）
+    totp_loc = _first_visible(page, ("input#totpPin", 'input[name="totpPin"]'))
+    if "/challenge/totp" in low_url or totp_loc is not None:
+        if any(h in low_body for h in ("wrong code", "invalid code", "验证码有误", "代码有误", "验证码错误")):
+            return "invalid_totp", "两步验证码有误，请核对 2FA 密钥是否正确"
+        if totp_loc is not None:
+            return "totp_input", totp_loc
+
+    if pwd_loc is not None:
+        return "password_input", pwd_loc
+
+    if host != "gds.google.com" and "/challenge/captcha" not in low_url and "/challenge/recaptcha" not in low_url:
+        email_loc = _first_visible(page, ("input#identifierId", 'input[type="email"]'))
+        if email_loc is not None:
+            return "email_input", email_loc
+
+    if "/accountchooser" in low_url or _first_visible(page, ("[data-identifier]",)) is not None:
+        return "account_chooser", None
+
+    auth_tile = _first_visible(page, ('[data-challengetype="6"]',))
+    if auth_tile is not None:
+        return "totp_selection", auth_tile
+
+    # 5. 白名单交互挑战（reCAPTCHA / 手机 / 短信 / 设备安全码）
+    if (
+        "/challenge/captcha" in low_url
+        or "/challenge/recaptcha" in low_url
+        or _first_visible(page, ('iframe[src*="recaptcha"]', 'iframe[title*="reCAPTCHA"]', "#captchaimg", 'input[name="ca"]'))
+        is not None
         or any(
             h in low_body
             for h in ("type the text you hear or see", "confirm you're not a robot", "请输入您看到或听到的文字", "人机身份验证", "证明您不是自动程序")
         )
     ):
-        return "captcha", "需要完成人机验证"
+        return "captcha", "触发 Google 人机验证（reCAPTCHA），需要人工处理"
 
-    totp_loc = _first_visible(page, ("input#totpPin", 'input[name="totpPin"]'))
-    if "/challenge/totp" in low_url or totp_loc is not None:
-        if any(h in low_body for h in ("wrong code", "invalid code", "验证码有误", "代码有误")):
-            return "invalid_totp", "两步验证码有误，请核对 2FA 密钥是否正确"
+    phone_loc = _first_visible(page, _PHONE_SELECTORS)
+    if phone_loc is not None:
+        return "phone_input", phone_loc
 
-    if totp_loc is None and "/challenge/totp" not in low_url:
-        if any(h in low_url for h in ("/challenge/iap", "/challenge/ipp", "/challenge/idv")) or _first_visible(page, _PHONE_SELECTORS):
-            return "phone_verify", "需要完成手机验证"
-        if "/challenge/" in low_url or any(
-            h in low_body
-            for h in ("g-", "验证码", "verification code", "enter the code", "enter code", "6-digit", "text message")
-        ):
-            if _detect_sms_code_input(page, low_body=low_body) is not None:
-                return "phone_verify", "需要完成手机验证"
+    sms_loc = _detect_sms_code_input(page, low_body=low_body, low_url=low_url)
+    if sms_loc is not None:
+        if _is_device_security_code_page(low_url, low_body):
+            return "device_security_code", sms_loc
+        return "sms_code_input", sms_loc
 
+    if "/challenge/" in low_url and "/challenge/selection" not in low_url:
+        has_send_target = bool(_MASKED_PHONE_RE.search(body_text)) or (
+            "将验证码发送到" in low_body or "send a verification code to" in low_body or "get a verification code" in low_body
+        )
+        if has_send_target:
+            choice_btn = _visible_button(page, _PHONE_SMS_CHOICE_BTN_RE)
+            if choice_btn is not None:
+                return "phone_send_choice", choice_btn
+
+    if any(h in low_url for h in ("/challenge/iap", "/challenge/ipp", "/challenge/idv", "/challenge/ootp")):
+        return "phone_unknown", None
+
+    if "/challenge/" in low_url:
+        return "other_challenge", None
+
+    return "loading", None
+
+
+def _detect_blocker(page: Any) -> Optional[Tuple[str, str]]:
+    """兼容旧调用方与单测：直接基于 `_classify_page` 单一真源投影为阻断标签。"""
+    kind, payload = _classify_page(page)
+    if kind in ("account_disabled", "browser_rejected", "account_not_found", "wrong_password", "invalid_totp", "captcha", "qr_verify"):
+        return kind, str(payload)
+    if kind in ("phone_input", "phone_send_choice", "sms_code_input", "device_security_code", "phone_unknown"):
+        return "phone_verify", "需要完成手机验证"
     return None
 
 
-def _wait_until(
+def _wait_screenshot_ready(
+    page: Any,
+    kind: str,
+    *,
+    task_deadline: Optional[float] = None,
+) -> None:
+    """终局如 account_disabled / browser_rejected 刚跳转时正文可能尚未渲染，短暂等待正文出现后再截图留证。"""
+    if kind not in ("account_disabled", "browser_rejected"):
+        return
+    for _ in range(10):
+        if _is_deadline_exceeded(task_deadline):
+            break
+        if _body_text(page).strip():
+            return
+        _human_pause(200, 260, page=page)
+
+
+def _wait_state_change(
     page: Any,
     context: Any,
     email: str,
-    selectors: Sequence[str],
-    timeout_sec: float = 12.0,
+    from_kind: str,
     *,
+    timeout_sec: float = 15.0,
     controller: Optional[LoginInteractionController] = None,
     task_deadline: Optional[float] = None,
-) -> Tuple[str, Any]:
-    """轮询等待目标元素出现、已登录、触发拦截、取消或会话总超时。"""
-    deadline = time.monotonic() + timeout_sec
+    ignore_alerts: Optional[Set[str]] = None,
+) -> Tuple[str, Any, str]:
+    """提交后等待页面离开当前状态或出现明确错误提示。返回 `(new_kind, payload, err_text)`。"""
+    start = time.monotonic()
+    deadline = start + timeout_sec
     if task_deadline is not None:
         deadline = min(deadline, float(task_deadline))
     while time.monotonic() < deadline:
         if _is_deadline_exceeded(task_deadline) or (controller is not None and controller.is_timed_out()):
-            return "task_timeout", None
+            return "task_timeout", None, ""
         if controller is not None and controller.is_cancelled():
-            return "cancelled", None
-        if _is_logged_in(page, context, email):
-            return "logged_in", None
-        blocker = _detect_blocker(page)
-        if blocker:
-            return "blocked", blocker
-        loc = _first_visible(page, selectors)
-        if loc is not None:
-            return "ready", loc
+            return "cancelled", None, ""
+        kind, payload = _classify_page(page, context, email)
+        if kind != from_kind and kind != "loading":
+            return kind, payload, ""
+        if (time.monotonic() - start) >= 0.8:
+            err_txt = _extract_google_error_text(page, ignore_texts=ignore_alerts)
+            if err_txt:
+                return kind, payload, err_txt
         _human_pause(150, 240, page=page)
     if _is_deadline_exceeded(task_deadline) or (controller is not None and controller.is_timed_out()):
-        return "task_timeout", None
-    return "timeout", None
+        return "task_timeout", None, ""
+    kind, payload = _classify_page(page, context, email)
+    err_txt = _extract_google_error_text(page, ignore_texts=ignore_alerts)
+    return kind, payload, err_txt
 
 
 def _wait_until_browser_closed(context: Any, page: Any, email: str) -> bool:

@@ -1646,44 +1646,66 @@ class TestLazyMediaDownload(unittest.TestCase):
             mock_art_mgr.find_articles.return_value = []
             with patch("parser.article_generator.UniversalPostManager") as mock_upm, \
                  patch("parser.article_generator.gen_db_object"), \
-                 patch("parser.article_generator._get_all_self_published_post_ids", return_value=set()), \
-                 patch.dict("parser.article_generator.PLATFORM_ACCOUNTS", {"binance": ["a"], "okx": ["b"]}, clear=True):
+                 patch("parser.article_generator._get_all_self_published_post_ids", return_value=set()):
                 mock_upm.return_value.find_posts_by_source.side_effect = (
                     lambda src, **kw: spam_posts if src == "okx" else []
                 )
                 selected = extract_valid_viral_posts(mock_art_mgr)
             self.assertEqual([p["post_id"] for p in selected], ["spam_0", "spam_1"])
 
-    def test_paused_okx_skips_binance_viral_and_throttles_fresh_analysis(self):
+    def test_viral_keeps_all_sources_when_okx_paused_and_analysis_throttles(self):
         from parser.article_generator import (
-            _get_active_viral_sources,
             _get_recent_unconsumed_analysis_keys,
+            extract_valid_viral_posts,
             generate_analysis_articles_once,
             screen_viral_posts_once,
         )
 
-        # 1. When OKX accounts are empty, viral source must skip 'binance' (which cannot publish to binance)
-        with patch.dict("parser.article_generator.PLATFORM_ACCOUNTS", {"binance": ["mama"], "okx": []}, clear=True):
-            self.assertEqual(_get_active_viral_sources(), ("okx",))
-            mock_pm = MagicMock()
-            mock_pm.find_posts_by_source.return_value = []
-            screen_viral_posts_once(post_manager=mock_pm)
-            called_sources = [c.args[0] for c in mock_pm.find_posts_by_source.call_args_list]
-            self.assertEqual(called_sources, ["okx"])
+        # 1. Even when OKX accounts (or all publish accounts) are empty, viral stage1 must still scan all POST_SOURCES
+        #    so downstream consumers like X (platforms/x_api.py) do not lose binance-sourced viral candidates.
+        for acc_map in ({"binance": ["mama"], "okx": []}, {"binance": [], "okx": []}):
+            with patch.dict("parser.article_generator.PLATFORM_ACCOUNTS", acc_map, clear=True):
+                mock_pm = MagicMock()
+                mock_pm.find_posts_by_source.return_value = []
+                screen_viral_posts_once(post_manager=mock_pm)
+                called_sources = [c.args[0] for c in mock_pm.find_posts_by_source.call_args_list]
+                self.assertEqual(called_sources, ["binance", "okx"])
 
-        # 2. When no active accounts exist at all, both viral screening & analysis generation skip cleanly
+        # 2. When OKX is paused, extract_valid_viral_posts still includes eligible binance posts
+        with tempfile.TemporaryDirectory() as tmp:
+            img1 = _create_tiny_png(Path(tmp), "bn_viral.png")
+            now = time.time()
+            bn_post = {
+                "source": "binance",
+                "post_id": "bn_viral_1",
+                "publish_time": now - 60,
+                "author": {"author_id": "bn_author_1"},
+                "viral_screen": {"prompt_version": prompt_version, "keep": True, "event_key": "ek_bn_1"},
+                "engagement": {"view_count": 5000, "like_count": 20, "comment_count": 5},
+                "content": {"text_content": "币安广场热帖测试[插图: https://x/bn1.png]"},
+                "media": {"images": ["https://x/bn1.png"], "local_mapping": {"https://x/bn1.png": img1}},
+            }
+            mock_am_viral = MagicMock()
+            mock_am_viral.find_articles.return_value = []
+            with patch("parser.article_generator.UniversalPostManager") as mock_upm, \
+                 patch("parser.article_generator.gen_db_object"), \
+                 patch("parser.article_generator._get_all_self_published_post_ids", return_value=set()), \
+                 patch.dict("parser.article_generator.PLATFORM_ACCOUNTS", {"binance": ["mama"], "okx": []}, clear=True):
+                mock_upm.return_value.find_posts_by_source.side_effect = (
+                    lambda src, **kw: [bn_post] if src == "binance" else []
+                )
+                selected = extract_valid_viral_posts(mock_am_viral)
+            self.assertEqual([p["post_id"] for p in selected], ["bn_viral_1"])
+
+        # 3. When no active accounts exist at all, analysis generation skips cleanly
         with patch.dict("parser.article_generator.PLATFORM_ACCOUNTS", {"binance": [], "okx": []}, clear=True):
-            self.assertEqual(_get_active_viral_sources(), ())
-            mock_pm2 = MagicMock()
-            self.assertEqual(screen_viral_posts_once(post_manager=mock_pm2), (0, 0, 0, 60))
-            mock_pm2.find_posts_by_source.assert_not_called()
             with patch("parser.article_generator.GeneratedArticleManager"), \
                  patch("parser.article_generator.gen_db_object"), \
                  patch("parser.article_generator.extract_and_group_valid_evidences") as mock_ext:
                 self.assertEqual(generate_analysis_articles_once(), [])
                 mock_ext.assert_not_called()
 
-        # 3. Fresh unpublished analysis article skips duplicate (coin, stance), while published allows regen
+        # 4. Fresh unpublished analysis article skips duplicate (coin, stance), while published allows regen
         with patch.dict("parser.article_generator.PLATFORM_ACCOUNTS", {"binance": ["mama"], "okx": []}, clear=True):
             mock_am = MagicMock()
             mock_am.find_articles.return_value = [
