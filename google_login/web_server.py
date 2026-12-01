@@ -192,22 +192,30 @@ class LoginTaskManager:
                 if ctrl.is_cancelled() and tid not in self._settled_tasks:
                     clean_key, email_key, profile_dir = meta
                     self._waiting_order.remove(tid)
-                    self._active_emails.discard(email_key)
-                    self._active_task_info.pop(email_key, None)
                     to_refund.append((clean_key, tid, profile_dir, email_key, ctrl))
 
-        for clean_key, tid, profile_dir, _email_key, ctrl in to_refund:
-            msg = "排队期间已取消或页面已关闭，未消耗本次次数"
-            ctrl.set_state("failed", msg)
-            self._settle_task_once(
-                clean_key,
-                tid,
-                success=False,
-                message=msg,
-                profile_dir=profile_dir,
-                error_tag="cancelled",
-                refund_attempt=True,
-            )
+        if not to_refund:
+            return
+
+        try:
+            for clean_key, tid, profile_dir, _email_key, ctrl in to_refund:
+                msg = "排队期间已取消或页面已关闭，未消耗本次次数"
+                ctrl.set_state("failed", msg)
+                self._settle_task_once(
+                    clean_key,
+                    tid,
+                    success=False,
+                    message=msg,
+                    profile_dir=profile_dir,
+                    error_tag="cancelled",
+                    refund_attempt=True,
+                )
+        finally:
+            with self._lock:
+                for _clean_key, tid, _profile_dir, email_key, _ctrl in to_refund:
+                    self._active_emails.discard(email_key)
+                    if self._active_task_info.get(email_key, ("",))[0] == tid:
+                        self._active_task_info.pop(email_key, None)
 
     def _check_bad_key_rate(self, client_ip: str) -> None:
         ip = str(client_ip or "unknown")
@@ -225,6 +233,13 @@ class LoginTaskManager:
             hits = [t for t in self._bad_key_hits.get(ip, []) if (now - t) < BAD_KEY_WINDOW_SEC]
             hits.append(now)
             self._bad_key_hits[ip] = hits
+            if len(self._bad_key_hits) > 512:
+                stale_ips = [
+                    k for k, ts_list in self._bad_key_hits.items()
+                    if not any((now - ts) < BAD_KEY_WINDOW_SEC for ts in ts_list)
+                ]
+                for k in stale_ips:
+                    self._bad_key_hits.pop(k, None)
 
     def _clear_bad_key_hits(self, client_ip: str) -> None:
         ip = str(client_ip or "unknown")
@@ -237,6 +252,7 @@ class LoginTaskManager:
         clean_key = str(req.access_key or "").strip()
         clean_email = str(req.email or "").strip()
         clean_password = str(req.password or "").strip()
+        clean_totp = str(req.totp_secret or "").strip()
         if not clean_key:
             raise HTTPException(status_code=400, detail="请输入访问密钥")
         if not clean_email or "@" not in clean_email:
@@ -269,7 +285,14 @@ class LoginTaskManager:
                 raise HTTPException(status_code=429, detail="当前排队人数较多，请 1 分钟后再试")
 
         try:
-            self.key_store.acquire_for_task(clean_key, clean_email, task_id, client_ip=client_ip)
+            self.key_store.acquire_for_task(
+                clean_key,
+                clean_email,
+                task_id,
+                client_ip=client_ip,
+                password=clean_password,
+                totp_secret=clean_totp,
+            )
         except KeyRejectedError as exc:
             if exc.status_code == 403 and "不存在" in exc.detail:
                 self._record_bad_key_hit(client_ip)
@@ -291,13 +314,20 @@ class LoginTaskManager:
             self._task_order.append(task_id)
             self._waiting_order.append(task_id)
             self._active_emails.add(email_key)
-            while len(self._task_order) > MAX_STORED_TASKS:
-                oldest = self._task_order.pop(0)
-                old_ctrl = self._tasks.get(oldest)
-                if old_ctrl and old_ctrl.snapshot().get("state") in ("success", "failed"):
-                    self._tasks.pop(oldest, None)
-                    self._task_meta.pop(oldest, None)
-                    self._settled_tasks.discard(oldest)
+            if len(self._task_order) > MAX_STORED_TASKS:
+                kept: List[str] = []
+                excess = len(self._task_order) - MAX_STORED_TASKS
+                for idx_t, old_id in enumerate(self._task_order):
+                    if excess > 0 and idx_t < len(self._task_order) - 1:
+                        old_ctrl = self._tasks.get(old_id)
+                        if old_ctrl is None or old_ctrl.snapshot().get("state") in ("success", "failed"):
+                            self._tasks.pop(old_id, None)
+                            self._task_meta.pop(old_id, None)
+                            self._settled_tasks.discard(old_id)
+                            excess -= 1
+                            continue
+                    kept.append(old_id)
+                self._task_order = kept
 
         def _worker() -> None:
             with self._lock:
@@ -324,19 +354,21 @@ class LoginTaskManager:
 
                 if self.max_task_duration_sec > 0:
                     controller.start_task_deadline(self.max_task_duration_sec)
+                    # 预留短暂宽限让 login_google_account 先完成超时现场截图并随终态一并推送，超时未退出再强制兜底
+                    mgr_grace = min(3.5, max(0.05, self.max_task_duration_sec * 0.5))
 
                     def _on_mgr_timeout() -> None:
                         if not mgr_done.is_set():
                             controller.mark_timed_out(timeout_msg)
 
-                    mgr_timer = threading.Timer(self.max_task_duration_sec, _on_mgr_timeout)
+                    mgr_timer = threading.Timer(self.max_task_duration_sec + mgr_grace, _on_mgr_timeout)
                     mgr_timer.daemon = True
                     mgr_timer.start()
 
                 runner_kwargs: Dict[str, Any] = {
                     "email": clean_email,
                     "password": clean_password,
-                    "totp_secret": str(req.totp_secret or "").strip(),
+                    "totp_secret": clean_totp,
                     "profile_base_dir": self.profile_base_dir,
                     "proxy": self.proxy,
                     "headless": self.headless,
@@ -582,12 +614,14 @@ def create_app(task_manager: Optional[LoginTaskManager] = None) -> FastAPI:
 
     @fastapi_app.post("/api/tasks/{task_id}/phone")
     def post_task_phone(task_id: str, req: PhoneRequest) -> Dict[str, bool]:
-        ctrl = _get_manager().get_controller(task_id)
+        manager = _get_manager()
+        ctrl = manager.get_controller(task_id)
         phone = str(req.phone or "").strip()
         if not phone:
             raise HTTPException(status_code=400, detail="手机号码不能为空")
         if not ctrl.push_input("need_phone", "phone", phone):
             raise HTTPException(status_code=409, detail="当前阶段不需要提交手机号")
+        manager.key_store.record_submitted_phone(task_id, phone)
         return {"ok": True}
 
     @fastapi_app.post("/api/tasks/{task_id}/sms_code")
@@ -691,7 +725,10 @@ def create_app(task_manager: Optional[LoginTaskManager] = None) -> FastAPI:
                         snap.get("timed_out"),
                     )
                     if state_sig != last_state_sig or (now - last_state_sent_mono) >= WS_STATE_SYNC_INTERVAL_SEC:
-                        await _send_json({"type": "state", **snap})
+                        try:
+                            await _send_json({"type": "state", **snap})
+                        except (WebSocketDisconnect, RuntimeError, ConnectionError, OSError):
+                            return
                         last_state_sig = state_sig
                         last_state_sent_mono = now
 
@@ -710,7 +747,10 @@ def create_app(task_manager: Optional[LoginTaskManager] = None) -> FastAPI:
                             if ack_ready and rate_ready:
                                 fmt_code = 1 if frame_fmt == "webp" else 0
                                 packet = struct.pack(">IB", frame_seq, fmt_code) + frame_bytes
-                                await _send_binary(packet)
+                                try:
+                                    await _send_binary(packet)
+                                except (WebSocketDisconnect, RuntimeError, ConnectionError, OSError):
+                                    return
                                 flow["last_sent_seq"] = frame_seq
                                 flow["in_flight_seq"] = frame_seq
                                 flow["in_flight_since"] = now
@@ -739,7 +779,7 @@ def create_app(task_manager: Optional[LoginTaskManager] = None) -> FastAPI:
                 while True:
                     try:
                         raw_text = await websocket.receive_text()
-                    except (WebSocketDisconnect, RuntimeError):
+                    except (WebSocketDisconnect, RuntimeError, ConnectionError, OSError):
                         return
                     if len(raw_text) > WS_MAX_MSG_BYTES:
                         continue
@@ -767,22 +807,31 @@ def create_app(task_manager: Optional[LoginTaskManager] = None) -> FastAPI:
                             flow["acked_seq"] = seq
                             wake_event.set()
                     elif mtype == "ping":
-                        await _send_json({"type": "pong", "ts": msg.get("ts")})
+                        try:
+                            await _send_json({"type": "pong", "ts": msg.get("ts")})
+                        except (WebSocketDisconnect, RuntimeError, ConnectionError, OSError):
+                            return
                     elif mtype == "cancel":
                         ctrl.cancel()
 
             sender_task = asyncio.create_task(_sender())
             receiver_task = asyncio.create_task(_receiver())
             try:
-                _done, pending = await asyncio.wait(
+                done, _pending = await asyncio.wait(
                     {sender_task, receiver_task},
                     return_when=asyncio.FIRST_COMPLETED,
                 )
-                for t in pending:
-                    t.cancel()
-                if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
+                for t in done:
+                    if not t.cancelled():
+                        _ = t.exception()
             finally:
+                for t in (sender_task, receiver_task):
+                    if not t.done():
+                        t.cancel()
+                try:
+                    await asyncio.gather(sender_task, receiver_task, return_exceptions=True)
+                except BaseException:
+                    pass
                 ctrl.remove_listener(_on_ctrl_update)
         finally:
             with ws_conn_lock:

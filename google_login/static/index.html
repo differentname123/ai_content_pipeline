@@ -690,7 +690,7 @@
             <span class="action-badge"><span class="pulse-dot"></span>需要验证码</span>
             <span id="sms-countdown" class="countdown-badge hidden"></span>
           </div>
-          <div class="status-title">请输入短信验证码</div>
+          <div id="sms-title" class="status-title">请输入短信验证码</div>
           <div id="sms-msg" class="action-prompt">填写手机收到的验证码后提交</div>
           <form id="sms-form" class="inline-form">
             <input id="sms-input" type="text" placeholder="请输入短信验证码" />
@@ -1063,7 +1063,15 @@
         if (enteredNewState) phoneInput.focus();
       } else if (st === "need_sms_code") {
         stopFramePolling();
-        document.getElementById("sms-msg").textContent = data.message || "请输入收到的短信验证码";
+        const sMsg = data.message || "请输入收到的短信验证码";
+        const isSecCode = /安全码/.test(sMsg);
+        const smsTitleEl = document.getElementById("sms-title");
+        if (smsTitleEl) smsTitleEl.textContent = isSecCode ? "请输入设备安全码" : "请输入短信验证码";
+        smsInput.placeholder = isSecCode ? "请输入 10 位设备安全码" : "请输入短信验证码";
+        const smsMsgEl = document.getElementById("sms-msg");
+        smsMsgEl.textContent = sMsg;
+        const isSmsWarn = /错误|有误|不正确|位数|未通过|重新输入/.test(sMsg);
+        smsMsgEl.className = isSmsWarn ? "action-prompt status-msg-warn" : "action-prompt";
         syncCountdown("sms-countdown", "请在", data.remaining_sec);
         showOnlyView("sms");
         if (enteredNewState) smsInput.focus();

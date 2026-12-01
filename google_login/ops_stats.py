@@ -104,6 +104,31 @@ def _load_events(raw_json: str) -> List[Dict[str, str]]:
         return []
 
 
+_TEST_AUDIT_KEY_MARKERS = (
+    "key=GV-TEST-",
+    "key=GV-BAN-",
+    "key=GV-CRASH-",
+    "key=GV-REV-",
+    "key=GV-WEB-",
+    "key=GV-WS-",
+    "key=GV-SEC-",
+    "key=GV-TO-",
+    "key=K-",
+)
+_TEST_AUDIT_IP_MARKERS = ("ip=testclient", "ip=127.0.0.1", "ip=127.0.0.2", "ip=-")
+
+
+def _is_test_audit_line(line: str) -> bool:
+    stripped = line.rstrip()
+    if any(marker in stripped for marker in _TEST_AUDIT_IP_MARKERS):
+        return True
+    if stripped.endswith("ip=") or "| ip= |" in stripped:
+        return True
+    if any(kmarker in stripped for kmarker in _TEST_AUDIT_KEY_MARKERS):
+        return True
+    return False
+
+
 def _scan_audit_log_security(audit_log_path: Path, today_prefix: str) -> Dict[str, Any]:
     result: Dict[str, Any] = {
         "log_exists": audit_log_path.is_file(),
@@ -117,32 +142,40 @@ def _scan_audit_log_security(audit_log_path: Path, today_prefix: str) -> Dict[st
     if not audit_log_path.is_file():
         return result
 
+    lines = audit_log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    test_crash_seconds = {
+        line[:19]
+        for line in lines
+        if ("key=GV-CRASH-" in line or "key=GV-TEST-" in line or "ip=testclient" in line) and len(line) >= 19
+    }
+
     ip_counter: Counter[str] = Counter()
-    with audit_log_path.open("r", encoding="utf-8", errors="replace") as f:
-        for line in f:
-            if "ip=testclient" in line:
+    for line in lines:
+        if _is_test_audit_line(line):
+            continue
+        is_today = line.startswith(today_prefix)
+        if "[Audit/自愈]" in line:
+            if line[:19] in test_crash_seconds:
                 continue
-            is_today = line.startswith(today_prefix)
-            if "[Audit/自愈]" in line:
-                result["total_crash_recoveries"] += 1
-                continue
-            if "[Audit/拒绝]" not in line:
-                continue
-            if "无效密钥尝试" in line:
-                result["total_invalid_key_hits"] += 1
-                if is_today:
-                    result["today_invalid_key_hits"] += 1
-                for part in line.split("|"):
-                    s = part.strip()
-                    if s.startswith("ip="):
-                        ip_val = s[3:].strip()
-                        if ip_val and ip_val != "-":
-                            ip_counter[ip_val] += 1
-                        break
-            elif "跨账号使用密钥" in line:
-                result["total_cross_account_hits"] += 1
-                if is_today:
-                    result["today_cross_account_hits"] += 1
+            result["total_crash_recoveries"] += 1
+            continue
+        if "[Audit/拒绝]" not in line:
+            continue
+        if "无效密钥尝试" in line:
+            result["total_invalid_key_hits"] += 1
+            if is_today:
+                result["today_invalid_key_hits"] += 1
+            for part in line.split("|"):
+                s = part.strip()
+                if s.startswith("ip="):
+                    ip_val = s[3:].strip()
+                    if ip_val and ip_val != "-":
+                        ip_counter[ip_val] += 1
+                    break
+        elif "跨账号使用密钥" in line:
+            result["total_cross_account_hits"] += 1
+            if is_today:
+                result["today_cross_account_hits"] += 1
 
     result["top_invalid_ips"] = [
         {"ip": ip, "hits": cnt} for ip, cnt in ip_counter.most_common(5)

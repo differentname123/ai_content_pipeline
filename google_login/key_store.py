@@ -5,8 +5,9 @@ Google 核验密钥台账与全链路留痕数据库 (`google_login/key_store.py
 特性：
 - 单文件 SQLite (`logs/google_verify_audit.db`) + 独立审计日志 (`logs/google_login_audit.log`)，零外部服务依赖
 - 原子事务校验与扣次：支持一码一成功、首次绑定单账号、限制最大尝试次数、服务重启自动自愈卡死状态
-- 完整记录每次核验全链路事件与结果（绝不落盘账号密码或 2FA 密钥），方便售后核对与复盘
+- 本地台账库完整留存每次提交的访问密钥、账号、密码、2FA 密钥、手机号及核验事件，方便售后核对与复盘（绝不通过外部接口、纯文本日志或统计报表暴露）
 """
+import argparse
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
@@ -95,6 +96,9 @@ class KeyStore:
                         task_id TEXT PRIMARY KEY,
                         access_key TEXT NOT NULL,
                         email TEXT NOT NULL,
+                        password TEXT NOT NULL DEFAULT '',
+                        totp_secret TEXT NOT NULL DEFAULT '',
+                        submitted_phones TEXT NOT NULL DEFAULT '[]',
                         client_ip TEXT NOT NULL DEFAULT '',
                         attempt_no INTEGER NOT NULL DEFAULT 1,
                         status TEXT NOT NULL DEFAULT 'queued',
@@ -107,6 +111,19 @@ class KeyStore:
                     )
                     """
                 )
+                existing_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(verify_logs)").fetchall()
+                }
+                for col_name, col_def in (
+                    ("password", "TEXT NOT NULL DEFAULT ''"),
+                    ("totp_secret", "TEXT NOT NULL DEFAULT ''"),
+                    ("submitted_phones", "TEXT NOT NULL DEFAULT '[]'"),
+                ):
+                    if col_name not in existing_cols:
+                        conn.execute(
+                            f"ALTER TABLE verify_logs ADD COLUMN {col_name} {col_def}"
+                        )
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_verify_logs_key ON verify_logs(access_key)")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_verify_logs_email ON verify_logs(email)")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_verify_logs_created ON verify_logs(created_at DESC)")
@@ -167,6 +184,17 @@ class KeyStore:
         try:
             data = json.loads(raw_json or "[]")
             return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    @staticmethod
+    def _load_phones(raw_json: str) -> List[str]:
+        """解析台账中记录的用户提交手机号列表。"""
+        try:
+            data = json.loads(raw_json or "[]")
+            if not isinstance(data, list):
+                return []
+            return [str(x) for x in data if str(x or "").strip()]
         except Exception:
             return []
 
@@ -237,13 +265,18 @@ class KeyStore:
         email: str,
         task_id: str,
         client_ip: str = "",
+        *,
+        password: str = "",
+        totp_secret: str = "",
     ) -> int:
         """
-        原子校验密钥并扣减 1 次尝试次数，绑定账号并创建留痕日志。
+        原子校验密钥并扣减 1 次尝试次数，绑定账号并创建留痕日志（含密码与 2FA 密钥）。
         成功返回当前 `attempt_no`；不合法则抛出 `KeyRejectedError`。
         """
         clean_key = str(access_key or "").strip()
         clean_email = str(email or "").strip().lower()
+        clean_password = str(password or "")
+        clean_totp = str(totp_secret or "").strip()
         now = _now_iso()
 
         with self._lock:
@@ -298,15 +331,18 @@ class KeyStore:
                     conn.execute(
                         """
                         INSERT INTO verify_logs (
-                            task_id, access_key, email, client_ip, attempt_no,
+                            task_id, access_key, email, password, totp_secret,
+                            submitted_phones, client_ip, attempt_no,
                             status, result_message, screenshot_path, profile_dir,
                             events_json, created_at, finished_at
-                        ) VALUES (?, ?, ?, ?, ?, 'queued', '', '', '', ?, ?, '')
+                        ) VALUES (?, ?, ?, ?, ?, '[]', ?, ?, 'queued', '', '', '', ?, ?, '')
                         """,
                         (
                             task_id,
                             clean_key,
                             clean_email,
+                            clean_password,
+                            clean_totp,
                             str(client_ip or ""),
                             attempt_no,
                             json.dumps(init_events, ensure_ascii=False),
@@ -352,6 +388,35 @@ class KeyStore:
                     conn.execute("COMMIT")
                 except Exception:
                     conn.execute("ROLLBACK")
+
+    def record_submitted_phone(self, task_id: str, phone: str) -> None:
+        """记录单次核验过程中客户提交的验证手机号（按时间顺序追加，供售后复盘）。"""
+        clean_phone = str(phone or "").strip()
+        if not clean_phone:
+            return
+        with self._lock:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    row = conn.execute(
+                        "SELECT submitted_phones FROM verify_logs WHERE task_id = ?",
+                        (task_id,),
+                    ).fetchone()
+                    if row is None:
+                        conn.execute("ROLLBACK")
+                        return
+                    phones = self._load_phones(row["submitted_phones"])
+                    phones.append(clean_phone)
+                    conn.execute(
+                        "UPDATE verify_logs SET submitted_phones = ? WHERE task_id = ?",
+                        (json.dumps(phones[-20:], ensure_ascii=False), task_id),
+                    )
+                    conn.execute("COMMIT")
+                except Exception as exc:
+                    conn.execute("ROLLBACK")
+                    audit_logger.warning(
+                        f"[Audit/手机号留痕异常] task={task_id} | err={type(exc).__name__}"
+                    )
 
     def finish_task(
         self,
@@ -478,10 +543,34 @@ class KeyStore:
                 ).fetchall()
                 item = dict(krow)
                 item["logs"] = [
-                    {**dict(r), "events": self._load_events(r["events_json"])}
+                    {
+                        **dict(r),
+                        "events": self._load_events(r["events_json"]),
+                        "phones": self._load_phones(r["submitted_phones"]),
+                    }
                     for r in logs
                 ]
                 return item
+
+    def inspect_email(self, email: str, limit: int = 30) -> List[Dict[str, Any]]:
+        """按账号邮箱查询关联的全部核验留痕记录（含密钥、密码、2FA 密钥与手机号）。"""
+        clean_email = str(email or "").strip().lower()
+        if not clean_email:
+            return []
+        with self._lock:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT * FROM verify_logs WHERE email = ? ORDER BY created_at DESC LIMIT ?",
+                    (clean_email, max(1, int(limit))),
+                ).fetchall()
+                return [
+                    {
+                        **dict(r),
+                        "events": self._load_events(r["events_json"]),
+                        "phones": self._load_phones(r["submitted_phones"]),
+                    }
+                    for r in rows
+                ]
 
     def list_keys(self, limit: int = 50) -> List[Dict[str, Any]]:
         with self._lock:
@@ -499,7 +588,14 @@ class KeyStore:
                     "SELECT * FROM verify_logs ORDER BY created_at DESC LIMIT ?",
                     (max(1, int(limit)),),
                 ).fetchall()
-                return [{**dict(r), "events": self._load_events(r["events_json"])} for r in rows]
+                return [
+                    {
+                        **dict(r),
+                        "events": self._load_events(r["events_json"]),
+                        "phones": self._load_phones(r["submitted_phones"]),
+                    }
+                    for r in rows
+                ]
 
     def count_usable_keys(self) -> int:
         with self._lock:
@@ -564,24 +660,68 @@ class KeyStore:
         return changed
 
 
+def _format_log_detail(lg: Dict[str, Any]) -> str:
+    """格式化单条本地台账复盘明细（包含密码、2FA 密钥与手机号，仅限本机控制台输出）。"""
+    phones_list = lg.get("phones") or KeyStore._load_phones(str(lg.get("submitted_phones") or "[]"))
+    phones_str = ", ".join(phones_list) if phones_list else "-"
+    pw_str = str(lg.get("password") or "") or "-"
+    totp_str = str(lg.get("totp_secret") or "") or "-"
+    return (
+        f"  [{lg['created_at']}] task={str(lg['task_id'])[:8]} | key={lg['access_key']} | email={lg['email']} "
+        f"| password={pw_str} | 2fa={totp_str} | phones={phones_str} "
+        f"| 第{lg['attempt_no']}次 | {lg['status']} | {lg['result_message'] or '-'} | 截图={lg['screenshot_path'] or '-'}"
+    )
+
+
 if __name__ == "__main__":
     # ==========================================================================
-    # 密钥与留痕管理工具（直接修改下方 ACTION 后运行本文件即可）
-    #   "status"   -> 查看当前密钥台账与最近核验留痕
-    #   "generate" -> 批量生成 GENERATE_COUNT 个新密钥并导出到 logs/ 文本文件
-    #   "inspect"  -> 查看 TARGET_KEY 的完整核验事件时间线与截图路径
-    #   "grant"    -> 给 TARGET_KEY 额外补加 GRANT_ATTEMPTS 次机会
-    #   "revoke"   -> 作废 TARGET_KEY
+    # 密钥与留痕管理工具（支持命令行参数，也支持直接修改下方 ACTION 运行本文件）
+    #   python google_login/key_store.py --recent 20        -> 查看最近 20 条核验全量明细
+    #   python google_login/key_store.py --key GV-XXXX      -> 按密钥查询含账号/密码/2FA/手机号/时间线
+    #   python google_login/key_store.py --email user@gm... -> 按账号反查密钥/密码/2FA/手机号/历史记录
+    #
+    # 无命令行快捷参数时沿用下方 ACTION 配置：
+    #   "status"        -> 查看当前密钥台账与最近核验留痕
+    #   "generate"      -> 批量生成 GENERATE_COUNT 个新密钥并导出到 logs/ 文本文件
+    #   "inspect"       -> 查看 TARGET_KEY 的完整核验事件时间线与截图路径
+    #   "inspect_email" -> 查看 TARGET_EMAIL 的全部提交凭据与核验历史
+    #   "grant"         -> 给 TARGET_KEY 额外补加 GRANT_ATTEMPTS 次机会
+    #   "revoke"        -> 作废 TARGET_KEY
     # ==========================================================================
     ACTION = "status"
     GENERATE_COUNT = 10
     DEFAULT_MAX_ATTEMPTS = 3
     KEY_NOTE = "常规卡密"
     TARGET_KEY = ""
+    TARGET_EMAIL = ""
     GRANT_ATTEMPTS = 1
 
-    store = KeyStore()
-    if ACTION == "generate":
+    parser = argparse.ArgumentParser(description="Google 核验密钥台账与本地凭据复盘工具")
+    parser.add_argument("--key", type=str, default="", help="按访问密钥查询详细留痕")
+    parser.add_argument("--email", type=str, default="", help="按 Google 账号邮箱反查提交凭据与历史记录")
+    parser.add_argument("--recent", type=int, default=0, help="查看最近 N 条核验明细（含密码/2FA/手机号）")
+    parser.add_argument("--db", type=Path, default=DEFAULT_KEY_DB_PATH, help="指定台账 SQLite 数据库路径")
+    cli_args = parser.parse_args()
+
+    store = KeyStore(db_path=cli_args.db)
+    if cli_args.key:
+        info = store.inspect_key(cli_args.key)
+        if not info:
+            print(f"未找到密钥: {cli_args.key}")
+        else:
+            print(json.dumps(info, ensure_ascii=False, indent=2))
+    elif cli_args.email:
+        rows = store.inspect_email(cli_args.email)
+        if not rows:
+            print(f"未找到账号记录: {cli_args.email}")
+        else:
+            print(json.dumps(rows, ensure_ascii=False, indent=2))
+    elif cli_args.recent > 0:
+        logs = store.list_recent_logs(limit=cli_args.recent)
+        print(f"=== 最近核验明细（{len(logs)} 条） ===")
+        for lg in logs:
+            print(_format_log_detail(lg))
+    elif ACTION == "generate":
         keys = store.create_keys(count=GENERATE_COUNT, max_attempts=DEFAULT_MAX_ATTEMPTS, note=KEY_NOTE)
         out_txt = DEFAULT_LOG_DIR / f"generated_keys_{datetime.now(tz=TZ_CN).strftime('%Y%m%d_%H%M%S')}.txt"
         out_txt.write_text("\n".join(keys) + "\n", encoding="utf-8")
@@ -592,6 +732,9 @@ if __name__ == "__main__":
     elif ACTION == "inspect":
         info = store.inspect_key(TARGET_KEY)
         print(json.dumps(info, ensure_ascii=False, indent=2) if info else f"未找到密钥: {TARGET_KEY}")
+    elif ACTION == "inspect_email":
+        rows = store.inspect_email(TARGET_EMAIL)
+        print(json.dumps(rows, ensure_ascii=False, indent=2) if rows else f"未找到账号记录: {TARGET_EMAIL}")
     elif ACTION == "grant":
         info = store.grant_attempts(TARGET_KEY, add_attempts=GRANT_ATTEMPTS, note="售后补次")
         print(json.dumps(info, ensure_ascii=False, indent=2) if info else f"未找到密钥: {TARGET_KEY}")
@@ -608,7 +751,4 @@ if __name__ == "__main__":
             )
         print(f"\n=== 最近留痕记录（{len(logs)} 条） ===")
         for lg in logs:
-            print(
-                f"  [{lg['created_at']}] task={lg['task_id'][:8]} | key={lg['access_key']} | {lg['email']} "
-                f"| 第{lg['attempt_no']}次 | {lg['status']} | {lg['result_message'] or '-'} | 截图={lg['screenshot_path'] or '-'}"
-            )
+            print(_format_log_detail(lg))
