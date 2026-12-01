@@ -2490,5 +2490,173 @@ class TestProductionRegressions(unittest.TestCase):
             self.assertTrue(Path(res.screenshot_path).is_file())
 
 
+class TestProxyManager(unittest.TestCase):
+    def test_load_and_select_profile_proxies_filters_info_and_dedups(self):
+        import yaml
+        from google_login.proxy_manager import load_profile_proxies, select_profile_proxies
+
+        sample = {
+            "proxies": [
+                {"name": "剩余流量：202.79 GB", "type": "trojan", "server": "1.1.1.1", "port": 443},
+                {"name": "套餐到期：长期有效", "type": "trojan", "server": "1.1.1.1", "port": 443},
+                {"name": "🇭🇰【亚洲】香港03丨专线【3x】", "type": "trojan", "server": "hk3.example", "port": 55035},
+                {"name": "🇭🇰【亚洲】香港04丨专线【3x】", "type": "trojan", "server": "hk4.example", "port": 55035},
+                {"name": "🇹🇼【亚洲】台湾03丨专线【3x】", "type": "trojan", "server": "tw3.example", "port": 54212},
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "sub.yml"
+            p.write_text(yaml.safe_dump(sample, allow_unicode=True), encoding="utf-8")
+
+            loaded = load_profile_proxies(p)
+            self.assertEqual(len(loaded), 3)
+            self.assertFalse(any("剩余流量" in x["name"] or "套餐到期" in x["name"] for x in loaded))
+
+            # 主用关键词 + 备用重复命中自动去重，保持首选顺序
+            picked = select_profile_proxies(loaded, "香港04", ["香港04", "香港03", "不存在节点"])
+            self.assertEqual(
+                [x["name"] for x in picked],
+                ["🇭🇰【亚洲】香港04丨专线【3x】", "🇭🇰【亚洲】香港03丨专线【3x】"],
+            )
+
+            # 无任何匹配时 Fail-Closed 抛出 ValueError
+            with self.assertRaises(ValueError):
+                select_profile_proxies(loaded, "不存在节点", [])
+
+    def test_build_runtime_clash_config_isolates_loopback_dns_and_fallback(self):
+        from google_login.proxy_manager import build_runtime_clash_config
+
+        multi_cfg = build_runtime_clash_config(
+            [
+                {"name": "HK04", "type": "trojan", "server": "s1", "port": 443},
+                {"name": "HK03", "type": "trojan", "server": "s2", "port": 443},
+            ],
+            listen_port=17890,
+            interface_name="以太网",
+        )
+        self.assertEqual(multi_cfg["mixed-port"], 17890)
+        self.assertEqual(multi_cfg["bind-address"], "127.0.0.1")
+        self.assertIs(multi_cfg["allow-lan"], False)
+        self.assertEqual(multi_cfg["interface-name"], "以太网")
+        self.assertNotIn("external-controller", multi_cfg)
+        self.assertTrue(multi_cfg["dns"]["enable"])
+        self.assertNotIn("enhanced-mode", multi_cfg["dns"])
+        self.assertEqual(multi_cfg["proxy-groups"][0]["type"], "fallback")
+        self.assertEqual(multi_cfg["proxy-groups"][0]["interval"], 30)
+        self.assertIs(multi_cfg["proxy-groups"][0]["lazy"], False)
+        self.assertEqual(multi_cfg["proxy-groups"][0]["proxies"], ["HK04", "HK03"])
+
+        single_cfg = build_runtime_clash_config(
+            [{"name": "HK04", "type": "trojan", "server": "s1", "port": 443}],
+            listen_port=17890,
+        )
+        self.assertEqual(single_cfg["proxy-groups"][0]["type"], "select")
+        self.assertNotIn("interface-name", single_cfg)
+
+    def test_virtual_nic_filter_and_supervisor_lifecycle(self):
+        import socket
+        import sys
+        import types
+        import yaml
+        from google_login.proxy_manager import (
+            DedicatedProxySupervisor,
+            _is_virtual_nic,
+            detect_physical_interface,
+        )
+
+        self.assertTrue(_is_virtual_nic("Clash", "Clash Tunnel"))
+        self.assertTrue(_is_virtual_nic("vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter"))
+        self.assertTrue(_is_virtual_nic("Loopback Pseudo-Interface 1", ""))
+        self.assertFalse(_is_virtual_nic("以太网", "Intel(R) Ethernet Controller"))
+        if sys.platform == "win32":
+            self.assertNotIn("\ufffd", detect_physical_interface())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            clash_exe = tmp_dir / "clash-win64.exe"
+            clash_exe.write_text("dummy", encoding="utf-8")
+            mmdb = tmp_dir / "Country.mmdb"
+            mmdb.write_bytes(b"MMDB")
+            profile = tmp_dir / "profile.yml"
+            profile.write_text(
+                yaml.safe_dump(
+                    {
+                        "proxies": [
+                            {"name": "🇭🇰 香港04", "type": "trojan", "server": "a.com", "port": 443},
+                            {"name": "🇭🇰 香港03", "type": "trojan", "server": "b.com", "port": 443},
+                        ]
+                    },
+                    allow_unicode=True,
+                ),
+                encoding="utf-8",
+            )
+            work_dir = tmp_dir / "proxy_work"
+
+            run_calls = []
+            spawned = []
+
+            def fake_run(cmd, **_kwargs):
+                run_calls.append(cmd)
+                return types.SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+            class _FakeProc:
+                def __init__(self):
+                    self.rc = None
+
+                def poll(self):
+                    return self.rc
+
+                def wait(self, timeout=None):
+                    if self.rc is None:
+                        time.sleep(0.05)
+                        self.rc = 0
+                    return self.rc
+
+                def terminate(self):
+                    self.rc = 0
+
+                def kill(self):
+                    self.rc = -9
+
+            def fake_popen(cmd, **_kwargs):
+                p = _FakeProc()
+                spawned.append(cmd)
+                return p
+
+            # 占用一个本地端口触发就绪检测通过（无需真启动 clash）
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            port = srv.getsockname()[1]
+            try:
+                sup = DedicatedProxySupervisor(
+                    clash_exe=clash_exe,
+                    profile_path=profile,
+                    primary_node="香港04",
+                    fallback_nodes=["香港03"],
+                    listen_port=port,
+                    interface_name="auto",
+                    work_dir=work_dir,
+                    mmdb_source=mmdb,
+                    restart_delay_sec=0.2,
+                    popen_fn=fake_popen,
+                    run_fn=fake_run,
+                    interface_detector=lambda: "以太网",
+                )
+                self.assertTrue(sup.start(wait_ready_sec=2.0))
+                self.assertEqual(sup.proxy_url, f"http://127.0.0.1:{port}")
+                self.assertEqual(sup.selected_node_names, ["🇭🇰 香港04", "🇭🇰 香港03"])
+                self.assertEqual(sup.resolved_interface, "以太网")
+                self.assertTrue((work_dir / "Country.mmdb").is_file())
+                self.assertTrue((work_dir / "runtime_config.yaml").is_file())
+                self.assertEqual(len(run_calls), 1)
+                self.assertIn("-t", run_calls[0])
+                self.assertGreaterEqual(len(spawned), 1)
+                sup.stop()
+                self.assertIsNone(sup._proc)
+            finally:
+                srv.close()
+
+
 if __name__ == "__main__":
     unittest.main()

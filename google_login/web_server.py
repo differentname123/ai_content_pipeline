@@ -36,6 +36,12 @@ from pydantic import BaseModel
 import uvicorn
 
 from google_login.key_store import KeyRejectedError, KeyStore
+from google_login.proxy_manager import (
+    DEFAULT_CLASH_EXE,
+    DEFAULT_PROXY_PORT,
+    DEFAULT_PROXY_PROFILE,
+    DedicatedProxySupervisor,
+)
 from google_login.login import (
     DEFAULT_MAX_TASK_DURATION_SEC,
     DEFAULT_PROFILE_BASE_DIR,
@@ -74,6 +80,23 @@ TUNNEL_DIR = Path(__file__).resolve().parent / "tunnel"
 FRPC_EXE_PATH = TUNNEL_DIR / ("frpc.exe" if sys.platform == "win32" else "frpc")
 FRPC_CONFIG_PATH = TUNNEL_DIR / "frpc.toml"
 PUBLIC_VERIFY_URL = "https://ai.easyeverything.cn"
+
+# 核验专用独立代理配置（与本机日常 Clash 7890 完全隔离，避免影响海外 AI 使用）
+DEDICATED_PROXY_ENABLED = True
+DEDICATED_PROXY_PORT = DEFAULT_PROXY_PORT
+DEDICATED_PROXY_CLASH_EXE = DEFAULT_CLASH_EXE
+DEDICATED_PROXY_PROFILE = DEFAULT_PROXY_PROFILE
+# 首选主节点与备用节点（支持完整名或简短关键词；以下为 2026-12-01 实测可用优先排序）
+# 如香港节点全部波动，也可改为其他地区可用节点如 "台湾03"、"台湾04"、"韩国02"
+DEDICATED_PROXY_NODE = "香港04"
+DEDICATED_PROXY_FALLBACK_NODES = [
+    "香港03",
+    "香港05",
+    "香港06",
+    "香港家宽01",
+    "香港家宽02",
+]
+DEDICATED_PROXY_INTERFACE = "auto"  # "auto"=自动走物理网卡绕开本机 Clash TUN；可手填如 "以太网"
 
 STATIC_INDEX_PATH = Path(__file__).resolve().parent / "static" / "index.html"
 
@@ -1032,6 +1055,41 @@ if __name__ == "__main__":
     for lan_ip in get_lan_ipv4_addresses():
         print(f"手机/局域网访问地址: http://{lan_ip}:{PORT}")
 
+    proxy_supervisor: Optional[DedicatedProxySupervisor] = None
+    run_app = app
+    if PROXY is None and DEDICATED_PROXY_ENABLED:
+        proxy_supervisor = DedicatedProxySupervisor(
+            clash_exe=DEDICATED_PROXY_CLASH_EXE,
+            profile_path=DEDICATED_PROXY_PROFILE,
+            primary_node=DEDICATED_PROXY_NODE,
+            fallback_nodes=DEDICATED_PROXY_FALLBACK_NODES,
+            listen_port=DEDICATED_PROXY_PORT,
+            interface_name=DEDICATED_PROXY_INTERFACE,
+        )
+        try:
+            proxy_supervisor.start(wait_ready_sec=10.0)
+        except Exception as exc:
+            print(f"[Proxy/严重错误] 独立核验代理启动失败（已拒绝回退走本机日常 7890 代理）: {exc}")
+            raise SystemExit(1)
+        atexit.register(proxy_supervisor.stop)
+        nodes = proxy_supervisor.selected_node_names
+        primary_hit = nodes[0] if nodes else "-"
+        fallback_hits = " -> ".join(nodes[1:]) if len(nodes) > 1 else "无"
+        print(
+            f"[Proxy] 独立核验代理已就绪: {proxy_supervisor.proxy_url} "
+            f"| 出口网卡={proxy_supervisor.resolved_interface or '默认'}"
+        )
+        print(f"[Proxy] 主用节点: {primary_hit} | 备用容灾: {fallback_hits}")
+        ok, ms, probe_err = proxy_supervisor.probe_connectivity(timeout_sec=6.0)
+        if ok:
+            print(f"[Proxy] 节点连通性自检通过 (Google 响应 {ms}ms)")
+        else:
+            print(f"[Proxy/警告] 启动自检暂未连通 ({probe_err})，将依赖备用组自动切换或请检查节点状态")
+        run_app = create_app(LoginTaskManager(proxy=proxy_supervisor.proxy_url))
+    elif PROXY is not None:
+        run_app = create_app(LoginTaskManager(proxy=PROXY))
+        print(f"[Proxy] 使用手动指定代理: {PROXY or '直连'}")
+
     tunnel = TunnelSupervisor()
     if AUTO_START_TUNNEL and tunnel.start():
         print(f"已随服务自动拉起内网穿透 -> 公网地址: {PUBLIC_VERIFY_URL}")
@@ -1040,6 +1098,8 @@ if __name__ == "__main__":
         print(f"[提示] 未检测到内网穿透文件 ({FRPC_EXE_PATH} / {FRPC_CONFIG_PATH})，当前仅本机/局域网可访问")
 
     try:
-        uvicorn.run(app, host=HOST, port=PORT, workers=1)
+        uvicorn.run(run_app, host=HOST, port=PORT, workers=1)
     finally:
         tunnel.stop()
+        if proxy_supervisor is not None:
+            proxy_supervisor.stop()
