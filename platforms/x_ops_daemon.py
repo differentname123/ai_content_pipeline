@@ -38,7 +38,6 @@ from platforms.x_browser import (
 )
 from platforms.x_playwright import (
     _wait_x_home_ready,
-    browse_x_home_on_page,
     follow_on_x_page,
     open_browser_for_manual_use,
     pin_on_x_page,
@@ -66,25 +65,22 @@ RUN_MODE: str = "daemon"
 USE_PROXY: bool = True
 
 # 3. 当前操作的 X 账号配置（当前严格默认小号/测试号 x_myself，严禁在风控未解除前启用大号）
-# 账号养成阶段预设：'standard'（常规成熟号配额）| 'warmup'（<14 天新建 0 粉测试新号低频养号安全配额）
-ACCOUNT_STAGE: str = "standard"
-DEFAULT_ACCOUNT: Dict[str, Any] = {
-    "name": "x_myself",
-    "user_data_dir": resolve_session_dir("x_xiaohao_browser_session_dir", "x_myself"),
-    "screen_name": str(get_config("x_myself_screen_name", "peterzhu1003") or "peterzhu1003")
-    .strip()
-    .lstrip("@"),
-    "stage": ACCOUNT_STAGE,
-}
-# 【测试新号 x_hafi 纯自动养号模板】验证新号 @have_fun_Zzz 纯自动养号时，请注释掉上方 DEFAULT_ACCOUNT，取消下面这段注释：
-# DEFAULT_ACCOUNT = {
-#     "name": "x_hafi",
-#     "user_data_dir": resolve_session_dir("x_hafi_browser_session_dir", "x_hafi"),
-#     "screen_name": str(get_config("x_hafi_screen_name", "have_fun_Zzz") or "have_fun_Zzz")
+# DEFAULT_ACCOUNT: Dict[str, Any] = {
+#     "name": "x_myself",
+#     "user_data_dir": resolve_session_dir("x_xiaohao_browser_session_dir", "x_myself"),
+#     "screen_name": str(get_config("x_myself_screen_name", "peterzhu1003") or "peterzhu1003")
 #     .strip()
 #     .lstrip("@"),
-#     "stage": "warmup",
 # }
+# 【测试新号 x_hafi 纯自动养号模板】验证新号 @have_fun_Zzz 纯自动养号时，请注释掉上方 DEFAULT_ACCOUNT，取消下面这段注释：
+DEFAULT_ACCOUNT = {
+    "name": "x_hafi",
+    "user_data_dir": resolve_session_dir("x_hafi_browser_session_dir", "x_hafi"),
+    "screen_name": str(get_config("x_hafi_screen_name", "have_fun_Zzz") or "have_fun_Zzz")
+    .strip()
+    .lstrip("@"),
+    "stage": "warmup",
+}
 # 【日后切换大号模板】等大号风控完全解除、且普通浏览器已退出大号登录后，再把上面注释掉、打开下面这段并修改 screen_name：
 # DEFAULT_ACCOUNT = {
 #     "name": "x_dahao",
@@ -111,20 +107,6 @@ REPLY_PARENT_MAX_AGE_HOURS: int = 24
 MAX_FOLLOWS_PER_DAY: int = 3
 MIN_FOLLOW_INTERVAL_SECONDS: int = 900
 MAX_PINS_PER_DAY: int = 1
-
-# 6b. 新号自动养号安全预设（当账号 stage == 'warmup' 时覆写上述默认配额，适配 <14 天且共享机房出口 IP 的测试新号）
-# 【保留过滤原因说明】0粉新号在共享机房IP下容错极低：日主帖<=2且间隔>=4h、日回复<=2且1h<=1、日关注<=1且间隔>=1h，防触发Spam/Coordinated群控核验
-WARMUP_SAFE_LIMITS: Dict[str, int] = {
-    "max_posts_per_day": 2,
-    "min_post_interval_seconds": 14400,
-    "max_replies_per_day": 2,
-    "max_replies_per_hour": 1,
-    "max_replies_per_post": 1,
-    "reply_parent_max_age_hours": 24,
-    "max_follows_per_day": 1,
-    "min_follow_interval_seconds": 3600,
-    "max_pins_per_day": 1,
-}
 
 # 7. 守护轮询、写动作间距、内存回收与熔断（查队列秒数 / 同批次相邻写动作随机停顿秒数 / 空闲重启小时 / 冻结秒数）
 POLL_LOOP_SECONDS: int = 15
@@ -580,35 +562,11 @@ def _handle_sniff_notifications(ctx: DaemonContext, item: Dict[str, Any]) -> Dic
     return {"status": "done", "result": sniffed}
 
 
-def _handle_browse(ctx: DaemonContext, item: Dict[str, Any]) -> Dict[str, Any]:
-    """Read-only Home timeline browsing action for passive new-account warmup."""
-    acc_name = ctx.account["name"]
-    payload = item.get("payload") or {}
-    browsed = browse_x_home_on_page(
-        ctx.page,
-        scroll_rounds=safe_int(payload.get("scroll_rounds"), 4),
-        open_posts=safe_int(payload.get("open_posts"), 1),
-        min_pause_ms=safe_int(payload.get("min_pause_ms"), 2500),
-        max_pause_ms=safe_int(payload.get("max_pause_ms"), 5500),
-        account_name=acc_name,
-        breaker=ctx.breaker,
-    )
-    if ctx.session is not None:
-        cur_url = str(getattr(ctx.page, "url", "") or "").lower().rstrip("/")
-        if not cur_url.endswith("/home"):
-            try:
-                ctx.session.goto_home(wait_ms=900)
-            except Exception:
-                pass
-    return {"status": "done", "result": browsed}
-
-
 register_action_handler("post", _handle_post)
 register_action_handler("reply", _handle_reply)
 register_action_handler("follow", _handle_follow)
 register_action_handler("pin", _handle_pin)
 register_action_handler("sniff_notifications", _handle_sniff_notifications)
-register_action_handler("browse", _handle_browse)
 
 
 class XOpsDaemon:
@@ -632,13 +590,7 @@ class XOpsDaemon:
         self.breaker = breaker or XAccountCircuitBreaker(db, default_freeze_seconds=FREEZE_ON_CHALLENGE_SECONDS)
         self.stop_event = stop_event
         self.sleep_fn = sleep_fn
-        default_stage = ACCOUNT_STAGE if account is None else "standard"
-        stage = str(self.account.get("stage") or default_stage or "standard").strip().lower()
-        if stage not in ("warmup", "standard"):
-            raise ValueError(f"不支持的 X 账号养成阶段 stage={stage!r}，仅支持 'warmup' 或 'standard'")
-        stage_limits = dict(WARMUP_SAFE_LIMITS) if stage == "warmup" else {}
         self.cfg = {
-            "stage": stage,
             "max_posts_per_day": MAX_POSTS_PER_DAY,
             "min_post_interval_seconds": MIN_POST_INTERVAL_SECONDS,
             "max_replies_per_day": MAX_REPLIES_PER_DAY,
@@ -651,7 +603,6 @@ class XOpsDaemon:
             "inter_write_delay_seconds": INTER_WRITE_DELAY_SECONDS,
             "session_refresh_hours": SESSION_REFRESH_HOURS,
             "poll_loop_seconds": POLL_LOOP_SECONDS,
-            **stage_limits,
             **(cfg or {}),
         }
         self.session = session or XBrowserSession(self.account["user_data_dir"], use_proxy=USE_PROXY)
@@ -948,7 +899,6 @@ class XOpsDaemon:
         pending_cnt = q_col.count_documents({"account_name": acc_name, "status": "pending"})
         return (
             f"=== XOpsDaemon Status ({acc_name} / @{self.account.get('screen_name')}) ===\n"
-            f"Stage       : {self.cfg.get('stage', 'standard')}\n"
             f"Session Dir : {self.account['user_data_dir']}\n"
             f"Circuit     : {'FROZEN ' + str(rem) + 's (' + reason + ')' if frozen else 'OK (not frozen)'}\n"
             f"Quotas      : post_24h={p_day}/{self.cfg['max_posts_per_day']} | reply_1h={r_hr}/{self.cfg['max_replies_per_hour']} "
@@ -1090,21 +1040,5 @@ if __name__ == "__main__":
     # enqueue_x_action(daemon.account["name"], "custom_demo", {"hello": "x_ops"})
     # try:
     #     print(daemon.run_once())
-    # finally:
-    #     daemon._close_session_if_open()
-
-    # ==========================================================================
-    # 示例 8：新号低风控纯只读养号刷推（只滚动主页时间线与短暂驻留，绝不点赞/评论/关注）
-    # ==========================================================================
-    # daemon = XOpsDaemon()
-    # qid_browse = enqueue_x_action(
-    #     daemon.account["name"],
-    #     "browse",
-    #     {"scroll_rounds": 4, "open_posts": 1, "min_pause_ms": 2500, "max_pause_ms": 5500},
-    # )
-    # print("已入队只读养号刷推任务 ID:", qid_browse)
-    # try:
-    #     print(daemon.run_once())
-    #     print(get_x_action(qid_browse))
     # finally:
     #     daemon._close_session_if_open()
