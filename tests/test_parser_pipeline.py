@@ -346,7 +346,17 @@ class TestPlatformAdapters(unittest.TestCase):
         v_one_char, _ = _format_viral_post_content({"post_text": "这个行情真离谱", "selected_images": [], "image_mapping": {}}, "H")
         self.assertEqual(v_one_char, "这个行情真离谱")
         self.assertEqual(BinancePlatform().decorate_analysis("单字母走势", "H"), "单字母走势\n\n#H")
-        self.assertIn("BTC", BinancePlatform().hot_coins(for_publish=True))
+        with patch("parser.platform_adapters.get_hot_coin", return_value=["EVAA", "RIVER"]):
+            pub_coins = BinancePlatform().hot_coins(for_publish=True)
+            for expected in ("EVAA", "RIVER", "SOL", "DOGE", "FIL", "DOT"):
+                self.assertIn(expected, pub_coins)
+            for crowded in ("BTC", "ETH", "BNB", "XRP"):
+                self.assertNotIn(crowded, pub_coins)
+            # 上游采集列表保持中立，仍保留主流大币
+            self.assertIn("BTC", BinancePlatform().hot_coins(for_publish=False))
+        # 若大币因真实极端异动自然进入实时热榜，发布池仍自动放行（非一刀切封禁）
+        with patch("parser.platform_adapters.get_hot_coin", return_value=["BTC", "EVAA"]):
+            self.assertIn("BTC", BinancePlatform().hot_coins(for_publish=True))
 
     def test_stage1_upstream_guardrails_and_health_circuit_breaker(self):
         with tempfile.TemporaryDirectory() as tmp:

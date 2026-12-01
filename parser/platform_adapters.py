@@ -55,7 +55,11 @@ _DESC_UI_RULES: Tuple[Tuple[str, Tuple[str, ...], Optional[re.Pattern]], ...] = 
     ("mexc", (), re.compile(r"(?<![a-z0-9])mexc(?![a-z0-9])")),
     ("gate.io", (), re.compile(r"(?<![a-z0-9])gate\.io(?![a-z0-9])")),
 )
-BINANCE_CORE_ANALYSIS_COINS = ("BTC", "ETH", "SOL", "BNB", "XRP", "DOGE", "FIL", "DOT")
+# 【保留过滤/保底原因说明】2026-12-02 因果反证（含日期/账号固定效应与外部 685 作者对照）：
+# 常规 BTC/ETH/BNB/XRP 分析在 6h 千帖红海中显著弱于非大盘异动币（-41.7%~-48.9%，1125-2 <100 率 35.7% vs 0%），
+# 故不再作为日常发布保底币强行注入；仅当其因重大异动自然进入 get_hot_coin() 实时热榜前 2 时仍自动放行。
+# 上游采集（hot_coins(for_publish=False)）与娱乐标签匹配（_VIRAL_CORE_COINS）不受影响。
+BINANCE_CORE_ANALYSIS_COINS = ("SOL", "DOGE", "FIL", "DOT")
 _EMPTY_EXCHANGE_UI_VALUES = {"none", "null", "unknown", "n/a", "na", "无", "无交易所", "未知"}
 _EXCHANGE_UI_ALIASES = {
     "binance": "binance",
