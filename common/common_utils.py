@@ -528,12 +528,25 @@ async def _download_media_async(url: str, save_dir: Optional[str] = None, proxy:
     }
 
     try:
+        max_image_bytes = 15 * 1024 * 1024
         chunks = []
+        total_bytes = 0
         async with httpx.AsyncClient(proxy=proxy, verify=False) as client:
             async with client.stream("GET", clean_url, headers=headers, timeout=30.0) as response:
                 response.raise_for_status()
+                # 【保留过滤原因说明】底层流式下载协议层强制拒收 video/* 与 audio/* 响应及 >15MB 超大未压缩单图/动图，防止无后缀视频直链伪装成图片落盘或异常巨图撑爆磁盘。
+                ctype = str(response.headers.get("content-type") or "").lower()
+                if ctype.startswith(("video/", "audio/")):
+                    return None
+                raw_cl = str(response.headers.get("content-length") or "").strip()
+                content_len = int(raw_cl) if raw_cl.isdigit() else 0
+                if content_len > max_image_bytes:
+                    return None
                 async for chunk in response.aiter_bytes():
                     if chunk:
+                        total_bytes += len(chunk)
+                        if total_bytes > max_image_bytes:
+                            return None
                         chunks.append(chunk)
 
         raw_bytes = b"".join(chunks)

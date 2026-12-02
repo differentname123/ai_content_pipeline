@@ -443,7 +443,7 @@ class RssHarvester(BasePlatformHarvester):
 
         failed_feeds: List[Tuple[str, str]] = []
         if run_feeds:
-            with ThreadPoolExecutor(max_workers=min(10, len(run_feeds))) as pool:
+            with ThreadPoolExecutor(max_workers=min(5, len(run_feeds))) as pool:
                 fut_map = {
                     pool.submit(self._fetch_single_feed, fcfg, per_feed_limit): fcfg
                     for fcfg in run_feeds

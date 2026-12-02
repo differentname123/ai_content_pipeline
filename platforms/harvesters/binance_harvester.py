@@ -50,7 +50,6 @@ from typing import Any, Dict, List, Optional
 
 from common.common_utils import PLATFORM_BINANCE, safe_int
 from platforms.binance_api import (
-    clean_binance_replies,
     fetch_binance_feed,
     fetch_binance_future_hot_coins,
     fetch_binance_hot_hashtags,
@@ -275,9 +274,8 @@ class BinanceHarvester(BasePlatformHarvester):
         """原语 4：拉取指定币安帖子底下的前排高赞神评"""
         if not post_id:
             return []
-        raw_replies = fetch_binance_replies(content_id=post_id, sort_by=1, required_count=max_comments) or []
-        cleaned = clean_binance_replies(raw_replies)
-        return self.normalize_comments(cleaned, parent_post_id=str(post_id))
+        replies = fetch_binance_replies(content_id=post_id, sort_by=1, required_count=max_comments) or []
+        return self.normalize_comments(replies, parent_post_id=str(post_id))
 
     def harvest(self, config: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
         self.reset_health_state()

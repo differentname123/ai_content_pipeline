@@ -420,6 +420,13 @@ class BasePlatformHarvester(ABC):
                 if cmts:
                     post["comments"] = cmts
                     attached_posts += 1
+        if len(targets) >= 3 and attached_posts == 0:
+            self.record_health_issue(
+                code="COMMENTS_FETCH_BROKEN",
+                message=f"并发补评尝试 {len(targets)} 条有评热帖但实际拉回 0 帖有效评论，疑似评论接口或清洗链路异常",
+                level="warning",
+                channel="comments",
+            )
         return attached_posts
 
     @staticmethod

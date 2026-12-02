@@ -1015,6 +1015,94 @@ class TestNewsHarvesters(unittest.TestCase):
         self.assertEqual(conc_lane, ["telegram", "hackernews", "binance", "okx"])
         self.assertEqual(ser_lane, ["x", "reddit"])
 
+    def test_binance_comment_fix_alert_and_media_protocol_guards(self):
+        """验证币安评论不被二次清洗清空、>=3帖补评全空必告警，以及下载器协议层拒收视频与>15MB大图。"""
+        import asyncio
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from common import common_utils as cu
+        from platforms.harvesters.base_harvester import BasePlatformHarvester
+        from platforms.harvesters.binance_harvester import BinanceHarvester
+
+        # 1. BinanceHarvester.fetch_post_comments keeps already-cleaned dicts from fetch_binance_replies
+        bh = BinanceHarvester()
+        cleaned_payload = [{
+            "reply_id": 9001,
+            "parent_id": "394265332168491",
+            "create_time": 1765000000000,
+            "author_uid": "u1",
+            "author_name": "TraderJoe",
+            "content": "Bullish setup on BTC!",
+            "likes": 18,
+            "replies": 2,
+            "views": 120,
+            "images": ["https://img.example/reply.png"],
+        }]
+        with patch("platforms.harvesters.binance_harvester.fetch_binance_replies", return_value=cleaned_payload):
+            cmts = bh.fetch_post_comments("394265332168491", max_comments=5)
+        self.assertEqual(len(cmts), 1)
+        self.assertIn("Bullish setup on BTC!", cmts[0]["content"])
+        self.assertIn("[插图: https://img.example/reply.png]", cmts[0]["content"])
+        self.assertEqual(cmts[0]["author_name"], "TraderJoe")
+        self.assertEqual(cmts[0]["likes"], 18)
+
+        # 2. attach_comments_concurrent emits COMMENTS_FETCH_BROKEN when >= 3 commented targets return []
+        class _Dummy(BasePlatformHarvester):
+            SOURCE_NAME = "binance"
+            def fetch_hot_or_recommended(self, count=20, **kwargs):
+                return []
+            def harvest(self, config=None):
+                return []
+
+        d = _Dummy(proxies={})
+        targets = [{"post_id": f"p{i}", "engagement": {"comment_count": 10}, "comments": []} for i in range(3)]
+        with patch.object(d, "fetch_post_comments", return_value=[]):
+            cnt = d.attach_comments_concurrent(targets, top_n_comments=5, max_workers=2)
+        self.assertEqual(cnt, 0)
+        codes = [iss["code"] for iss in d.get_health_summary()["issues"]]
+        self.assertIn("COMMENTS_FETCH_BROKEN", codes)
+
+        # 3. _download_media_async blocks video/* Content-Type and >15MB streams at HTTP layer
+        class _FakeStreamResp:
+            def __init__(self, headers, chunks):
+                self.headers = headers
+                self._chunks = chunks
+            def raise_for_status(self):
+                return None
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+            async def aiter_bytes(self):
+                for c in self._chunks:
+                    yield c
+
+        class _FakeAsyncClient:
+            def __init__(self, resp):
+                self._resp = resp
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+            def stream(self, *args, **kwargs):
+                return self._resp
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vid_resp = _FakeStreamResp({"content-type": "video/mp4"}, [b"fake-video-bytes"])
+            with patch("httpx.AsyncClient", return_value=_FakeAsyncClient(vid_resp)):
+                out_vid = asyncio.run(cu._download_media_async("https://cdn.example/no-ext-video", save_dir=tmpdir, proxy=""))
+            self.assertIsNone(out_vid)
+            self.assertEqual(list(Path(tmpdir).iterdir()), [])
+
+            big_chunk = b"x" * (8 * 1024 * 1024)
+            big_resp = _FakeStreamResp({"content-type": "image/png"}, [big_chunk, big_chunk])
+            with patch("httpx.AsyncClient", return_value=_FakeAsyncClient(big_resp)):
+                out_big = asyncio.run(cu._download_media_async("https://cdn.example/huge.png", save_dir=tmpdir, proxy=""))
+            self.assertIsNone(out_big)
+            self.assertEqual(list(Path(tmpdir).iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()
