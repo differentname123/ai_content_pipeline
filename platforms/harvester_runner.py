@@ -1,20 +1,21 @@
 # -*- coding: utf-8 -*-
 """
-多平台内容拉取总控与每小时常驻入库任务 (`harvester_runner.py`)
+多平台内容统一采集总控与分频定时调度器 (`platforms/harvester_runner.py`)
 
 ================================================================================
-【使用说明（直接在 IDE 中点击运行即可）】
-1. 开关平台：修改下方 `PLATFORM_SWITCHES` 字典（`True` 开启 / `False` 关闭）。
-2. 循环模式：默认直接在 IDE 运行本文件即进入「每 1 小时（3600 秒）自动拉取一轮」的常驻循环；
-   若某次调试只想单次跑一轮就退出，将 `GLOBAL_SCHEDULE_CONFIG["continuous_loop"]` 改为 `False` 即可。
-3. 职责边界（详见根目录 `CORE_MODULE_RULES.md`）：
-   - 免登优先、小号最小特权（严禁触碰主号 `x_myself`）；热门榜单 0 过滤全量拉取，不设时间硬删（默认 `hours_back=0`）与关键词个数截断；
-   - 仅允许确定性的损坏死帖剔除与防封号/防限流保护，任何保留或新增的过滤/截断必须在代码处写明 `【保留过滤原因说明】`。
-4. 运维日志：统一输出至控制台与 `logs/harvester_runner.log`，仅打印高信息密度的拉取执行状态、
-   子通道命中明细、图片/评论拉取完成度与异常告警。
+【直接运行（无需命令行参数）】
+1. 启停数据源：修改下方 `PLATFORM_SWITCHES`（True 开启 / False 关闭）。
+2. 切换运行模式：修改 `GLOBAL_SCHEDULE_CONFIG["continuous_loop"]`（True = 分频常驻轮询；False = 跑 1 轮退出）。
+3. 调整各源频率与条数：修改 `PLATFORM_HARVEST_CONFIGS` 中对应源的 `interval_seconds` 与条数参数。
+4. 运维复盘文件：
+   - `logs/harvester_runner.log`：精简轮次日志（正常仅 1 行摘要，异常/告警完整记录，按天轮转保留 30 天）
+   - `logs/runtime/harvester_incidents.jsonl`：异常/降级/限流退避/自愈恢复事件账本（正常 0 写入，最多保留 500 条）
+   - `logs/runtime/harvester_schedule_status.json`：各源当前倒计时与累计成功/失败/新增统计
+5. 各数据源采集期望、边界与故意不做事项：详见根目录 [`DATA_SOURCE_EXPECTATIONS.md`](../DATA_SOURCE_EXPECTATIONS.md)。
 ================================================================================
 """
 import argparse
+import json
 import logging
 import sys
 import threading
@@ -22,7 +23,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -183,7 +184,7 @@ SOURCE_PROFILES: Dict[str, Dict[str, Any]] = {
 def _configure_clean_harvester_logging() -> logging.Logger:
     """
     统一日志出口至 `logs/harvester_runner.log` 与控制台，
-    并抑制底层子模块冗余的过程 INFO 流水日志（仅保留 WARNING/ERROR 异常告警），确保运维日志高密度无噪音。
+    抑制第三方 HTTP/数据库与底层子模块冗余 INFO 流水，仅保留高信噪比摘要与 WARNING/ERROR 告警。
     """
     runner_logger = setup_logger(app_name="harvester_runner")
     root_logger = logging.getLogger()
@@ -193,8 +194,14 @@ def _configure_clean_harvester_logging() -> logging.Logger:
     for sub_mod in (
         "platforms.binance_api",
         "platforms.okx_api",
+        "platforms.x_api",
+        "platforms.external_link_extractor",
         "common.mongo_db.mongo_manager",
         "common.mongo_db.mongo_base",
+        "curl_cffi",
+        "requests",
+        "urllib3",
+        "pymongo",
     ):
         logging.getLogger(sub_mod).setLevel(logging.WARNING)
 
@@ -203,9 +210,12 @@ def _configure_clean_harvester_logging() -> logging.Logger:
 
 logger = _configure_clean_harvester_logging()
 
+INCIDENTS_LOG_FILENAME = "harvester_incidents.jsonl"
+MAX_INCIDENT_RECORDS = 500
+
 
 # ==============================================================================
-# 一、【最上层总控开关】开启 (True) 或 关闭 (False) 对应平台的拉取
+# 一、【最上层总控开关】True = 参与采集，False = 停用（改动后直接运行本文件即生效）
 # ==============================================================================
 PLATFORM_SWITCHES: Dict[str, bool] = {
     "x": True,              # 英文/全球 X (Twitter)：大V时间线 + 全球/美国热搜 + 主页推荐流与神评（不限语种）
@@ -213,52 +223,47 @@ PLATFORM_SWITCHES: Dict[str, bool] = {
     "hackernews": True,     # 英文 HackerNews：首页 front_page + 24h 热榜 + 关键词故事 + 外链正文与评论
     "binance": True,        # 中英 币安广场：首页推荐流 + 热门标签 + 热门币种讨论流与评论
     "okx": True,            # 中英 欧易 Orbit：广场推荐流 + 热门币种讨论流与评论
-    "rss": True,            # 全领域 RSS：含中/英/日（en/zh/ja）42路媒体订阅源（详情见 config/news_sources.json）
-    "telegram": True,       # Telegram 公开频道：25路中/英/双语实时快讯频道（详情见 config/news_sources.json）
+    "rss": True,            # 全领域 RSS：含中/英/日（en/zh/ja）43路媒体订阅源（明细见 config/news_sources.json）
+    "telegram": True,       # Telegram 公开频道：25路中/英/双语实时快讯频道（明细见 config/news_sources.json）
     "wallstreetcn": True,   # 华尔街见闻 7x24 JSON：中文实时财经快讯与关联长文富化
-    "newsnow": True,        # NewsNow 热榜聚合：22路中/英热点榜单（详情见 config/news_sources.json）
+    "newsnow": True,        # NewsNow 热榜聚合：22路中/英热点榜单（明细见 config/news_sources.json）
     "polymarket": True,     # Polymarket 预测市场：按 24h 成交量排序的赔率异动事件
     "treenews": True,       # TreeNews 极速电报 API：含英/中/韩（en/zh/ko）交易所公告与突发财经加密快讯
-    "zhihu": False,         # 预留扩展：知乎
-    "xiaohongshu": False,   # 预留扩展：小红书
+    "zhihu": False,         # 预留扩展槽位：知乎（尚未接入，保持 False）
+    "xiaohongshu": False,   # 预留扩展槽位：小红书（尚未接入，保持 False）
 }
 
 
 # ==============================================================================
-# 二、【全局入库与常驻定时调度配置（直接在代码中修改，无需命令行参数）】
+# 二、【常用运行模式与全局入库配置（直接在代码中修改）】
 # ==============================================================================
 GLOBAL_SCHEDULE_CONFIG: Dict[str, Any] = {
-    # 是否开启常驻循环拉取（True = 直接运行本文件即按各源分级频率常驻轮询；False = 仅拉取 1 轮后退出）
-    "continuous_loop": True,
-    # 直接无参运行 daemon 时默认监控的来源分组（"all" = 全量已启用的社交 + 突发新闻 10+ 源分频联合调度）
-    "daemon_default_group": "all",
-    # 未命中分源配置时的兜底轮询间隔（秒）
-    "interval_seconds": 3600,
-    # 独立的 MongoDB 集合名称
-    "mongo_collection_name": NEW_HARVESTED_COLLECTION_NAME,  # "harvested_social_posts"
-    # 是否启用 MongoDB 自动入库
-    "enable_mongo_upsert": True,
-    # 是否并发下载帖子与评论配图到本地 `media_downloads/`
-    "download_media": True,
-    # 每次运行后在 logs/runtime/ 下保存最新拉取报告与样本快照
-    "snapshot_filename": "latest_harvested_posts_snapshot.json",
+    "continuous_loop": True,                                   # True=常驻分频自动轮询；False=只跑 1 轮后退出（调试用）
+    "daemon_default_group": "all",                             # 默认全量("all")；可选 "news" / "fast_news" / "broad_news" / "social"
+    "interval_seconds": 3600,                                  # 未单独配置 interval_seconds 时的兜底周期（秒）
+    "mongo_collection_name": NEW_HARVESTED_COLLECTION_NAME,    # 目标 MongoDB 集合名（"harvested_social_posts"）
+    "enable_mongo_upsert": True,                               # True=幂等入库并追踪热度历史；False=空跑演练不写库
+    "download_media": True,                                    # True=并发下载配图到本地 media_downloads/；False=仅存图链不下载
+    "re_poll_refresh_seconds": 1800,                           # 同一老帖 N 秒内（默认30分钟）已更新过则跳过重复爬外链/入库，超期才刷新流量快照（0=不跳过）
+    "failed_link_retry_seconds": 86400,                        # 已确认遇反爬/付费墙/无正文外链 N 秒内（默认24小时）不再重复撞墙
+    "snapshot_filename": "latest_harvested_posts_snapshot.json",  # 最新一轮样例快照（logs/runtime/ 下；设为 None 不落盘）
 }
 
 
 # ==============================================================================
-# 三、【各平台拉取范围配置（纯粹拉取与结构归一化，不设任何流量/字数过滤门槛）】
+# 三、【分源频率与单轮拉取范围配置（不设主观流量/字数门槛）】
 # ==============================================================================
 PLATFORM_HARVEST_CONFIGS: Dict[str, Dict[str, Any]] = {
     "x": {
-        "interval_seconds": 3600,
+        "interval_seconds": 3600,         # 轮询周期（秒），底线 >=1800s 防小号风控
         "burner_user_data_dir": resolve_session_dir("x_xiaohao_browser_session_dir", "x_xiaohao"),
         "burner_cookies": "",
-        "include_home_feed": True,        # 小号健康可用时每轮仅拉 1 次 HomeTimeline；冷却中自动静默跳过
+        "include_home_feed": True,        # 小号可用时拉 1 次主页推荐流（冷却期自动跳过）
         "home_feed_count": 40,
-        "include_trending": True,         # 100% 免登全球/美国实时热搜榜 (getdaytrends) -> 一次性并发免登穿透全部热搜词（无词数截断、无时间过滤）
-        "trending_topic_count": 25,       # 覆盖前 25 大实时热搜词，避免第 6~25 名的重大科技/商业/政经热搜被截断漏抓
+        "include_trending": False,        # 雅虎 site:x.com 接口持续 HTTP 500 失效，默认关闭防白耗 60s；核心走推荐流+大V池
+        "trending_topic_count": 25,       # 保留兼容参数：手动开启 include_trending 时生效
         "tweets_per_trend": 3,
-        "kol_handles": [
+        "kol_handles": [                  # 免登实时追踪的垂直大V账号池
             "Polymarket",
             "Kalshi",
             "KobeissiLetter",
@@ -272,18 +277,18 @@ PLATFORM_HARVEST_CONFIGS: Dict[str, Dict[str, Any]] = {
             "WuBlockchain",
             "arkham",
         ],
-        "tweets_per_handle": 5,
-        "fetch_comments_for_top_n": 8,    # 最小特权：仅在小号健康时为互动最高的 Top 8 重点帖单线程慢速补评论
+        "tweets_per_handle": 5,           # 每个大V每轮取最新 5 条非置顶推文
+        "fetch_comments_for_top_n": 8,    # 小号可用时仅给 Top 8 高互动帖慢速补评（代码硬上限 10）
         "fetch_external_links": True,
     },
     "reddit": {
-        "interval_seconds": 2400,
+        "interval_seconds": 2400,         # 轮询周期（秒），底线 >=900s 防 429/403
         "burner_user_data_dir": resolve_session_dir("x_xiaohao_browser_session_dir", "x_xiaohao"),
         "burner_cookies": "",
-        "include_popular": True,          # 全量拉取 Reddit 全站实时热门榜 /r/popular（不再与垂直板块混排截断）
+        "include_popular": True,          # 拉取 /r/popular 全站实时热榜
         "popular_limit": 50,
         "subreddits_limit": 50,
-        "preserve_all_hot": True,
+        "preserve_all_hot": True,         # True=全量保留全站+板块热榜；False=按下方 limit 截断
         "subreddits": [
             "wallstreetbets",
             "stocks",
@@ -303,14 +308,14 @@ PLATFORM_HARVEST_CONFIGS: Dict[str, Dict[str, Any]] = {
         ],
         "sort": "top",
         "time_filter": "day",
-        "limit": 80,
+        "limit": 80,                      # 仅当 preserve_all_hot=False 时生效
         "fetch_comments_for_top_n": 40,
         "fetch_external_links": True,
     },
     "hackernews": {
-        "interval_seconds": 1800,
-        "front_page_count": 30,           # 完整拉满 HackerNews 首页全部 30 条热榜帖，不做腰斩截断
-        "include_24h_top": True,          # 同时并入过去 24h 全站高分热榜（无 points>=50 人为分数门槛）
+        "interval_seconds": 1800,         # 轮询周期（秒），底线 >=600s
+        "front_page_count": 30,           # 首页全部 30 条
+        "include_24h_top": True,          # 并入 24h 全站高分榜
         "preserve_all_hot": True,
         "keywords": ["AI", "OpenAI", "Nvidia", "crypto", "billion"],
         "per_keyword_count": 3,
@@ -318,25 +323,27 @@ PLATFORM_HARVEST_CONFIGS: Dict[str, Dict[str, Any]] = {
         "fetch_external_links": True,
     },
     "binance": {
-        "interval_seconds": 1800,
+        "interval_seconds": 1800,         # 轮询周期（秒），底线 >=600s
         "recommend_count": 20,
-        "include_hot_hashtags": True,     # 币安广场官方热门话题榜 (hashtag/hot-list)
-        "hot_hashtag_count": 0,           # 0 = 全量遍历整张官方热门话题榜全部话题，不做前几名截断
+        "include_hot_hashtags": True,
+        "hot_hashtag_count": 0,           # 0=遍历官方热门话题榜全部话题
         "per_hashtag_count": 4,
-        "include_hot_coins": True,        # 币安合约热搜币种榜 (topSearchList)
-        "hot_coin_count": 10,             # 覆盖前 10 大合约实时热搜异动币种
+        "include_hot_coins": True,        # 并入合约热搜榜异动币
+        "hot_coin_count": 10,
         "keywords": [],
         "coins": ["BTC", "ETH", "SOL"],
         "per_coin_count": 5,
+        "fetch_comments_for_top_n": 12,   # 自动为评论数最高的 Top 12 帖子补齐前排评论（含评论译文与配图）
     },
     "okx": {
-        "interval_seconds": 1800,
+        "interval_seconds": 1800,         # 轮询周期（秒），底线 >=600s
         "recommend_count": 20,
-        "include_hot_coins": True,        # 欧易官方热门币种排行 (rubik/web/public/hot-rank)
-        "hot_coin_count": 10,             # 覆盖前 10 大实时热榜币种
+        "include_hot_coins": True,        # 并入官方 hot-rank 热门币榜
+        "hot_coin_count": 10,
         "coins": ["BTC", "ETH", "SOL"],
         "per_coin_count": 5,
-        "author_ids": [],
+        "author_ids": [],                 # 可选补充重点交易员 author_id
+        "fetch_comments_for_top_n": 12,   # 自动为评论数最高的 Top 12 帖子补齐前排评论
     },
     "rss": {
         "interval_seconds": 900,         # 建议 15 分钟轮询一次（min=300s，RSS/Atom 无强风控）
@@ -491,7 +498,8 @@ def _summarize_platform_execution(
         ch = str(issue.get("channel") or plat_name)
         _push_alert(f"{prefix} [{plat_name}/{code}] ({ch}) {issue.get('message')}")
 
-    if total_posts == 0:
+    skipped_fresh = safe_int(getattr(harvester, "last_skipped_fresh_count", 0), 0)
+    if total_posts == 0 and skipped_fresh == 0:
         _push_alert(
             f"❌ [{plat_name}] 本轮拉取有效条数为 0！请检查代理网络、登录态或 `platforms/harvesters/{plat_name}_harvester.py` 接口连通性。"
         )
@@ -526,7 +534,10 @@ def _summarize_platform_execution(
         detail_str = ", ".join(f"{k}:{v}" for k, v in channel_stats.items())
         channel_summary = f"子通道({ok_ch}/{total_ch}命中, 原始{raw_sum}条->去重后{total_posts}条): {detail_str}"
 
-    if total_posts == 0:
+    if total_posts == 0 and skipped_fresh > 0:
+        status_label = "✅正常"
+        norm_status = "ok"
+    elif total_posts == 0:
         status_label = "❌空数据"
         norm_status = "empty"
     elif health_status == "critical":
@@ -547,6 +558,7 @@ def _summarize_platform_execution(
         "quality_report": quality_report,
         "auth_mode": auth_mode,
         "harvested_count": total_posts,
+        "skipped_fresh_count": skipped_fresh,
         "new_count": new_count,
         "updated_count": updated_count,
         "posts_with_images": posts_with_images,
@@ -670,6 +682,10 @@ def _build_effective_platform_config(
     download_media: bool,
     config_path: Optional[str],
     force_enabled: bool,
+    *,
+    existing_lookup: Optional[Any] = None,
+    re_poll_refresh_seconds: int = 1800,
+    failed_link_retry_seconds: int = 86400,
 ) -> Dict[str, Any]:
     if plat_name in NEWS_SOURCES:
         p_cfg = dict(news_cfg.get(plat_name) or {})
@@ -684,11 +700,22 @@ def _build_effective_platform_config(
         p_cfg["download_media"] = download_media
         if config_path:
             p_cfg["config_path"] = str(config_path)
-        return p_cfg
+    else:
+        p_cfg = dict(effective_p_cfgs.get(plat_name) or {})
+        p_cfg.setdefault("download_media", download_media)
 
-    p_cfg = dict(effective_p_cfgs.get(plat_name) or {})
-    p_cfg.setdefault("download_media", download_media)
+    if existing_lookup is not None:
+        p_cfg.setdefault("_existing_lookup", existing_lookup)
+    p_cfg.setdefault("re_poll_refresh_seconds", re_poll_refresh_seconds)
+    p_cfg.setdefault("failed_link_retry_seconds", failed_link_retry_seconds)
     return p_cfg
+
+
+def split_execution_lanes(sources: Sequence[str]) -> Tuple[List[str], List[str]]:
+    """按是否安全并发划分双跑道：免登源全部并发，仅共用小号目录源（X/Reddit）串行互锁。"""
+    concurrent_lane = [p for p in sources if SOURCE_PROFILES.get(p, {}).get("concurrency_safe", True)]
+    serial_lane = [p for p in sources if not SOURCE_PROFILES.get(p, {}).get("concurrency_safe", True)]
+    return concurrent_lane, serial_lane
 
 
 def _execute_one_platform(
@@ -774,13 +801,58 @@ def _record_platform_result(
     report["ops_alerts"].extend(plat_summary["alerts"])
     all_harvested_posts.extend(posts)
 
-    logger.info(
+    logger.debug(
         f"{plat_summary['status_label']} [{plat_name}] 完成 ({cost_s}s) "
         f"| 入库: {plat_summary['harvested_count']}条 (+{plat_summary['new_count']}/~{plat_summary['updated_count']}) "
-        f"| 配图: {plat_summary['local_images_mapped']}/{plat_summary['remote_images_count']}张 "
-        f"| 评论: {plat_summary['posts_with_comments']}帖/{plat_summary['total_comments_attached']}条 "
-        f"| 外链文: {plat_summary['external_articles_count']}篇"
+        f"| 配图: {plat_summary['local_images_mapped']}/{plat_summary['remote_images_count']}张"
     )
+    if plat_summary["status"] != "ok" or plat_summary["alerts"]:
+        logger.warning(
+            f"{plat_summary['status_label']} [{plat_name}] ({cost_s}s, {plat_summary['harvested_count']}条): "
+            + (" | ".join(plat_summary["alerts"]) if plat_summary["alerts"] else plat_summary["channel_summary"])
+        )
+
+
+def _format_compact_round_log(report: Dict[str, Any]) -> str:
+    """将单轮各源结果压缩为单行高密度摘要，避免健康轮次刷屏导致难定位真实异常。"""
+    parts: List[str] = []
+    icon_map = {"ok": "✅", "degraded": "⚠️", "critical": "🚨", "empty": "❌", "error": "❌"}
+    for plat in report.get("enabled_platforms") or []:
+        st = (report.get("platform_stats") or {}).get(plat) or {}
+        stat = str(st.get("status") or "error")
+        skip_cnt = safe_int(st.get("skipped_fresh_count"), 0)
+        skip_tag = f",跳过{skip_cnt}" if skip_cnt > 0 else ""
+        parts.append(
+            f"{plat}:{st.get('harvested_count', 0)}(+{st.get('new_count', 0)}/~{st.get('updated_count', 0)}{skip_tag}){icon_map.get(stat, '')}"
+        )
+    alerts = report.get("ops_alerts") or []
+    return (
+        f"📊 [轮次 #{report.get('round_no', 1)} | {report.get('elapsed_seconds', 0)}s] "
+        f"{', '.join(parts)} | 库总计={report.get('collection_total_docs', 0)} | 告警={len(alerts)}"
+    )
+
+
+def _append_incident_records(
+    records: Sequence[Dict[str, Any]],
+    incident_path: Optional[Union[str, Path]] = None,
+    max_records: int = MAX_INCIDENT_RECORDS,
+) -> None:
+    """仅向 `harvester_incidents.jsonl` 追加异常/退避/恢复事件，并截断保留最近 N 条，确保长期运行磁盘有界且零噪音。"""
+    if not records:
+        return
+    target = Path(incident_path) if incident_path is not None else Path(get_runtime_file_path(INCIDENTS_LOG_FILENAME))
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        existing: List[str] = []
+        if target.exists():
+            existing = [ln for ln in target.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+        for rec in records:
+            existing.append(json.dumps(rec, ensure_ascii=False))
+        if len(existing) > max_records:
+            existing = existing[-max_records:]
+        target.write_text("\n".join(existing) + "\n", encoding="utf-8")
+    except Exception as e:
+        logger.warning(f"⚠️ [异常账本写入失败] {target}: {e}")
 
 
 def run_harvest_once(
@@ -806,6 +878,8 @@ def run_harvest_once(
     collection_name = effective_g_cfg.get("mongo_collection_name", NEW_HARVESTED_COLLECTION_NAME)
     enable_mongo = bool(effective_g_cfg.get("enable_mongo_upsert", True))
     download_media = bool(effective_g_cfg.get("download_media", True))
+    re_poll_refresh_seconds = safe_int(effective_g_cfg.get("re_poll_refresh_seconds"), 1800)
+    failed_link_retry_seconds = safe_int(effective_g_cfg.get("failed_link_retry_seconds"), 86400)
 
     news_cfg = load_news_sources_config(config_path)
     enabled_platforms = resolve_target_sources(
@@ -816,7 +890,7 @@ def run_harvest_once(
     )
     disabled_platforms = [p for p in ALL_ACTIVE_SOURCES if p not in enabled_platforms]
 
-    logger.info(
+    logger.debug(
         f"🚀 [拉取总控] 开始第 #{round_no} 轮采集 | group={group or 'switches'} "
         f"| 开启源: {enabled_platforms} | 目标集合: [{collection_name}]"
     )
@@ -850,20 +924,28 @@ def run_harvest_once(
 
     all_harvested_posts: List[Dict[str, Any]] = []
     force_news_enabled = bool(sources or group)
-    news_batch = [p for p in enabled_platforms if p in NEWS_SOURCES]
-    social_batch = [p for p in enabled_platforms if p not in NEWS_SOURCES]
+    existing_lookup = post_manager.get_existing_posts_state if post_manager else None
+    concurrent_batch, serial_batch = split_execution_lanes(enabled_platforms)
 
-    if parallel_news and len(news_batch) > 1:
-        with ThreadPoolExecutor(max_workers=min(6, len(news_batch))) as pool:
+    if parallel_news and len(concurrent_batch) > 1:
+        with ThreadPoolExecutor(max_workers=min(6, len(concurrent_batch))) as pool:
             fut_map = {
                 pool.submit(
                     _execute_one_platform,
                     plat_name,
                     _build_effective_platform_config(
-                        plat_name, effective_p_cfgs, news_cfg, download_media, config_path, force_news_enabled
+                        plat_name,
+                        effective_p_cfgs,
+                        news_cfg,
+                        download_media,
+                        config_path,
+                        force_news_enabled,
+                        existing_lookup=existing_lookup,
+                        re_poll_refresh_seconds=re_poll_refresh_seconds,
+                        failed_link_retry_seconds=failed_link_retry_seconds,
                     ),
                 ): plat_name
-                for plat_name in news_batch
+                for plat_name in concurrent_batch
             }
             for fut in as_completed(fut_map):
                 plat_name, p_cfg, harvester, posts, cost_s, err_exc = fut.result()
@@ -872,17 +954,33 @@ def run_harvest_once(
                     plat_name, p_cfg, harvester, posts, cost_s, err_exc,
                 )
     else:
-        for plat_name in news_batch:
+        for plat_name in concurrent_batch:
             p_cfg = _build_effective_platform_config(
-                plat_name, effective_p_cfgs, news_cfg, download_media, config_path, force_news_enabled
+                plat_name,
+                effective_p_cfgs,
+                news_cfg,
+                download_media,
+                config_path,
+                force_news_enabled,
+                existing_lookup=existing_lookup,
+                re_poll_refresh_seconds=re_poll_refresh_seconds,
+                failed_link_retry_seconds=failed_link_retry_seconds,
             )
             res = _execute_one_platform(plat_name, p_cfg)
             _record_platform_result(report, all_harvested_posts, post_manager, *res)
 
-    # 社交平台串行执行（保护 x 与 reddit 共用 x_xiaohao 浏览器会话目录隔离）
-    for plat_name in social_batch:
+    # 共用 x_xiaohao 小号会话目录的高风控源（仅 X / Reddit）保持串行互斥执行
+    for plat_name in serial_batch:
         p_cfg = _build_effective_platform_config(
-            plat_name, effective_p_cfgs, news_cfg, download_media, config_path, force_news_enabled
+            plat_name,
+            effective_p_cfgs,
+            news_cfg,
+            download_media,
+            config_path,
+            force_news_enabled,
+            existing_lookup=existing_lookup,
+            re_poll_refresh_seconds=re_poll_refresh_seconds,
+            failed_link_retry_seconds=failed_link_retry_seconds,
         )
         res = _execute_one_platform(plat_name, p_cfg)
         _record_platform_result(report, all_harvested_posts, post_manager, *res)
@@ -914,10 +1012,9 @@ def run_harvest_once(
             },
         )
 
-    rendered = format_ops_harvest_report(report)
-    logger.info(rendered)
+    logger.info(_format_compact_round_log(report))
     if print_report:
-        print(rendered)
+        print(format_ops_harvest_report(report), flush=True)
     return report
 
 
@@ -1227,6 +1324,8 @@ def format_schedule_plan_table(plan: Dict[str, Dict[str, Any]]) -> str:
 
 def _has_rate_limit_issue(plat_summary: Dict[str, Any]) -> bool:
     for issue in plat_summary.get("health_issues") or []:
+        if str(issue.get("level") or "").lower() == "info":
+            continue
         code = str(issue.get("code") or "").upper()
         msg = str(issue.get("message") or "").upper()
         if "429" in code or "RATE" in code or "LIMIT" in code or "429" in msg:
@@ -1242,16 +1341,24 @@ def compute_next_due_state(
     max_backoff_seconds: int = 21600,
 ) -> Dict[str, Any]:
     """
-    计算单源下次调度时间戳（故障域严格隔离）：
-    - 正常完成 -> 退避清零，按 `base_interval` 自动恢复；
+    计算单源下次调度时间戳（故障域严格隔离 + 累计健康指标追踪）：
+    - 正常完成 -> 退避清零，按 `base_interval` 自动恢复；若此前曾连续失败则标记 `recovered=True`；
     - 遭遇异常/严重降级/空数据/429 限流 -> 仅对该异常源做有界指数退避（最高 6h），健康源不受任何影响。
     """
-    prev_failures = safe_int((prev_state or {}).get("consecutive_failures"), 0)
+    prev = prev_state or {}
+    prev_failures = safe_int(prev.get("consecutive_failures"), 0)
     status = str((plat_summary or {}).get("status") or "ok")
+    harvested = safe_int((plat_summary or {}).get("harvested_count"), 0)
+    new_cnt = safe_int((plat_summary or {}).get("new_count"), 0)
+    alerts = list((plat_summary or {}).get("alerts") or [])
+    elapsed_s = float((plat_summary or {}).get("elapsed_seconds") or 0.0)
+    now_cn_str = datetime.now(TZ_CN).strftime("%Y-%m-%d %H:%M:%S")
+
     should_backoff = status in ("error", "critical", "empty") or (
         status == "degraded" and _has_rate_limit_issue(plat_summary)
     )
 
+    recovered = False
     if should_backoff:
         failures = prev_failures + 1
         delay = min(max(base_interval, 60) * (2 ** min(failures - 1, 4)), max_backoff_seconds)
@@ -1262,19 +1369,45 @@ def compute_next_due_state(
     else:
         failures = 0
         delay = base_interval
+        if prev_failures > 0 and status == "ok":
+            recovered = True
 
+    total_runs = safe_int(prev.get("total_runs"), 0) + 1
+    ok_runs = safe_int(prev.get("ok_runs"), 0) + (1 if status == "ok" else 0)
+    degraded_runs = safe_int(prev.get("degraded_runs"), 0) + (1 if status in ("degraded", "critical") else 0)
+    empty_runs = safe_int(prev.get("empty_runs"), 0) + (1 if status == "empty" else 0)
+    error_runs = safe_int(prev.get("error_runs"), 0) + (1 if status == "error" else 0)
+    recovered_count = safe_int(prev.get("recovered_count"), 0) + (1 if recovered else 0)
+
+    is_issue = status != "ok" or bool(alerts)
     return {
         "last_run_ts": now_ts,
+        "last_run_at": now_cn_str,
         "last_status": status,
-        "last_harvested": safe_int((plat_summary or {}).get("harvested_count"), 0),
+        "last_harvested": harvested,
+        "last_new_count": new_cnt,
+        "last_elapsed_seconds": round(elapsed_s, 2),
         "consecutive_failures": failures,
+        "prev_consecutive_failures": prev_failures,
+        "recovered_this_round": recovered,
         "last_delay_seconds": delay,
         "next_due_ts": now_ts + delay,
+        "total_runs": total_runs,
+        "ok_runs": ok_runs,
+        "degraded_runs": degraded_runs,
+        "empty_runs": empty_runs,
+        "error_runs": error_runs,
+        "recovered_count": recovered_count,
+        "total_harvested": safe_int(prev.get("total_harvested"), 0) + harvested,
+        "total_new_inserted": safe_int(prev.get("total_new_inserted"), 0) + new_cnt,
+        "last_ok_at": now_cn_str if status == "ok" else prev.get("last_ok_at"),
+        "last_issue_at": now_cn_str if is_issue else prev.get("last_issue_at"),
+        "last_alerts": alerts[:3] if is_issue else prev.get("last_alerts", []),
     }
 
 
 class FlexibleHarvestScheduler:
-    """支持全源自由组合、分源独立频率、防限流安全夹紧与单源故障自动退避自愈的统一调度器。"""
+    """支持全源自由组合、分源独立频率、防限流安全夹紧、单源退避自愈与复盘账本的统一调度器。"""
 
     def __init__(
         self,
@@ -1284,20 +1417,38 @@ class FlexibleHarvestScheduler:
         config_path: Optional[str] = None,
         collection_name: str = NEW_HARVESTED_COLLECTION_NAME,
         start_now_ts: Optional[float] = None,
+        incident_path: Optional[Union[str, Path]] = None,
     ) -> None:
         self.plan = plan
         self.platform_configs = platform_configs
         self.config_path = config_path
         self.collection_name = collection_name
+        self.incident_path = incident_path
         init_ts = time.monotonic() if start_now_ts is None else float(start_now_ts)
         self.state: Dict[str, Dict[str, Any]] = {
             src: {
                 "last_run_ts": None,
+                "last_run_at": None,
                 "last_status": "pending",
                 "last_harvested": 0,
+                "last_new_count": 0,
+                "last_elapsed_seconds": 0.0,
                 "consecutive_failures": 0,
+                "prev_consecutive_failures": 0,
+                "recovered_this_round": False,
                 "last_delay_seconds": cfg["interval_seconds"],
                 "next_due_ts": init_ts,
+                "total_runs": 0,
+                "ok_runs": 0,
+                "degraded_runs": 0,
+                "empty_runs": 0,
+                "error_runs": 0,
+                "recovered_count": 0,
+                "total_harvested": 0,
+                "total_new_inserted": 0,
+                "last_ok_at": None,
+                "last_issue_at": None,
+                "last_alerts": [],
             }
             for src, cfg in plan.items()
         }
@@ -1343,15 +1494,54 @@ class FlexibleHarvestScheduler:
         )
 
         done_ts = cur if now_ts is not None else time.monotonic()
+        incident_events: List[Dict[str, Any]] = []
+        now_str = datetime.now(TZ_CN).strftime("%Y-%m-%d %H:%M:%S")
         for src in due:
             plat_sum = (report.get("platform_stats") or {}).get(src) or {"status": "error"}
             base_iv = self.plan[src]["interval_seconds"]
-            self.state[src] = compute_next_due_state(
+            next_st = compute_next_due_state(
                 prev_state=self.state.get(src),
                 plat_summary=plat_sum,
                 base_interval=base_iv,
                 now_ts=done_ts,
             )
+            self.state[src] = next_st
+
+            status = next_st["last_status"]
+            alerts = list(plat_sum.get("alerts") or [])
+            if status != "ok" or alerts:
+                incident_events.append({
+                    "ts": now_str,
+                    "round_no": round_no,
+                    "event_type": "anomaly" if status != "ok" else "warning",
+                    "source": src,
+                    "status": status,
+                    "consecutive_failures": next_st["consecutive_failures"],
+                    "delay_seconds": next_st["last_delay_seconds"],
+                    "harvested_count": next_st["last_harvested"],
+                    "new_count": next_st["last_new_count"],
+                    "alerts": alerts[:5],
+                    "channel_summary": str(plat_sum.get("channel_summary") or "")[:300],
+                })
+            elif next_st.get("recovered_this_round"):
+                logger.info(
+                    f"🟢 [自愈恢复] [{src}] 连续异常 {next_st['prev_consecutive_failures']} 次后恢复正常"
+                    f"（本次入库 {next_st['last_harvested']} 条，已恢复基础周期 {base_iv}s）"
+                )
+                incident_events.append({
+                    "ts": now_str,
+                    "round_no": round_no,
+                    "event_type": "recovered",
+                    "source": src,
+                    "status": "ok",
+                    "recovered_after_failures": next_st["prev_consecutive_failures"],
+                    "delay_seconds": next_st["last_delay_seconds"],
+                    "harvested_count": next_st["last_harvested"],
+                    "new_count": next_st["last_new_count"],
+                })
+
+        if incident_events:
+            _append_incident_records(incident_events, incident_path=self.incident_path)
         return report
 
     def export_runtime_status(self, now_ts: Optional[float] = None) -> Dict[str, Any]:
@@ -1367,12 +1557,27 @@ class FlexibleHarvestScheduler:
                 "min_interval": cfg["min_interval"],
                 "rate_limit_risk": cfg["rate_limit_risk"],
                 "last_status": st.get("last_status"),
+                "last_run_at": st.get("last_run_at"),
                 "last_harvested": st.get("last_harvested", 0),
+                "last_new_count": st.get("last_new_count", 0),
+                "last_elapsed_seconds": st.get("last_elapsed_seconds", 0.0),
                 "consecutive_failures": st.get("consecutive_failures", 0),
                 "next_due_in_seconds": rem,
+                "total_runs": st.get("total_runs", 0),
+                "ok_runs": st.get("ok_runs", 0),
+                "degraded_runs": st.get("degraded_runs", 0),
+                "empty_runs": st.get("empty_runs", 0),
+                "error_runs": st.get("error_runs", 0),
+                "recovered_count": st.get("recovered_count", 0),
+                "total_harvested": st.get("total_harvested", 0),
+                "total_new_inserted": st.get("total_new_inserted", 0),
+                "last_ok_at": st.get("last_ok_at"),
+                "last_issue_at": st.get("last_issue_at"),
+                "last_alerts": st.get("last_alerts", []),
             }
         return {
             "updated_at": datetime.now(TZ_CN).strftime("%Y-%m-%d %H:%M:%S"),
+            "incident_log": f"logs/runtime/{INCIDENTS_LOG_FILENAME}",
             "active_sources": list(self.plan.keys()),
             "sources": sources_status,
         }
@@ -1387,11 +1592,13 @@ def run_flexible_daemon(
     uniform_interval: Optional[int] = None,
     download_media: bool = True,
     enable_mongo: bool = True,
+    collection_name: str = NEW_HARVESTED_COLLECTION_NAME,
+    snapshot_filename: Optional[str] = "latest_harvested_posts_snapshot.json",
     max_rounds: int = 0,
     stop_event: Optional[threading.Event] = None,
     enforce_min_interval: bool = True,
 ) -> None:
-    """统一多源分频自适应守护循环：支持任意来源搭配、每源独立间隔与故障隔离退避自愈。"""
+    """统一多源分频自适应守护循环：支持任意来源搭配、每源独立间隔、防限流夹紧、异常账本与故障退避自愈。"""
     plan = build_schedule_plan(
         sources=sources,
         group=group,
@@ -1405,10 +1612,14 @@ def run_flexible_daemon(
         return
 
     table_str = format_schedule_plan_table(plan)
-    logger.info(table_str)
-    print(table_str)
+    logger.info(f"🚀 [统一调度器启动] 启用 {len(plan)} 源 ({list(plan.keys())}) | 入库={enable_mongo} | 下载配图={download_media}")
+    print(table_str, flush=True)
 
-    scheduler = FlexibleHarvestScheduler(plan, config_path=config_path)
+    scheduler = FlexibleHarvestScheduler(
+        plan,
+        config_path=config_path,
+        collection_name=collection_name,
+    )
     status_path = get_runtime_file_path("harvester_schedule_status.json")
     round_no = 1
 
@@ -1420,13 +1631,27 @@ def run_flexible_daemon(
                 round_no=round_no,
                 enable_mongo=enable_mongo,
                 download_media=download_media,
-                print_report=True,
+                snapshot_filename=snapshot_filename,
+                print_report=(round_no == 1),
             )
             if rep is not None:
+                if round_no > 1:
+                    if rep.get("ops_alerts"):
+                        print(format_ops_harvest_report(rep), flush=True)
+                    else:
+                        print(_format_compact_round_log(rep), flush=True)
                 save_json(status_path, scheduler.export_runtime_status())
                 round_no += 1
         except Exception as e:
             logger.error(f"❌ [统一调度器] 第 #{round_no} 轮外层异常: {e}", exc_info=True)
+            _append_incident_records([{
+                "ts": datetime.now(TZ_CN).strftime("%Y-%m-%d %H:%M:%S"),
+                "round_no": round_no,
+                "event_type": "daemon_exception",
+                "source": "scheduler",
+                "status": "error",
+                "alerts": [str(e)],
+            }])
             round_no += 1
 
         if max_rounds > 0 and (round_no - 1) >= max_rounds:
@@ -1438,7 +1663,7 @@ def run_flexible_daemon(
             f"{s}:{scheduler.export_runtime_status()['sources'][s]['next_due_in_seconds']}s"
             for s in list(plan.keys())[:6]
         )
-        logger.info(f"💤 [统一调度器] 下次到期倒计时 {int(wait_s)}s (约 {next_at}) | {due_preview}")
+        logger.debug(f"💤 [统一调度器] 下次到期倒计时 {int(wait_s)}s (约 {next_at}) | {due_preview}")
         if stop_event:
             if stop_event.wait(timeout=wait_s):
                 break
@@ -1446,49 +1671,34 @@ def run_flexible_daemon(
             time.sleep(wait_s)
 
 
-def run_harvest_daemon(
-    interval_seconds: Optional[int] = None,
-    *,
-    group: Optional[str] = None,
-    sources: Optional[Sequence[str]] = None,
-    config_path: Optional[str] = None,
-    download_media: bool = True,
-) -> None:
-    """兼容入口：委托统一分频调度器运行（传 `interval_seconds` 时按统一周期，否则按各源最佳周期）。"""
-    run_flexible_daemon(
-        group=group,
-        sources=sources,
-        config_path=config_path,
-        uniform_interval=interval_seconds,
-        download_media=download_media,
-    )
-
-
-def run_news_dual_cadence_daemon(
-    fast_interval: int = 180,
-    broad_interval: int = 900,
-    config_path: Optional[str] = None,
-    download_media: bool = True,
-) -> None:
-    """兼容入口：将快讯层与广谱层频率映射至统一分频调度器执行。"""
-    overrides = {s: fast_interval for s in FAST_NEWS_SOURCES}
-    overrides.update({s: broad_interval for s in BROAD_NEWS_SOURCES})
-    run_flexible_daemon(
-        group="news",
-        config_path=config_path,
-        schedule_overrides=overrides,
-        download_media=download_media,
-    )
-
-
 def main(argv: Optional[Sequence[str]] = None) -> None:
-    """统一命令行与 IDE 入口：支持全源分频监控、自由搭配组合与限流参数预览。"""
+    """统一命令行与 IDE 入口：不传参直接读取顶部代码变量运行，也兼容命令行参数覆盖。"""
     if argv is None and len(sys.argv) <= 1:
         default_group = GLOBAL_SCHEDULE_CONFIG.get("daemon_default_group", "all")
+        dl_media = bool(GLOBAL_SCHEDULE_CONFIG.get("download_media", True))
+        en_mongo = bool(GLOBAL_SCHEDULE_CONFIG.get("enable_mongo_upsert", True))
+        col_name = str(GLOBAL_SCHEDULE_CONFIG.get("mongo_collection_name") or NEW_HARVESTED_COLLECTION_NAME)
+        snap_name = GLOBAL_SCHEDULE_CONFIG.get("snapshot_filename")
         if GLOBAL_SCHEDULE_CONFIG.get("continuous_loop", True):
-            run_flexible_daemon(group=default_group)
+            run_flexible_daemon(
+                group=default_group,
+                download_media=dl_media,
+                enable_mongo=en_mongo,
+                collection_name=col_name,
+                snapshot_filename=snap_name,
+            )
         else:
-            run_harvest_once(group=default_group, round_no=1, print_report=True)
+            run_harvest_once(
+                group=default_group,
+                global_config={
+                    "download_media": dl_media,
+                    "enable_mongo_upsert": en_mongo,
+                    "mongo_collection_name": col_name,
+                    "snapshot_filename": snap_name,
+                },
+                round_no=1,
+                print_report=True,
+            )
         return
 
     parser = argparse.ArgumentParser(description="全平台内容（11 大社交 + 突发新闻源）统一分频采集总控")
@@ -1547,8 +1757,6 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             "download_media": download_media,
             "enable_mongo_upsert": not args.dry_run,
         }
-        if args.group in ("news", "fast_news", "broad_news"):
-            g_cfg["snapshot_filename"] = "latest_news_harvest_snapshot.json"
         run_harvest_once(
             sources=src_list,
             group=args.group,

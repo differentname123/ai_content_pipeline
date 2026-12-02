@@ -426,6 +426,16 @@
         "use_proxy": true,
         "fetch_external_links": false,
         "enabled": true
+      },
+      {
+        "id": "coindesk",
+        "name": "CoinDesk",
+        "url": "https://www.coindesk.com/arc/outboundfeeds/rss/",
+        "category": "crypto",
+        "lang": "en",
+        "enabled": true,
+        "use_proxy": true,
+        "fetch_external_links": false
       }
     ]
   },

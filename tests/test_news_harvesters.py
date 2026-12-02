@@ -544,6 +544,477 @@ class TestNewsHarvesters(unittest.TestCase):
         self.assertTrue(eff_cfg["enabled"])
         self.assertEqual(eff_cfg["limit"], 15)
 
+    def test_long_run_incident_ledger_cumulative_counters_and_global_config_forwarding(self):
+        import json as _json
+        import sys
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from platforms import harvester_runner as hr
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            inc_path = Path(tmpdir) / "incidents.jsonl"
+            plan = build_schedule_plan(sources=["wallstreetcn"], enforce_min_interval=False)
+            sched = FlexibleHarvestScheduler(plan, start_now_ts=100.0, incident_path=inc_path)
+
+            with patch("platforms.harvester_runner.run_harvest_once") as mock_once:
+                # 1. Healthy run writes ZERO incident lines
+                mock_once.return_value = {
+                    "platform_stats": {
+                        "wallstreetcn": {"status": "ok", "harvested_count": 50, "new_count": 3, "elapsed_seconds": 1.2}
+                    }
+                }
+                sched.run_pending_cycle(now_ts=100.0, round_no=1, enable_mongo=False, print_report=False)
+                self.assertFalse(inc_path.exists())
+
+                # 2. Failure run writes 1 anomaly event and increments error_runs
+                mock_once.return_value = {
+                    "platform_stats": {
+                        "wallstreetcn": {
+                            "status": "error",
+                            "harvested_count": 0,
+                            "new_count": 0,
+                            "elapsed_seconds": 0.4,
+                            "alerts": ["timeout"],
+                        }
+                    }
+                }
+                sched.run_pending_cycle(now_ts=300.0, round_no=2, enable_mongo=False, print_report=False)
+                lines = [ln for ln in inc_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                self.assertEqual(len(lines), 1)
+                self.assertEqual(_json.loads(lines[0])["event_type"], "anomaly")
+
+                # 3. Recovery run writes 1 recovered event
+                mock_once.return_value = {
+                    "platform_stats": {
+                        "wallstreetcn": {"status": "ok", "harvested_count": 40, "new_count": 2, "elapsed_seconds": 1.0}
+                    }
+                }
+                sched.run_pending_cycle(now_ts=600.0, round_no=3, enable_mongo=False, print_report=False)
+                lines = [ln for ln in inc_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                self.assertEqual(len(lines), 2)
+                self.assertEqual(_json.loads(lines[1])["event_type"], "recovered")
+
+            rt = sched.export_runtime_status(now_ts=600.0)["sources"]["wallstreetcn"]
+            self.assertEqual(rt["total_runs"], 3)
+            self.assertEqual(rt["ok_runs"], 2)
+            self.assertEqual(rt["error_runs"], 1)
+            self.assertEqual(rt["recovered_count"], 1)
+            self.assertEqual(rt["total_new_inserted"], 5)
+
+            # Cap check on _append_incident_records
+            cap_path = Path(tmpdir) / "capped.jsonl"
+            hr._append_incident_records([{"idx": i} for i in range(6)], incident_path=cap_path, max_records=3)
+            kept = [_json.loads(x)["idx"] for x in cap_path.read_text(encoding="utf-8").splitlines() if x.strip()]
+            self.assertEqual(kept, [3, 4, 5])
+
+        # Verify IDE zero-arg main() forwards GLOBAL_SCHEDULE_CONFIG cleanly
+        patched_global = {
+            "continuous_loop": True,
+            "daemon_default_group": "news",
+            "download_media": False,
+            "enable_mongo_upsert": False,
+            "mongo_collection_name": "custom_test_col",
+            "snapshot_filename": "custom_snap.json",
+        }
+        with patch.object(sys, "argv", ["harvester_runner.py"]), patch.dict(
+            hr.GLOBAL_SCHEDULE_CONFIG, patched_global, clear=True
+        ), patch("platforms.harvester_runner.run_flexible_daemon") as mock_daemon:
+            hr.main(None)
+            mock_daemon.assert_called_once_with(
+                group="news",
+                download_media=False,
+                enable_mongo=False,
+                collection_name="custom_test_col",
+                snapshot_filename="custom_snap.json",
+            )
+
+    def test_extractor_watcherguru_jsonld_coindesk_rss_x_hydration_newsnow_and_comments(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from platforms import external_link_extractor as ext
+        from platforms.harvesters.binance_harvester import BinanceHarvester
+        from platforms.harvesters.newsnow_harvester import _is_enrichable_newsnow_url
+        from platforms.harvesters.reddit_harvester import RedditHarvester
+        from platforms.harvesters.treenews_harvester import TreeNewsHarvester
+
+        # 1. WatcherGuru alert follows embedded l.url and preserves card.png fallback og_image
+        wg_html = (
+            '<html><head><meta property="og:image" content="https://watcherguru.com/alert/abc/card.png"/>'
+            '<meta property="og:title" content="Watcher Guru Alert Headline"/>'
+            '<script>var cfg={};l.url="https://example.org/full-story";</script></head>'
+            '<body><h3>Alert Terminal</h3>' + ("<!-- pad -->" * 12) + '</body></html>'
+        )
+        downstream_html = (
+            '<html><head><meta property="og:title" content="Full Story"/></head><body>'
+            + ("<p>" + ("Detailed reporting paragraph about the event. " * 7) + "</p>")
+            + "</body></html>"
+        )
+
+        def fake_get(url, headers=None, proxies=None, timeout=10, fallback_proxies=None):
+            if "watcherguru.com/alert/" in url:
+                return SimpleNamespace(status_code=200, url=url, headers={"content-type": "text/html"}, text=wg_html)
+            if "example.org/full-story" in url:
+                return SimpleNamespace(status_code=200, url=url, headers={"content-type": "text/html"}, text=downstream_html)
+            if "coindesk.com/business/" in url:
+                return SimpleNamespace(status_code=429, url=url, headers={"content-type": "text/html"}, text="Vercel Security Checkpoint")
+            return SimpleNamespace(status_code=404, url=url, headers={}, text="")
+
+        with patch("platforms.external_link_extractor._http_get_with_fallback", side_effect=fake_get):
+            wg_art = ext.fetch_external_article("https://watcherguru.com/alert/abc")
+            self.assertIsNotNone(wg_art)
+            self.assertIn("Detailed reporting paragraph", wg_art["text"])
+            self.assertEqual(wg_art["og_image"], "https://watcherguru.com/alert/abc/card.png")
+
+            # CoinDesk 429 falls back cleanly to official RSS summary & image
+            rss_xml = (
+                '<?xml version="1.0"?><rss xmlns:media="http://search.yahoo.com/mrss/"><channel><item>'
+                '<title>CoinDesk Headline</title>'
+                '<link>https://www.coindesk.com/business/2026/12/02/test-slug</link>'
+                '<description>' + ("CoinDesk official editorial summary with detailed context for the story. " * 2) + '</description>'
+                '<media:content url="https://cdn.sanity.io/images/test.jpg"/>'
+                '</item></channel></rss>'
+            )
+            with ext._COINDESK_RSS_LOCK:
+                ext._COINDESK_RSS_CACHE["fetched_at"] = 0.0
+                ext._COINDESK_RSS_CACHE["by_path"] = {}
+            with patch("platforms.external_link_extractor.requests.get", return_value=SimpleNamespace(status_code=200, text=rss_xml)):
+                cd_art = ext.fetch_external_article("https://www.coindesk.com/business/2026/12/02/test-slug")
+                self.assertIsNotNone(cd_art)
+                self.assertIn("CoinDesk official editorial summary", cd_art["text"])
+                self.assertEqual(cd_art["og_image"], "https://cdn.sanity.io/images/test.jpg")
+
+        # 2. JSON-LD respects isAccessibleForFree=false paywall while extracting open articleBody
+        open_ld = (
+            '<html><head><script type="application/ld+json">'
+            '{"headline":"Open Piece","articleBody":"' + ("Open full body sentence. " * 10) + '"}'
+            '</script></head><body></body></html>'
+        )
+        paywall_ld = (
+            '<html><head><script type="application/ld+json">'
+            '{"isAccessibleForFree":false,"articleBody":"' + ("Paywalled body sentence. " * 10) + '"}'
+            '</script></head><body></body></html>'
+        )
+        self.assertIn("Open full body sentence", ext._extract_structured_article_text(open_ld)[0])
+        self.assertEqual(ext._extract_structured_article_text(paywall_ld)[0], "")
+
+        # 3. NewsNow enrichable hosts allow cls.cn & github.com while skipping wallstreetcn/livenews & weibo
+        self.assertTrue(_is_enrichable_newsnow_url("https://www.cls.cn/detail/2550862"))
+        self.assertTrue(_is_enrichable_newsnow_url("https://api3.cls.cn/share/article/123"))
+        self.assertTrue(_is_enrichable_newsnow_url("https://github.com/owner/repo"))
+        self.assertFalse(_is_enrichable_newsnow_url("https://wallstreetcn.com/livenews/3209554"))
+        self.assertFalse(_is_enrichable_newsnow_url("https://s.weibo.com/weibo?q=test"))
+
+        # 4. Reddit video extracts poster preview image into cover_image & images
+        rh = RedditHarvester()
+        vid_post = rh._build_post_from_reddit_dict({
+            "id": "vid123",
+            "title": "Cool clip",
+            "subreddit": "videos",
+            "is_video": True,
+            "created_utc": 1765000000,
+            "media": {"reddit_video": {"fallback_url": "https://v.redd.it/vid123/CMAF_480.mp4", "duration": 9}},
+            "preview": {"images": [{"source": {"url": "https://external-preview.redd.it/poster.jpg"}}]},
+        })
+        self.assertEqual(vid_post["card_type"], "BUZZ_VIDEO")
+        self.assertEqual(vid_post["media"]["cover_image"], "https://external-preview.redd.it/poster.jpg")
+        self.assertEqual(vid_post["media"]["images"], ["https://external-preview.redd.it/poster.jpg"])
+
+        # 5. Unified link router hydrates X tweets (TreeNews & Telegram) + 2-hop chase while ignoring X profile URLs
+        tn = TreeNewsHarvester()
+        p_tn = tn._convert_item({
+            "_id": "2128173265210483114",
+            "source": "Twitter",
+            "title": "Alice (@alice): Short",
+            "url": "https://x.com/alice/status/2128173265210483114#",
+            "time": 1765000000000,
+        })
+        p_tg = {
+            "source": "telegram",
+            "post_id": "tg_ch_99",
+            "content": {"text_content": "Breaking alert via X"},
+            "metadata": {"external_url": "https://x.com/bob/status/2128173265210483999"},
+            "media": {"images": []},
+        }
+        p_profile = {
+            "source": "telegram",
+            "post_id": "tg_ch_100",
+            "content": {"text_content": "Follow official account"},
+            "metadata": {"external_url": "https://x.com/OpenAI"},
+            "media": {"images": []},
+        }
+        self.assertTrue(ext.is_enrichable_link_url("https://x.com/bob/status/2128173265210483999"))
+        self.assertFalse(ext.is_enrichable_link_url("https://x.com/OpenAI"))
+
+        def fake_x_lookup(url_or_id, screen_name="", timeout=8, proxies=None):
+            if "2128173265210483114" in str(url_or_id):
+                return {"text": "Short\n[引用 @bob]: Deep quote body", "images": ["https://pbs.twimg.com/img1.jpg"], "external_url": "https://news.example.org/deep-story"}
+            if "2128173265210483999" in str(url_or_id):
+                return {"text": "Full TG-linked tweet text with details.", "images": ["https://pbs.twimg.com/tg.jpg"], "external_url": None}
+            return None
+
+        hop2_html = "<html><head><title>Deep Story</title></head><body>" + ("<p>" + ("Long analytical reporting paragraph from 2nd hop article. " * 6) + "</p>") + "</body></html>"
+        with patch("platforms.external_link_extractor.fetch_x_status_zero_auth", side_effect=fake_x_lookup), \
+             patch("platforms.external_link_extractor._http_get_with_fallback", return_value=SimpleNamespace(status_code=200, headers={"content-type": "text/html"}, text=hop2_html, url="https://news.example.org/deep-story")):
+            cnt = ext.enrich_posts_with_external_articles([p_tn, p_tg, p_profile], proxies={})
+            self.assertEqual(cnt, 2)
+            self.assertIn("[引用 @bob]: Deep quote body", p_tn["content"]["text_content"])
+            self.assertIn("【原帖关联外链全文", p_tn["content"]["text_content"])
+            self.assertEqual(p_tn["media"]["images"], ["https://pbs.twimg.com/img1.jpg"])
+            self.assertIn("Full TG-linked tweet text with details.", p_tg["content"]["text_content"])
+            self.assertEqual(p_tg["media"]["images"], ["https://pbs.twimg.com/tg.jpg"])
+            self.assertEqual(p_profile["content"]["text_content"], "Follow official account")
+
+        # 6. Shared BasePlatformHarvester.attach_comments_concurrent attaches replies only on commented posts
+        bh = BinanceHarvester()
+        posts_in = [
+            {"post_id": "p0", "engagement": {"comment_count": 0}, "comments": []},
+            {"post_id": "p5", "engagement": {"comment_count": 5}, "comments": []},
+        ]
+        with patch.object(bh, "fetch_post_comments", return_value=[{"reply_id": "r1", "content": "hi"}]) as mock_cmt:
+            attached = bh.attach_comments_concurrent(posts_in, top_n_comments=5, max_comments_per_post=5)
+            self.assertEqual(attached, 1)
+            mock_cmt.assert_called_once_with("p5", max_comments=5)
+            self.assertEqual(len(posts_in[1]["comments"]), 1)
+            self.assertEqual(posts_in[0]["comments"], [])
+
+    def test_headless_spa_fallback_strict_non_bypass_and_batch_enrichment(self):
+        """开放 HTTP 200 JS/SPA 触发无头无图兜底，反爬/登录/付费门禁严格拦截且环境无 Playwright 时平滑降级。"""
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from platforms import external_link_extractor as ext
+
+        spa_shell_html = (
+            '<html><head><title>Toutiao Trending</title></head><body>'
+            '<div id="root"></div>'
+            + '<script src="/static/app.js"></script>'
+            + ("<!-- spa chunk -->" * 80)
+            + '</body></html>'
+        )
+        paywall_spa_html = spa_shell_html.replace('</head>', '<script type="application/ld+json">{"isAccessibleForFree":false}</script></head>')
+        turnstile_spa_html = spa_shell_html.replace('<body>', '<body><div class="cf-turnstile"></div>')
+
+        self.assertTrue(ext._looks_like_open_js_spa(spa_shell_html, "https://www.toutiao.com/trending/7714661238466154038/", "Toutiao Trending", 0))
+        self.assertFalse(ext._looks_like_open_js_spa(paywall_spa_html, "https://example.com/paid-story", "Paid", 0))
+        self.assertFalse(ext._looks_like_open_js_spa(turnstile_spa_html, "https://example.com/gated", "Gated", 0))
+        self.assertFalse(ext._looks_like_open_js_spa(spa_shell_html, "https://www.baidu.com/s?wd=hot", "Baidu", 0))
+        self.assertFalse(ext._looks_like_login_or_challenge_page("https://example.com/news/why-login-outage-happened", "Outage News", "Long report body " * 20))
+        self.assertTrue(ext._looks_like_login_or_challenge_page("https://passport.weibo.com/sso/signin", "Login", "Please sign in"))
+
+        def fake_get(url, headers=None, proxies=None, timeout=10, fallback_proxies=None):
+            if "toutiao.com/trending" in url:
+                return SimpleNamespace(status_code=200, headers={"content-type": "text/html"}, text=spa_shell_html, url=url)
+            if "waf-blocked.example" in url:
+                return SimpleNamespace(status_code=403, headers={"content-type": "text/html"}, text="Just a moment...", url=url)
+            if "redirect-login.example" in url:
+                return SimpleNamespace(status_code=200, headers={"content-type": "text/html"}, text=spa_shell_html, url="https://passport.weibo.com/sso/signin")
+            return SimpleNamespace(status_code=404, headers={"content-type": "text/html"}, text="not found", url=url)
+
+        captured_candidates = []
+
+        def fake_headless(candidates, timeout_ms=10000, max_chars=15000, max_pages=8):
+            captured_candidates.extend(candidates)
+            return {
+                "https://www.toutiao.com/trending/7714661238466154038/": {
+                    "url": "https://www.toutiao.com/trending/7714661238466154038/",
+                    "title": "头条热榜详情",
+                    "description": "热议摘要",
+                    "text": "完整渲染的开放 SPA 新闻正文详情内容。" * 15,
+                    "og_image": "https://p3.toutiaoimg.com/cover.jpg",
+                    "char_count": 300,
+                }
+            }
+
+        posts = [
+            {"content": {"text_content": "头条标题"}, "metadata": {"external_url": "https://www.toutiao.com/trending/7714661238466154038/"}, "media": {"images": []}},
+            {"content": {"text_content": "WAF 标题"}, "metadata": {"external_url": "https://waf-blocked.example/post"}, "media": {"images": []}},
+            {"content": {"text_content": "登录跳转"}, "metadata": {"external_url": "https://redirect-login.example/post"}, "media": {"images": []}},
+        ]
+
+        with patch("platforms.external_link_extractor._http_get_with_fallback", side_effect=fake_get), \
+             patch("platforms.external_link_extractor._fetch_articles_via_headless_browser", side_effect=fake_headless):
+            enriched = ext.enrich_posts_with_external_articles(posts, proxies={})
+
+        self.assertEqual(enriched, 1)
+        self.assertEqual([c["orig_url"] for c in captured_candidates], ["https://www.toutiao.com/trending/7714661238466154038/"])
+        self.assertIn("【原帖关联外链全文", posts[0]["content"]["text_content"])
+        self.assertEqual(posts[0]["media"]["images"], ["https://p3.toutiaoimg.com/cover.jpg"])
+        self.assertNotIn("【原帖关联外链全文", posts[1]["content"]["text_content"])
+        self.assertNotIn("【原帖关联外链全文", posts[2]["content"]["text_content"])
+
+        # 无 playwright 时平滑降级为空字典，绝不抛错
+        with patch("platforms.external_link_extractor.sync_playwright", None):
+            self.assertEqual(ext._fetch_articles_via_headless_browser(captured_candidates), {})
+
+    def test_refactored_guards_direct_router_cache_short_circuit_and_two_lanes(self):
+        """验证独立小号/子源冷却护栏、CoinDesk/见闻一步到位直达、30分钟复抓短路与双跑道调度拆分。"""
+        import tempfile
+        import time
+        from datetime import datetime, timedelta, timezone
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from common.post_utils import AccountIsolationError
+        from platforms import external_link_extractor as ext
+        from platforms import harvester_runner as hr
+        from platforms.harvesters.base_harvester import BasePlatformHarvester
+        from platforms.harvesters.rss_harvester import RssHarvester
+        from platforms.harvesters.runtime_guards import BurnerHealthGuard, SubSourceCooldownGuard
+
+        # 1. BurnerHealthGuard: physical isolation of x_myself & auto-unlock on fingerprint change
+        with self.assertRaises(AccountIsolationError):
+            BurnerHealthGuard("x", "x_burner_health_state.json", session_dir=r"W:\sessions\x_myself")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sess_dir = Path(tmpdir) / "x_xiaohao"
+            (sess_dir / "Default").mkdir(parents=True)
+            cookie_file = sess_dir / "Default" / "Cookies"
+            cookie_file.write_bytes(b"v1")
+            guard = BurnerHealthGuard("x", str(Path(tmpdir) / "burner.json"), session_dir=str(sess_dir))
+            guard.mark_cooldown("u1", reason="code 326", channel="HomeTimeline")
+            cooling, rem, reason = guard.check_cooldown("u1")
+            self.assertTrue(cooling)
+            self.assertGreater(rem, 0)
+            self.assertEqual(reason, "code 326")
+
+            # Simulate user refreshing cookies cleanly (fingerprint shifts -> auto unlock)
+            with patch.object(guard, "compute_fingerprint", return_value="u1:new_mtime"):
+                cooling2, _, _ = guard.check_cooldown("u1")
+                self.assertFalse(cooling2)
+
+            # 2. SubSourceCooldownGuard isolates 1 bad RSS feed (429) without warning/slowing healthy feeds
+            sub_guard = SubSourceCooldownGuard("rss", state_path=Path(tmpdir) / "sub_cd.json", base_cooldown_seconds=1800)
+            rh = RssHarvester(subsource_guard=sub_guard)
+            rss_ok_xml = (
+                '<?xml version="1.0"?><rss version="2.0"><channel><title>Good</title>'
+                '<item><title>Good Story Title</title><link>https://good.example/1</link>'
+                '<description>Detailed valid body text.</description></item></channel></rss>'
+            )
+            fake_cfg = {
+                "rss": {
+                    "enabled": True,
+                    "per_feed_limit": 5,
+                    "fetch_external_links": False,
+                    "feeds": [
+                        {"id": "good1", "name": "Good1", "url": "https://good1.example/rss", "enabled": True, "use_proxy": False},
+                        {"id": "good2", "name": "Good2", "url": "https://good2.example/rss", "enabled": True, "use_proxy": False},
+                        {"id": "bad429", "name": "Bad429", "url": "https://bad.example/rss", "enabled": True, "use_proxy": False},
+                    ],
+                }
+            }
+
+            def fake_rss_get(url, proxies=None, timeout=15):
+                if "bad.example" in url:
+                    return SimpleNamespace(status_code=429, content=b"")
+                return SimpleNamespace(status_code=200, content=rss_ok_xml.encode("utf-8"))
+
+            with patch("platforms.harvesters.rss_harvester.get_adapter_source_config", return_value=fake_cfg["rss"]), \
+                 patch.object(rh.session, "get", side_effect=fake_rss_get), \
+                 patch("platforms.harvesters.rss_harvester.normalize_and_enrich_posts_batch", side_effect=lambda ps, **kw: ps):
+                posts = rh.harvest({"download_media": False})
+            self.assertTrue(len(posts) >= 1)
+            self.assertEqual(rh.get_health_summary()["health_status"], "healthy")
+            self.assertTrue(sub_guard.is_cooling_down("bad429")[0])
+            self.assertFalse(sub_guard.is_cooling_down("good1")[0])
+
+        # 3. Direct-to-RSS CoinDesk (0 wasted _http_get_with_fallback probes!) & WallstreetCN JSON routing from Telegram
+        rss_xml = (
+            '<?xml version="1.0"?><rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">'
+            '<channel><item><title>CD Direct Title</title>'
+            '<link>https://www.coindesk.com/markets/2026/12/03/direct-hit</link>'
+            '<description>' + ("Direct official CoinDesk RSS summary without touching 429 HTML page. " * 2) + '</description>'
+            '<media:content url="https://cdn.sanity.io/cd.jpg" medium="image"/></item></channel></rss>'
+        )
+        with ext._COINDESK_RSS_LOCK:
+            ext._COINDESK_RSS_CACHE["fetched_at"] = 0.0
+            ext._COINDESK_RSS_CACHE["by_path"] = {}
+        with patch("platforms.external_link_extractor._http_get_with_fallback") as mock_http, \
+             patch("platforms.external_link_extractor.requests.get", return_value=SimpleNamespace(status_code=200, text=rss_xml)):
+            cd_res = ext.fetch_external_article("https://www.coindesk.com/markets/2026/12/03/direct-hit")
+            mock_http.assert_not_called()
+            self.assertIsNotNone(cd_res)
+            self.assertEqual(cd_res["og_image"], "https://cdn.sanity.io/cd.jpg")
+
+        tg_wscn = {
+            "source": "telegram",
+            "post_id": "tg_wscn_1",
+            "content": {"text_content": "见闻快讯"},
+            "metadata": {"external_url": "https://wallstreetcn.com/articles/3789012"},
+            "media": {"images": []},
+        }
+        wscn_json = {"data": {"title": "见闻深文", "content": "<p>" + ("宏观深度正文分析内容。" * 25) + "</p>", "image": {"uri": "https://img.wscn/1.png"}, "uri": "https://wallstreetcn.com/articles/3789012"}}
+        with patch("platforms.harvesters.wallstreetcn_harvester.requests.get", return_value=SimpleNamespace(status_code=200, json=lambda: wscn_json)):
+            w_cnt = ext.enrich_posts_with_external_articles([tg_wscn], proxies={})
+            self.assertEqual(w_cnt, 1)
+            self.assertIn("宏观深度正文分析内容", tg_wscn["content"]["text_content"])
+            self.assertEqual(tg_wscn["media"]["images"], ["https://img.wscn/1.png"])
+
+        # 4. Pre-enrichment DB short-circuit & healthy skipped-fresh accounting
+        class _DummyHarv(BasePlatformHarvester):
+            SOURCE_NAME = "telegram"
+            def fetch_hot_or_recommended(self, count=20, **kwargs):
+                return []
+            def harvest(self, config=None):
+                return []
+
+        now_utc = datetime.now(timezone.utc)
+        existing_db = {
+            "tg_fresh": {
+                "post_id": "tg_fresh",
+                "db_update_time": now_utc - timedelta(minutes=5),
+                "content": {"text_content": "old"},
+                "metadata": {"platform_extra": {}},
+                "media": {},
+            },
+            "tg_aged_ok": {
+                "post_id": "tg_aged_ok",
+                "db_update_time": now_utc - timedelta(hours=2),
+                "content": {"text_content": "Title\n\n【原帖关联外链全文 | 来源: x.com】\nCached body"},
+                "metadata": {"platform_extra": {"external_link_enriched": True}},
+                "media": {"images": ["https://img/a.jpg"], "local_mapping": {"https://img/a.jpg": "a.jpg"}},
+            },
+            "tg_dead_link": {
+                "post_id": "tg_dead_link",
+                "db_update_time": now_utc - timedelta(hours=1),
+                "content": {"text_content": "Short"},
+                "metadata": {"platform_extra": {"external_link_status": "failed_or_empty", "external_link_checked_at": int(time.time()) - 600}},
+                "media": {},
+            },
+        }
+        dh = _DummyHarv(proxies={})
+        in_posts = [
+            {"post_id": "tg_fresh", "content": {"text_content": "Title"}, "metadata": {"platform_extra": {}}, "media": {}},
+            {"post_id": "tg_aged_ok", "content": {"text_content": "Title"}, "metadata": {"platform_extra": {}}, "media": {}},
+            {"post_id": "tg_dead_link", "content": {"text_content": "Short"}, "metadata": {"platform_extra": {"external_url": "https://dead.example/403"}}, "media": {}},
+        ]
+        filtered = dh.apply_existing_post_cache(
+            in_posts,
+            {
+                "_existing_lookup": lambda src, pids: existing_db,
+                "re_poll_refresh_seconds": 1800,
+                "failed_link_retry_seconds": 86400,
+            },
+        )
+        self.assertEqual([p["post_id"] for p in filtered], ["tg_aged_ok", "tg_dead_link"])
+        self.assertEqual(dh.last_skipped_fresh_count, 1)
+        self.assertTrue(filtered[0]["metadata"]["platform_extra"]["external_link_enriched"])
+        self.assertIn("Cached body", filtered[0]["content"]["text_content"])
+        self.assertTrue(filtered[1]["metadata"]["platform_extra"]["external_link_skip_retry"])
+        self.assertEqual(ext.enrich_posts_with_external_articles([filtered[1]], proxies={}), 0)
+
+        dh.last_skipped_fresh_count = 15
+        summary = hr._summarize_platform_execution("telegram", {"download_media": True}, dh, [], {"new_count": 0, "updated_count": 0}, 1.2)
+        self.assertEqual(summary["status"], "ok")
+        self.assertEqual(summary["alerts"], [])
+
+        # 5. Two-lane concurrency: hn/binance/okx run concurrently; only x/reddit serialize
+        conc_lane, ser_lane = hr.split_execution_lanes(["telegram", "hackernews", "binance", "okx", "x", "reddit"])
+        self.assertEqual(conc_lane, ["telegram", "hackernews", "binance", "okx"])
+        self.assertEqual(ser_lane, ["x", "reddit"])
+
 
 if __name__ == "__main__":
     unittest.main()

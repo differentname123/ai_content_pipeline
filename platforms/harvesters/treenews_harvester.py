@@ -8,6 +8,7 @@ TreeNews (Tree of Alpha) 加密与金融秒级快讯 API 适配器 (TreeNewsHarv
   重要度标记与附带图片，并支持按需抓取外链正文。
 """
 import logging
+import re
 import time
 from typing import Any, Dict, List, Optional
 
@@ -20,7 +21,7 @@ from common.common_utils import (
 )
 from platforms.external_link_extractor import (
     enrich_posts_with_external_articles,
-    is_fetchable_external_article_url,
+    is_enrichable_link_url,
 )
 from platforms.harvesters.base_harvester import BasePlatformHarvester
 from platforms.harvesters.news_source_config import get_adapter_source_config
@@ -94,11 +95,13 @@ class TreeNewsHarvester(BasePlatformHarvester):
             "url": url or "https://news.treeofalpha.com/",
             "lang": "en",
         })
+        x_status_url = url if re.search(r"https?://(?:www\.)?(?:x\.com|twitter\.com)/[A-Za-z0-9_]+/status/\d{15,22}", url, re.I) else None
         item["metadata"]["platform_extra"].update({
             "sub_source_id": src_name.lower(),
             "sub_source_name": src_name,
             "category": "crypto",
-            "external_url": url if is_fetchable_external_article_url(url) else None,
+            "external_url": url if is_enrichable_link_url(url) else None,
+            "x_status_url": x_status_url,
             "treenews_source": src_name,
             "importance": raw.get("importance"),
             "kind": raw.get("kind"),
@@ -183,14 +186,18 @@ class TreeNewsHarvester(BasePlatformHarvester):
 
         posts = self.fetch_hot_or_recommended(count=limit, use_proxy=use_proxy)
         self.last_channel_stats = {"treenews_api": len(posts)}
+        posts = self.apply_existing_post_cache(posts, cfg)
         if fetch_ext and posts:
             short_targets = [
                 p for p in posts
                 if len(str((p.get("content") or {}).get("text_content") or "")) < 400
+                or ((p.get("metadata") or {}).get("platform_extra") or {}).get("x_status_url")
+                or "coindesk.com" in str(((p.get("metadata") or {}).get("platform_extra") or {}).get("external_url") or "").lower()
             ]
             if short_targets:
                 ext_cnt = enrich_posts_with_external_articles(short_targets, proxies=self.proxies)
-                self.last_channel_stats["外链正文富化"] = ext_cnt
+                if ext_cnt > 0:
+                    self.last_channel_stats["外链正文富化"] = ext_cnt
 
         final_posts = self.normalize_batch(posts, download_media=download_media)
         self.audit_posts_quality(

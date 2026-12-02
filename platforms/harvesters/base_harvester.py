@@ -16,6 +16,8 @@ import logging
 import re
 import time
 from abc import ABC, abstractmethod
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from common.common_utils import (
@@ -142,6 +144,7 @@ class BasePlatformHarvester(ABC):
         self.last_channel_stats: Dict[str, int] = {}
         self.last_search_note: str = ""
         self.last_quality_report: Dict[str, Any] = {}
+        self.last_skipped_fresh_count: int = 0
 
     # ==========================================================================
     # 平台异常感知与健康度追踪（严禁子通道失败静默吞没）
@@ -150,6 +153,7 @@ class BasePlatformHarvester(ABC):
         """每次执行新一轮 `harvest` 或 `search_or_topic_posts` 前清空单轮异常记录（保留初始化期鉴权告警）。"""
         self.health_issues = [x for x in self.health_issues if x.get("persistent")]
         self.last_quality_report = {}
+        self.last_skipped_fresh_count = 0
 
     def record_health_issue(
         self,
@@ -371,6 +375,167 @@ class BasePlatformHarvester(ABC):
         """原语 4：拉取指定帖子底下的前排高赞评论（神评树）"""
         logger.debug(f"[{self.SOURCE_NAME}] 当前适配器未启用 fetch_post_comments (post_id={post_id})")
         return []
+
+    def attach_comments_concurrent(
+        self,
+        posts: List[Dict[str, Any]],
+        top_n_comments: int = 12,
+        max_comments_per_post: int = 10,
+        max_workers: int = 4,
+    ) -> int:
+        """为高互动热帖并发补齐前排评论（跳过 0 评论帖，失败静默容错不影响主流程）。"""
+        if top_n_comments <= 0 or not posts:
+            return 0
+        # 【保留过滤原因说明】已知 0 评论或已有评论帖短路跳过，避免对无评论帖发起无效评论请求拖慢周期。
+        candidates = [
+            p for p in posts
+            if isinstance(p, dict)
+            and p.get("post_id")
+            and not (p.get("comments") or [])
+            and safe_int((p.get("engagement") or {}).get("comment_count"), 0) > 0
+        ]
+        if not candidates:
+            return 0
+        candidates.sort(
+            key=lambda p: (
+                safe_int((p.get("engagement") or {}).get("comment_count"), 0) * 3
+                + safe_int((p.get("engagement") or {}).get("like_count"), 0)
+            ),
+            reverse=True,
+        )
+        targets = candidates[:top_n_comments]
+        attached_posts = 0
+        with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(targets)))) as pool:
+            fut_map = {
+                pool.submit(self.fetch_post_comments, str(p["post_id"]), max_comments=max_comments_per_post): p
+                for p in targets
+            }
+            for fut in as_completed(fut_map):
+                post = fut_map[fut]
+                try:
+                    cmts = fut.result() or []
+                except Exception as e:
+                    logger.debug(f"[{self.SOURCE_NAME}] 并发补评异常 ({post.get('post_id')}): {e}")
+                    cmts = []
+                if cmts:
+                    post["comments"] = cmts
+                    attached_posts += 1
+        return attached_posts
+
+    @staticmethod
+    def _datetime_to_unix_ts(val: Any) -> int:
+        if val is None:
+            return 0
+        if isinstance(val, (int, float)):
+            return int(val)
+        if isinstance(val, datetime):
+            dt = val if val.tzinfo is not None else val.replace(tzinfo=timezone.utc)
+            return int(dt.timestamp())
+        return 0
+
+    def apply_existing_post_cache(
+        self,
+        posts: List[Dict[str, Any]],
+        config: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        在二次深挖（抓外链、抓评论、下图片）前批量比对 MongoDB 库内现状，避免重复做无用功：
+        - 距上次入库刷新未满 `re_poll_refresh_seconds`（默认 1800s）的老帖：本轮直接短路跳过，不重抓外链/评论也不写冗余快照；
+        - 已超刷新窗口的老帖：保留入队列以刷新最新流量指标与增速，同时直接复用库内已有外链全文/死链冷却标记/本地图片映射（0 网络重爬）。
+        """
+        self.last_skipped_fresh_count = 0
+        lookup_fn = (config or {}).get("_existing_lookup")
+        if not callable(lookup_fn) or not posts:
+            return posts
+
+        post_ids = [str(p.get("post_id") or "").strip() for p in posts if isinstance(p, dict) and p.get("post_id")]
+        if not post_ids:
+            return posts
+
+        try:
+            existing_map = lookup_fn(self.SOURCE_NAME, post_ids) or {}
+        except Exception as e:
+            logger.debug(f"[{self.SOURCE_NAME}] 预检库内缓存异常，回退全量流程: {e}")
+            return posts
+
+        if not existing_map:
+            return posts
+
+        re_poll_sec = safe_int((config or {}).get("re_poll_refresh_seconds"), 1800)
+        failed_retry_sec = safe_int((config or {}).get("failed_link_retry_seconds"), 86400)
+        now_ts = int(time.time())
+
+        active: List[Dict[str, Any]] = []
+        skipped_fresh = 0
+        for p in posts:
+            if not isinstance(p, dict):
+                continue
+            pid = str(p.get("post_id") or "").strip()
+            old_doc = existing_map.get(pid) if pid else None
+            if not isinstance(old_doc, dict):
+                active.append(p)
+                continue
+
+            last_upd_ts = self._datetime_to_unix_ts(old_doc.get("db_update_time"))
+            age_s = (now_ts - last_upd_ts) if last_upd_ts > 0 else 10**9
+
+            # 【保留过滤原因说明】老帖流量快照冷却短路：
+            # 同一帖子距上次入库更新不足 re_poll_refresh_seconds（默认30分钟）时，免去重复抓外链、重复拉评论与冗余数据库写入；
+            # 超过该时间窗口后会自动重新放行以刷新 likes_per_hour / views_per_hour 热度走势。
+            if re_poll_sec > 0 and age_s < re_poll_sec:
+                skipped_fresh += 1
+                continue
+
+            old_text = str((old_doc.get("content") or {}).get("text_content") or "")
+            old_extra = ((old_doc.get("metadata") or {}).get("platform_extra")) or {}
+            already_enriched = ("【原帖关联外链全文" in old_text) or bool(old_extra.get("external_link_enriched"))
+            checked_at = safe_int(old_extra.get("external_link_checked_at"), 0)
+            dead_link_cooling = (
+                (not already_enriched)
+                and (old_extra.get("external_link_status") == "failed_or_empty")
+                and (failed_retry_sec > 0)
+                and (checked_at > 0)
+                and ((now_ts - checked_at) < failed_retry_sec)
+            )
+
+            meta = p.setdefault("metadata", {})
+            extra = meta.setdefault("platform_extra", {})
+            if already_enriched:
+                cnt = p.setdefault("content", {})
+                cur_txt = str(cnt.get("text_content") or "")
+                if "【原帖关联外链全文" not in cur_txt and old_text:
+                    cnt["text_content"] = old_text
+                meta["external_link_enriched"] = True
+                if isinstance(extra, dict):
+                    extra["external_link_enriched"] = True
+                old_media = old_doc.get("media") or {}
+                cur_media = p.setdefault("media", {})
+                cur_imgs = list(cur_media.get("images") or [])
+                for u in (old_media.get("images") or []):
+                    if u and u not in cur_imgs:
+                        cur_imgs.append(u)
+                if cur_imgs:
+                    cur_media["images"] = cur_imgs
+                if not cur_media.get("cover_image") and old_media.get("cover_image"):
+                    cur_media["cover_image"] = old_media.get("cover_image")
+            elif dead_link_cooling and isinstance(extra, dict):
+                extra["external_link_skip_retry"] = True
+                extra["external_link_checked_at"] = checked_at
+                extra["external_link_status"] = "failed_or_empty"
+
+            old_mapping = (old_doc.get("media") or {}).get("local_mapping") or {}
+            if old_mapping:
+                cur_media = p.setdefault("media", {})
+                cur_map = cur_media.setdefault("local_mapping", {})
+                for k_u, v_p in old_mapping.items():
+                    cur_map.setdefault(k_u, v_p)
+
+            active.append(p)
+
+        self.last_skipped_fresh_count = skipped_fresh
+        if skipped_fresh > 0:
+            self.last_channel_stats["库内鲜活跳过"] = skipped_fresh
+        return active
 
     # ==========================================================================
     # 本平台差异抹平与价值过滤通用工具

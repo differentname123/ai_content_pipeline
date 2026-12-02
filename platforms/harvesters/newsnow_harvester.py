@@ -29,10 +29,6 @@ from common.common_utils import (
 from platforms.external_link_extractor import EXTERNAL_TEXT_MARKER, enrich_posts_with_external_articles
 from platforms.harvesters.base_harvester import BasePlatformHarvester
 from platforms.harvesters.news_source_config import get_adapter_source_config
-from platforms.harvesters.wallstreetcn_harvester import (
-    apply_wallstreetcn_article_to_post,
-    fetch_wallstreetcn_article_json,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -45,9 +41,11 @@ DEFAULT_UA = (
 NEWSNOW_ENTIRE_URL = "https://newsnow.busiyi.world/api/s/entire"
 NEWSNOW_SINGLE_URL = "https://newsnow.busiyi.world/api/s"
 
-# 【保留过滤原因说明】跳过热搜跳转页与已知纯前端 SPA 链接的二次外链抓取：
-# `s.weibo.com`、`baidu.com/s`、`douyin.com/hot` 等为搜索结果页，无固定新闻正文；`api3.cls.cn/share/article` 为纯前端渲染壳，
-# 抓回来仅空壳 HTML，跳过可避免无效网络超时。
+# 【保留过滤原因说明】跳过热搜搜索跳转页与无真实静态正文的前端壳页：
+# `s.weibo.com`、`baidu.com/s`、`douyin.com/hot`、`search.bilibili.com` 为热搜词搜索页；
+# `wallstreetcn.com/livenews` 为纯前端快讯壳（正文已由 WallstreetCNHarvester 走 JSON 接口拉取）；
+# `zhihu.com` / `v2ex.com` 免登外链固定 403 反爬拦截，跳过无效请求可提升整批响应速度；
+# 而 `www.cls.cn`、`api3.cls.cn`、`github.com` 经实测均可稳定抓回 500~15000 字详情或 README，已开放抓正文。
 _SKIP_ENRICH_HOSTS = (
     "s.weibo.com",
     "weibo.com",
@@ -55,20 +53,23 @@ _SKIP_ENRICH_HOSTS = (
     "baidu.com",
     "www.douyin.com",
     "douyin.com",
-    "api3.cls.cn",
-    "www.cls.cn",
     "search.bilibili.com",
     "www.zhihu.com",
     "v2ex.com",
-    "github.com",
 )
 
 
 def _is_enrichable_newsnow_url(url: str) -> bool:
-    if not url or not str(url).startswith(("http://", "https://")):
+    u_str = str(url or "").strip()
+    if not u_str.startswith(("http://", "https://")):
         return False
-    host = urlparse(str(url)).netloc.lower()
-    return not any(h == host or host.endswith("." + h) for h in _SKIP_ENRICH_HOSTS)
+    sp = urlparse(u_str)
+    host = sp.netloc.lower()
+    if any(h == host or host.endswith("." + h) for h in _SKIP_ENRICH_HOSTS):
+        return False
+    if "wallstreetcn.com" in host and "/livenews/" in sp.path.lower():
+        return False
+    return True
 
 
 class NewsNowHarvester(BasePlatformHarvester):
@@ -219,47 +220,21 @@ class NewsNowHarvester(BasePlatformHarvester):
         enrich_wscn = bool(cfg.get("enrich_wallstreetcn_articles", True))
         enrich_ext = bool(cfg.get("enrich_article_links", True))
 
-        wscn_targets: List[Tuple[Dict[str, Any], str]] = []
-        ext_targets: List[Dict[str, Any]] = []
-
+        targets: List[Dict[str, Any]] = []
         for p in posts:
             cur_txt = str((p.get("content") or {}).get("text_content") or "")
             if EXTERNAL_TEXT_MARKER in cur_txt:
                 continue
             meta = p.get("metadata") or {}
+            extra = meta.get("platform_extra") or {}
             url = str(meta.get("url") or "")
-            m = re.search(r"wallstreetcn\.com/articles/(\d+)", url)
-            if m and enrich_wscn:
-                wscn_targets.append((p, m.group(1)))
-            elif enrich_ext and (meta.get("platform_extra") or {}).get("external_url"):
-                ext_targets.append(p)
+            is_wscn = bool(re.search(r"wallstreetcn\.com/articles/(\d+)", url))
+            if (is_wscn and enrich_wscn) or (not is_wscn and enrich_ext and extra.get("external_url")):
+                targets.append(p)
 
-        enriched = 0
-        if wscn_targets:
-            with ThreadPoolExecutor(max_workers=min(6, len(wscn_targets))) as pool:
-                fut_map = {
-                    pool.submit(fetch_wallstreetcn_article_json, aid, proxies={}): p
-                    for p, aid in wscn_targets
-                }
-                for fut in as_completed(fut_map):
-                    post = fut_map[fut]
-                    art = fut.result()
-                    if apply_wallstreetcn_article_to_post(post, art):
-                        enriched += 1
-
-        if ext_targets:
-            # 区分国内直连新闻页与海外链接
-            direct_ext = [
-                p for p in ext_targets
-                if any(d in str((p.get("metadata") or {}).get("url") or "").lower() for d in ("ithome.com", "thepaper.cn", "ifeng.com", "sspai.com", "solidot.org"))
-            ]
-            proxy_ext = [p for p in ext_targets if p not in direct_ext]
-            if direct_ext:
-                enriched += enrich_posts_with_external_articles(direct_ext, proxies={})
-            if proxy_ext:
-                enriched += enrich_posts_with_external_articles(proxy_ext, proxies=self.proxies)
-
-        return enriched
+        if not targets:
+            return 0
+        return enrich_posts_with_external_articles(targets, proxies=self.proxies)
 
     def fetch_hot_or_recommended(
         self,
@@ -354,6 +329,7 @@ class NewsNowHarvester(BasePlatformHarvester):
         self._last_board_counts = {}
         all_posts = self.fetch_hot_or_recommended(count=per_board_limit, sources=active_sources, use_proxy=use_proxy)
         self.last_channel_stats = dict(self._last_board_counts)
+        all_posts = self.apply_existing_post_cache(all_posts, cfg)
 
         enriched_cnt = self._enrich_articles(all_posts, cfg)
         self.last_channel_stats["外链正文富化"] = enriched_cnt

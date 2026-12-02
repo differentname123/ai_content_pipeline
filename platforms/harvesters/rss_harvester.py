@@ -34,6 +34,7 @@ from common.common_utils import (
 from platforms.external_link_extractor import enrich_posts_with_external_articles
 from platforms.harvesters.base_harvester import BasePlatformHarvester
 from platforms.harvesters.news_source_config import get_adapter_source_config
+from platforms.harvesters.runtime_guards import SubSourceCooldownGuard
 
 logger = logging.getLogger(__name__)
 
@@ -186,10 +187,15 @@ class RssHarvester(BasePlatformHarvester):
 
     SOURCE_NAME = PLATFORM_RSS
 
-    def __init__(self, proxies: Optional[Dict[str, str]] = None):
+    def __init__(
+        self,
+        proxies: Optional[Dict[str, str]] = None,
+        subsource_guard: Optional[SubSourceCooldownGuard] = None,
+    ):
         super().__init__(proxies=proxies)
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": DEFAULT_UA})
+        self._subsource_guard = subsource_guard or SubSourceCooldownGuard("rss")
 
     def _fetch_single_feed(
         self,
@@ -314,13 +320,16 @@ class RssHarvester(BasePlatformHarvester):
         fetch_external_links: bool = True,
         external_link_min_chars: int = 800,
         download_media: bool = True,
+        config: Optional[Dict[str, Any]] = None,
     ) -> Tuple[List[Dict[str, Any]], int]:
         if not posts:
             return [], 0
 
-        # 按源是否走代理分成直连组与代理组，避免国内站点经代理失败或海外站点直连超时
-        direct_ext_targets: List[Dict[str, Any]] = []
-        proxy_ext_targets: List[Dict[str, Any]] = []
+        posts = self.apply_existing_post_cache(posts, config)
+        if not posts:
+            return [], 0
+
+        ext_targets: List[Dict[str, Any]] = []
         if fetch_external_links:
             for p in posts:
                 extra = (p.get("metadata") or {}).get("platform_extra") or {}
@@ -331,16 +340,9 @@ class RssHarvester(BasePlatformHarvester):
                 # 部分 RSS（如 IT之家/Full-feed）自身已带 >800 字完整正文，跳过二次抓取可减少一半以上无效网络请求。
                 if cur_len >= external_link_min_chars and (p.get("media") or {}).get("images"):
                     continue
-                if extra.get("use_proxy", True):
-                    proxy_ext_targets.append(p)
-                else:
-                    direct_ext_targets.append(p)
+                ext_targets.append(p)
 
-        enriched_cnt = 0
-        if proxy_ext_targets:
-            enriched_cnt += enrich_posts_with_external_articles(proxy_ext_targets, proxies=self.proxies)
-        if direct_ext_targets:
-            enriched_cnt += enrich_posts_with_external_articles(direct_ext_targets, proxies={})
+        enriched_cnt = enrich_posts_with_external_articles(ext_targets, proxies=self.proxies) if ext_targets else 0
 
         direct_posts = [p for p in posts if not (((p.get("metadata") or {}).get("platform_extra") or {}).get("use_proxy", True))]
         proxy_posts = [p for p in posts if ((p.get("metadata") or {}).get("platform_extra") or {}).get("use_proxy", True)]
@@ -429,31 +431,51 @@ class RssHarvester(BasePlatformHarvester):
 
         self.last_channel_stats = {}
         by_id: Dict[str, Dict[str, Any]] = {}
-        if active_feeds:
-            with ThreadPoolExecutor(max_workers=min(10, len(active_feeds))) as pool:
+        guard = cfg.get("_subsource_guard") or self._subsource_guard
+        run_feeds: List[Dict[str, Any]] = []
+        for fcfg in active_feeds:
+            fid = str(fcfg.get("id") or "rss").strip()
+            cooling, _, _ = guard.is_cooling_down(fid)
+            if cooling:
+                self.last_channel_stats[f"{fid}(冷却)"] = 0
+                continue
+            run_feeds.append(fcfg)
+
+        failed_feeds: List[Tuple[str, str]] = []
+        if run_feeds:
+            with ThreadPoolExecutor(max_workers=min(10, len(run_feeds))) as pool:
                 fut_map = {
                     pool.submit(self._fetch_single_feed, fcfg, per_feed_limit): fcfg
-                    for fcfg in active_feeds
+                    for fcfg in run_feeds
                 }
                 for fut in as_completed(fut_map):
                     fid, posts, err = fut.result()
                     self.last_channel_stats[fid] = len(posts)
                     if err:
-                        self.record_health_issue(
-                            code="FEED_FETCH_ERROR",
-                            message=f"RSS 订阅源 [{fid}] 拉取失败: {err}",
-                            level="warning",
-                            channel=fid,
-                        )
+                        failed_feeds.append((fid, err))
+                        if any(tok in err for tok in ("429", "403", "Timeout")):
+                            guard.record_failure(fid, err)
                     elif not posts:
                         self.record_health_issue(
                             code="FEED_EMPTY",
                             message=f"RSS 订阅源 [{fid}] 返回 0 条有效内容",
-                            level="warning",
+                            level="info",
                             channel=fid,
                         )
+                    else:
+                        guard.record_success(fid)
                     for p in posts:
                         by_id[p["post_id"]] = p
+
+        if failed_feeds:
+            severe = (not by_id) or (len(failed_feeds) >= max(3, int(len(active_feeds) * 0.2)))
+            for fid, err in failed_feeds:
+                self.record_health_issue(
+                    code="FEED_FETCH_ERROR" if severe else "SUBSOURCE_COOLDOWN",
+                    message=f"RSS 订阅源 [{fid}] 拉取失败: {err}（已按单子源独立冷却，不影响其余健康源）",
+                    level="warning" if severe else "info",
+                    channel=fid,
+                )
 
         raw_posts = list(by_id.values())
         final_posts, enriched_cnt = self._enrich_and_normalize(
@@ -461,6 +483,7 @@ class RssHarvester(BasePlatformHarvester):
             fetch_external_links=fetch_ext,
             external_link_min_chars=ext_min_chars,
             download_media=download_media,
+            config=cfg,
         )
         self.last_channel_stats["外链正文富化"] = enriched_cnt
 

@@ -71,6 +71,7 @@
 本最高准则仅约束全局通用工程与迭代原则；修改或排查具体平台、模块前，**必须同步查阅对应专项经验与红线文档**（后续新增独立模块或平台，均可继续独立沉淀专项文档，避免膨胀污染最高准则）：
 
 - [`CORE_MODULE_RULES.md`](./CORE_MODULE_RULES.md)：采集层（`platforms/`）、账号安全隔离、多模态内容流水线（`content_pipeline/`）与公共工程底座具体硬红线
+- [`DATA_SOURCE_EXPECTATIONS.md`](./DATA_SOURCE_EXPECTATIONS.md)：全量 11 个活跃数据源（+2 预留槽位）采集期望、边界规格、故意不做清单与长期运维复盘规范
 - [`BINANCE_SQUARE_OPERATIONS.md`](./BINANCE_SQUARE_OPERATIONS.md)：币安广场实证流量诊断与运营守则
 - [`X_PLATFORM_OPERATIONS.md`](./X_PLATFORM_OPERATIONS.md)：X (Twitter) 平台实证机制、风控红线与自动化运营守则
 - [`x_growth/EXPERIMENT_NOTES.md`](./x_growth/EXPERIMENT_NOTES.md)：X 增长模块线上实验复盘记录

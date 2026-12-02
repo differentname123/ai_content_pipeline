@@ -380,11 +380,20 @@ class BinanceHarvester(BasePlatformHarvester):
                 if self.is_valuable_post(p, cfg):
                     by_id[p["post_id"]] = p
 
-        final_posts = self.normalize_batch(list(by_id.values()), download_media=download_media)
+        active_posts = self.apply_existing_post_cache(list(by_id.values()), cfg)
+        top_n_comments = safe_int(cfg.get("fetch_comments_for_top_n"), 12)
+        if top_n_comments > 0 and active_posts:
+            self.attach_comments_concurrent(
+                active_posts,
+                top_n_comments=top_n_comments,
+                max_comments_per_post=safe_int(cfg.get("max_comments_per_post"), 10),
+                max_workers=4,
+            )
+        final_posts = self.normalize_batch(active_posts, download_media=download_media) if active_posts else []
         self.audit_posts_quality(
             final_posts,
             scene="harvest",
-            expect_comments=True,
+            expect_comments=(top_n_comments > 0),
             expect_media_download=download_media,
             max_fresh_age_hours=168,
         )

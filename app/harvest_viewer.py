@@ -54,6 +54,9 @@ from platforms.harvesters.news_source_config import load_news_sources_config
 
 TZ_CN = timezone(timedelta(hours=8))
 STATIC_DIR = Path(__file__).resolve().parent / "static" / "harvest_viewer"
+# 在 IDE 中直接修改默认监听地址与端口后点击运行即可启动
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8765
 
 logger = setup_logger(app_name="harvest_viewer")
 
@@ -914,7 +917,11 @@ class HarvestViewerService:
                 scfg = dict(raw_cfg.get(src) or {})
                 items_key = "feeds" if "feeds" in scfg else ("channels" if "channels" in scfg else ("sources" if "sources" in scfg else None))
                 entries = list(scfg.get(items_key) or []) if items_key else []
-                enabled_cnt = sum(1 for x in entries if isinstance(x, dict) and x.get("enabled", True))
+                enabled_cnt = sum(
+                    1
+                    for x in entries
+                    if (isinstance(x, dict) and x.get("enabled", True)) or (isinstance(x, str) and x.strip())
+                )
                 is_enabled = bool(PLATFORM_SWITCHES.get(src, scfg.get("enabled", True)))
                 news_adapters[src] = {
                     "enabled": is_enabled,
@@ -1201,8 +1208,8 @@ def create_http_server(
 
 def main(argv: Optional[List[str]] = None) -> None:
     parser = argparse.ArgumentParser(description="多源情报与社媒采集数据浏览台")
-    parser.add_argument("--host", type=str, default="127.0.0.1", help="监听地址，默认 127.0.0.1")
-    parser.add_argument("--port", type=int, default=8765, help="监听端口，默认 8765")
+    parser.add_argument("--host", type=str, default=DEFAULT_HOST, help=f"监听地址，默认 {DEFAULT_HOST}")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"监听端口，默认 {DEFAULT_PORT}")
     args = parser.parse_args(argv)
 
     server = create_http_server(host=args.host, port=args.port)

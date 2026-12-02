@@ -49,7 +49,6 @@ except ImportError:
     cffi_requests = None
 
 from common.common_utils import (
-    DEFAULT_RUNTIME_DIR,
     PLATFORM_REDDIT,
     clean_post_text,
     normalize_publish_timestamp,
@@ -61,6 +60,7 @@ from platforms.external_link_extractor import (
     is_fetchable_external_article_url,
 )
 from platforms.harvesters.base_harvester import BasePlatformHarvester
+from platforms.harvesters.runtime_guards import BurnerHealthGuard
 from platforms.x_api import (
     extract_domain_cookies_from_user_data_dir,
     invalidate_burner_cookie_cache,
@@ -73,8 +73,6 @@ FIREFOX_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101
 CHROME_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
 
 REDDIT_BURNER_COOLDOWN_SECONDS = 6 * 3600
-_REDDIT_BURNER_HEALTH_STATE_PATH: Path = DEFAULT_RUNTIME_DIR / "reddit_burner_health_state.json"
-_REDDIT_BURNER_HEALTH_LOCK = threading.Lock()
 
 # 覆盖全球突发新闻、科技/AI巨头、商业吃瓜、美股期权与加密圈的 15 大黄金板块
 DEFAULT_GOLDMINE_SUBREDDITS = [
@@ -354,6 +352,12 @@ class RedditHarvester(BasePlatformHarvester):
                 required_any_names=("reddit_session", "token_v2"),
             )
         self.burner_cookies = burner_cookies or ""
+        self._burner_guard = BurnerHealthGuard(
+            platform="reddit",
+            state_filename="reddit_burner_health_state.json",
+            session_dir=self.burner_user_data_dir,
+            cooldown_seconds=REDDIT_BURNER_COOLDOWN_SECONDS,
+        )
 
         if not self.has_burner_account and not self._explicit_zero_auth:
             self.record_health_issue(
@@ -369,56 +373,23 @@ class RedditHarvester(BasePlatformHarvester):
 
     def _burner_state_fingerprint(self) -> str:
         cookie_tail = self.burner_cookies[-24:] if self.burner_cookies else ""
-        mtime_part = "0"
-        if self.burner_user_data_dir:
-            for cand in (
-                os.path.join(self.burner_user_data_dir, "Default", "Network", "Cookies"),
-                os.path.join(self.burner_user_data_dir, "Default", "Cookies"),
-            ):
-                if os.path.exists(cand):
-                    try:
-                        mtime_part = str(int(os.path.getmtime(cand)))
-                    except OSError:
-                        pass
-                    break
-        return f"{cookie_tail}:{mtime_part}"
+        return self._burner_guard.compute_fingerprint(cookie_tail)
 
     def _is_burner_cooling_down(self) -> Tuple[bool, int, str]:
         if not self.has_burner_account:
             return False, 0, ""
-        try:
-            with _REDDIT_BURNER_HEALTH_LOCK:
-                if not _REDDIT_BURNER_HEALTH_STATE_PATH.exists():
-                    return False, 0, ""
-                state = json.loads(_REDDIT_BURNER_HEALTH_STATE_PATH.read_text(encoding="utf-8") or "{}")
-            until_ts = safe_int(state.get("cooldown_until_ts"), 0)
-            now_ts = int(time.time())
-            if until_ts <= now_ts:
-                return False, 0, ""
-            if state.get("fingerprint") and state.get("fingerprint") != self._burner_state_fingerprint():
-                return False, 0, ""
-            return True, until_ts - now_ts, str(state.get("reason") or "401/403")
-        except Exception:
-            return False, 0, ""
+        cookie_tail = self.burner_cookies[-24:] if self.burner_cookies else ""
+        return self._burner_guard.check_cooldown("reddit_burner", token_hint=cookie_tail)
 
     def _mark_burner_cooldown(self, reason: str, channel: str = "reddit_auth") -> None:
-        now_ts = int(time.time())
-        until_ts = now_ts + REDDIT_BURNER_COOLDOWN_SECONDS
-        payload = {
-            "updated_at_ts": now_ts,
-            "cooldown_until_ts": until_ts,
-            "reason": str(reason or "Reddit auth blocked"),
-            "fingerprint": self._burner_state_fingerprint(),
-        }
-        try:
-            with _REDDIT_BURNER_HEALTH_LOCK:
-                _REDDIT_BURNER_HEALTH_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-                _REDDIT_BURNER_HEALTH_STATE_PATH.write_text(
-                    json.dumps(payload, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
-                )
-        except Exception as e:
-            logger.debug(f"[Reddit适配器] 写入冷却状态失败: {e}")
+        cookie_tail = self.burner_cookies[-24:] if self.burner_cookies else ""
+        self._burner_guard.mark_cooldown(
+            account_key="reddit_burner",
+            reason=reason,
+            channel=channel,
+            status="cooldown",
+            token_hint=cookie_tail,
+        )
         invalidate_burner_cookie_cache(self.burner_user_data_dir)
         self.record_health_issue(
             code="REDDIT_BURNER_COOLDOWN_ENTERED",
@@ -428,14 +399,7 @@ class RedditHarvester(BasePlatformHarvester):
         )
 
     def _mark_burner_healthy(self) -> None:
-        try:
-            with _REDDIT_BURNER_HEALTH_LOCK:
-                if _REDDIT_BURNER_HEALTH_STATE_PATH.exists():
-                    state = json.loads(_REDDIT_BURNER_HEALTH_STATE_PATH.read_text(encoding="utf-8") or "{}")
-                    if safe_int(state.get("cooldown_until_ts"), 0) > 0:
-                        _REDDIT_BURNER_HEALTH_STATE_PATH.unlink(missing_ok=True)
-        except Exception:
-            pass
+        self._burner_guard.mark_healthy("reddit_burner")
 
     @property
     def has_burner_account(self) -> bool:
@@ -559,6 +523,17 @@ class RedditHarvester(BasePlatformHarvester):
             item["card_type"] = "BUZZ_VIDEO"
             item["media"]["video_url"] = v_url
             item["media"]["video_duration"] = max(1, safe_int(rv.get("duration"), 1))
+            if not (item["media"].get("images") or []):
+                poster_src = html.unescape(
+                    str((((meta.get("preview") or {}).get("images") or [{}])[0].get("source") or {}).get("url") or "")
+                ).strip()
+                if not poster_src:
+                    thumb = html.unescape(str(meta.get("thumbnail") or "")).strip()
+                    if thumb.startswith(("http://", "https://")):
+                        poster_src = thumb
+                if poster_src:
+                    item["media"]["images"] = [poster_src]
+                    item["media"]["cover_image"] = poster_src
         elif ext_url:
             low_ext = ext_url.lower()
             if any(d in low_ext for d in ("i.redd.it/", "preview.redd.it/", "i.imgur.com/")):
@@ -1892,6 +1867,8 @@ class RedditHarvester(BasePlatformHarvester):
             pextra = meta.get("platform_extra") or {}
             sub = str(meta.get("subreddit") or pextra.get("subreddit") or "r/reddit")
             self.last_channel_stats[sub] = self.last_channel_stats.get(sub, 0) + 1
+
+        valuable_posts = self.apply_existing_post_cache(valuable_posts, cfg)
 
         self._attach_comments_concurrent(valuable_posts, top_n_comments=top_n_comments, max_comments_per_post=10)
         if fetch_ext_links and valuable_posts:
