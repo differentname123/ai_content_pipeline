@@ -74,3 +74,4 @@
 - [`BINANCE_SQUARE_OPERATIONS.md`](./BINANCE_SQUARE_OPERATIONS.md)：币安广场实证流量诊断与运营守则
 - [`X_PLATFORM_OPERATIONS.md`](./X_PLATFORM_OPERATIONS.md)：X (Twitter) 平台实证机制、风控红线与自动化运营守则
 - [`x_growth/EXPERIMENT_NOTES.md`](./x_growth/EXPERIMENT_NOTES.md)：X 增长模块线上实验复盘记录
+- [`BREAKING_NEWS_SOURCES.md`](./BREAKING_NEWS_SOURCES.md)：全领域现成突发新闻源实证档案、AI 过滤配源矩阵、速度/质量基准评测与避坑黑名单
