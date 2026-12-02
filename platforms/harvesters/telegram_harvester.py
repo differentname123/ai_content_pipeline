@@ -27,10 +27,11 @@ from common.common_utils import (
 )
 from platforms.external_link_extractor import (
     enrich_posts_with_external_articles,
-    is_fetchable_external_article_url,
+    is_enrichable_link_url,
 )
 from platforms.harvesters.base_harvester import BasePlatformHarvester
 from platforms.harvesters.news_source_config import get_adapter_source_config
+from platforms.harvesters.runtime_guards import SubSourceCooldownGuard
 
 logger = logging.getLogger(__name__)
 
@@ -106,10 +107,15 @@ class TelegramHarvester(BasePlatformHarvester):
 
     SOURCE_NAME = PLATFORM_TELEGRAM
 
-    def __init__(self, proxies: Optional[Dict[str, str]] = None):
+    def __init__(
+        self,
+        proxies: Optional[Dict[str, str]] = None,
+        subsource_guard: Optional[SubSourceCooldownGuard] = None,
+    ):
         super().__init__(proxies=proxies)
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": DEFAULT_UA})
+        self._subsource_guard = subsource_guard or SubSourceCooldownGuard("telegram")
 
     def _fetch_channel_page(
         self,
@@ -198,10 +204,10 @@ class TelegramHarvester(BasePlatformHarvester):
             for href in url_candidates:
                 href = href.rstrip(".,;:!?")
                 hlow = href.lower()
-                # 【保留过滤原因说明】跳过 Telegram 内部跳转链接与静态图片文件链接，仅记录真实外部新闻页面作可选外链富化。
+                # 【保留过滤原因说明】跳过 Telegram 内部跳转链接与静态图片文件链接，仅记录真实外部新闻页面或可解析跨平台链接作可选外链富化。
                 if "t.me/" in hlow or "telegram.org/" in hlow or ("cdn" in hlow and "telesco.pe" in hlow):
                     continue
-                if is_fetchable_external_article_url(href):
+                if is_enrichable_link_url(href):
                     ext_url = href
                     break
 
@@ -338,33 +344,53 @@ class TelegramHarvester(BasePlatformHarvester):
 
         self.last_channel_stats = {}
         by_id: Dict[str, Dict[str, Any]] = {}
-        if active_channels:
-            with ThreadPoolExecutor(max_workers=min(8, len(active_channels))) as pool:
+        guard = cfg.get("_subsource_guard") or self._subsource_guard
+        run_channels: List[Dict[str, Any]] = []
+        for ch in active_channels:
+            h = str(ch.get("handle") or "").strip().lstrip("@")
+            cooling, _, _ = guard.is_cooling_down(h) if h else (False, 0, "")
+            if cooling:
+                self.last_channel_stats[f"@{h}(冷却)"] = 0
+                continue
+            run_channels.append(ch)
+
+        failed_channels: List[Tuple[str, str]] = []
+        if run_channels:
+            with ThreadPoolExecutor(max_workers=min(8, len(run_channels))) as pool:
                 fut_map = {
                     pool.submit(self._fetch_channel_page, ch, per_limit): ch
-                    for ch in active_channels
+                    for ch in run_channels
                 }
                 for fut in as_completed(fut_map):
                     handle, posts, err = fut.result()
                     self.last_channel_stats[f"@{handle}"] = len(posts)
                     if err:
-                        self.record_health_issue(
-                            code="CHANNEL_FETCH_ERROR",
-                            message=f"Telegram 频道 @{handle} 拉取异常: {err}",
-                            level="warning",
-                            channel=f"@{handle}",
-                        )
+                        failed_channels.append((handle, err))
+                        if any(tok in err for tok in ("429", "403", "Timeout")):
+                            guard.record_failure(handle, err)
                     elif not posts:
                         self.record_health_issue(
                             code="CHANNEL_EMPTY",
                             message=f"Telegram 频道 @{handle} 返回 0 条消息",
-                            level="warning",
+                            level="info",
                             channel=f"@{handle}",
                         )
+                    else:
+                        guard.record_success(handle)
                     for p in posts:
                         by_id[p["post_id"]] = p
 
-        all_posts = list(by_id.values())
+        if failed_channels:
+            severe = (not by_id) or (len(failed_channels) >= max(3, int(len(active_channels) * 0.2)))
+            for handle, err in failed_channels:
+                self.record_health_issue(
+                    code="CHANNEL_FETCH_ERROR" if severe else "SUBSOURCE_COOLDOWN",
+                    message=f"Telegram 频道 @{handle} 拉取异常: {err}",
+                    level="warning" if severe else "info",
+                    channel=f"@{handle}",
+                )
+
+        all_posts = self.apply_existing_post_cache(list(by_id.values()), cfg)
         if fetch_ext and all_posts:
             # 【保留过滤原因说明】正文已充分完整（>=500字）的频道消息无需再抓外链：
             # 如 @EQNtradfi 自带双语全文+AI背景总览（均长 ~700 字），跳过冗余外链抓取避免无效耗时。

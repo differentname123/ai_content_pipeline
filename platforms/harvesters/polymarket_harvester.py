@@ -248,7 +248,8 @@ class PolymarketHarvester(BasePlatformHarvester):
 
         posts = self.fetch_hot_or_recommended(count=limit, use_proxy=use_proxy)
         self.last_channel_stats = {"gamma_events": len(posts)}
-        final_posts = self.normalize_batch(posts, download_media=download_media)
+        posts = self.apply_existing_post_cache(posts, cfg)
+        final_posts = self.normalize_batch(posts, download_media=download_media) if posts else []
         self.audit_posts_quality(
             final_posts,
             scene="harvest",

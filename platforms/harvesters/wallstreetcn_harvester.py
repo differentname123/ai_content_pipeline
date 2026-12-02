@@ -410,7 +410,7 @@ class WallstreetCNHarvester(BasePlatformHarvester):
             for p in ch_posts:
                 by_id[p["post_id"]] = p
 
-        all_posts = list(by_id.values())
+        all_posts = self.apply_existing_post_cache(list(by_id.values()), cfg)
         if enrich_articles and all_posts:
             enriched_cnt = self._enrich_linked_articles(all_posts, use_proxy=use_proxy)
             self.last_channel_stats["关联长文富化"] = enriched_cnt

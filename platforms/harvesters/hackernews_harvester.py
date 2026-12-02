@@ -144,44 +144,6 @@ class HackerNewsHarvester(BasePlatformHarvester):
         })
         return self.normalize_post(item, download_media=False)
 
-    def _attach_comments_concurrent(
-        self,
-        posts: List[Dict[str, Any]],
-        top_n_comments: int = 50,
-        max_comments_per_post: int = 10,
-    ) -> None:
-        if top_n_comments <= 0 or not posts:
-            return
-        # 【保留过滤原因说明】已知 0 评论帖短路跳过：
-        # 仅对接口已明确返回 `comment_count > 0` 的帖子发起 `/items/{id}` 评论树请求，避免空跑无评论新帖浪费网络耗时。
-        comment_targets = [
-            p for p in posts
-            if safe_int((p.get("engagement") or {}).get("comment_count"), 0) > 0 and not (p.get("comments") or [])
-        ]
-        if not comment_targets:
-            return
-        comment_targets.sort(
-            key=lambda p: (
-                safe_int((p.get("engagement") or {}).get("comment_count"), 0) * 2
-                + safe_int((p.get("engagement") or {}).get("like_count"), 0)
-            ),
-            reverse=True,
-        )
-        selected = comment_targets[:top_n_comments]
-        with ThreadPoolExecutor(max_workers=min(6, len(selected))) as pool:
-            fut_map = {
-                pool.submit(self.fetch_post_comments, item["post_id"], max_comments=max_comments_per_post): item
-                for item in selected
-            }
-            for fut in as_completed(fut_map):
-                target_item = fut_map[fut]
-                try:
-                    comments = fut.result()
-                    if comments:
-                        target_item["comments"] = comments
-                except Exception:
-                    pass
-
     # ==========================================================================
     # 四大通用原语实现
     # ==========================================================================
@@ -441,7 +403,7 @@ class HackerNewsHarvester(BasePlatformHarvester):
         )[:count]
 
         if fetch_comments and results:
-            self._attach_comments_concurrent(results, top_n_comments=len(results), max_comments_per_post=10)
+            self.attach_comments_concurrent(results, top_n_comments=len(results), max_comments_per_post=10, max_workers=6)
         if fetch_external_links and results:
             enrich_posts_with_external_articles(results, proxies=self.proxies)
         if download_media or fetch_external_links or fetch_comments:
@@ -537,8 +499,8 @@ class HackerNewsHarvester(BasePlatformHarvester):
                 if self.is_valuable_post(p, cfg):
                     by_id[p["post_id"]] = p
 
-        all_posts = list(by_id.values())
-        self._attach_comments_concurrent(all_posts, top_n_comments=top_n_comments, max_comments_per_post=10)
+        all_posts = self.apply_existing_post_cache(list(by_id.values()), cfg)
+        self.attach_comments_concurrent(all_posts, top_n_comments=top_n_comments, max_comments_per_post=10, max_workers=6)
         if fetch_ext_links and all_posts:
             ext_cnt = enrich_posts_with_external_articles(all_posts, proxies=self.proxies)
             self.last_channel_stats["外链正文富化"] = ext_cnt

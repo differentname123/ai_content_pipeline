@@ -6,6 +6,7 @@ import sys
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Dict, List
 from uuid import uuid4
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -187,6 +188,32 @@ class HarvestedPostManager(UniversalPostManager):
             self.db.create_index(self.collection_name, [("engagement.poll_count", -1)], unique=False)
             _INDEXED_COLLECTIONS.add(index_tag)
 
+    def get_existing_posts_state(self, source: str, post_ids: List[str]) -> Dict[str, Dict[str, Any]]:
+        """批量查询库内同源旧帖精简状态（更新时间、已富化外链标记、死链状态、本地图片与评论），供采集器短路复用。"""
+        clean_src = str(source or "").strip()
+        uniq_ids = list({str(pid).strip() for pid in (post_ids or []) if str(pid or "").strip()})
+        if not clean_src or not uniq_ids:
+            return {}
+        projection = {
+            "post_id": 1,
+            "db_update_time": 1,
+            "content.text_content": 1,
+            "media.images": 1,
+            "media.cover_image": 1,
+            "media.local_mapping": 1,
+            "comments": 1,
+            "metadata.platform_extra.external_link_enriched": 1,
+            "metadata.platform_extra.external_link_checked_at": 1,
+            "metadata.platform_extra.external_link_status": 1,
+        }
+        docs = self.db.find_many(
+            self.collection_name,
+            query={"source": clean_src, "post_id": {"$in": uniq_ids}},
+            projection=projection,
+            limit=len(uniq_ids) + 10,
+        )
+        return {str(d["post_id"]): d for d in (docs or []) if isinstance(d, dict) and d.get("post_id")}
+
     def upsert_posts(self, data_list):
         """
         将清洗后的通用 Schema 数据批量安全入库，并自动计算互动历史快照 (`engagement_history`) 与蹿升斜率指标。
@@ -223,6 +250,8 @@ class HarvestedPostManager(UniversalPostManager):
             "media.cover_image": 1,
             "media.local_mapping": 1,
             "metadata.platform_extra.external_link_enriched": 1,
+            "metadata.platform_extra.external_link_checked_at": 1,
+            "metadata.platform_extra.external_link_status": 1,
             "comments": 1,
         }
         for src, pids in ids_by_source.items():
@@ -311,6 +340,16 @@ class HarvestedPostManager(UniversalPostManager):
                     cur_extra = cur_meta.setdefault("platform_extra", {})
                     if isinstance(cur_extra, dict):
                         cur_extra["external_link_enriched"] = True
+
+                old_extra = ((old_doc.get("metadata") or {}).get("platform_extra")) or {}
+                if isinstance(old_extra, dict) and (old_extra.get("external_link_checked_at") or old_extra.get("external_link_status")):
+                    cur_meta = item.setdefault("metadata", {})
+                    cur_extra = cur_meta.setdefault("platform_extra", {})
+                    if isinstance(cur_extra, dict):
+                        if not cur_extra.get("external_link_checked_at") and old_extra.get("external_link_checked_at"):
+                            cur_extra["external_link_checked_at"] = old_extra["external_link_checked_at"]
+                        if not cur_extra.get("external_link_status") and old_extra.get("external_link_status"):
+                            cur_extra["external_link_status"] = old_extra["external_link_status"]
 
                 old_media = old_doc.get("media") or {}
                 old_images = [u for u in (old_media.get("images") or []) if u]

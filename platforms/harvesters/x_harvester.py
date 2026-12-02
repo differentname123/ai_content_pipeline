@@ -56,6 +56,7 @@ from platforms.external_link_extractor import (
     is_fetchable_external_article_url,
 )
 from platforms.harvesters.base_harvester import BasePlatformHarvester
+from platforms.harvesters.runtime_guards import BurnerHealthGuard
 from platforms.x_api import (
     extract_x_cookies_from_user_data_dir,
     invalidate_burner_cookie_cache,
@@ -302,6 +303,13 @@ class XHarvester(BasePlatformHarvester):
             burner_cookies = extract_x_cookies_from_user_data_dir(self.burner_user_data_dir)
         self.burner_cookies = burner_cookies or ""
         self.cookie_dict = _parse_cookie_dict(self.burner_cookies)
+        self._burner_guard = BurnerHealthGuard(
+            platform="x",
+            state_filename="x_burner_health_state.json",
+            session_dir=self.burner_user_data_dir,
+            cooldown_seconds=BURNER_COOLDOWN_SECONDS,
+        )
+        self.burner_health_path = str(self._burner_guard.state_path)
 
         if not explicit_zero_auth and not self.has_burner_account:
             self.record_health_issue(
@@ -391,32 +399,7 @@ class XHarvester(BasePlatformHarvester):
         """结合 token 尾号与浏览器 Cookies 文件修改时间，一旦人工解锁关闭窗口即可自动感知解除冷却。"""
         auth_tail = (self.cookie_dict.get("auth_token") or "")[-6:]
         ct0_tail = (self.cookie_dict.get("ct0") or "")[-8:]
-        mtime_int = 0
-        if self.burner_user_data_dir and os.path.isdir(self.burner_user_data_dir):
-            for rel in (os.path.join("Default", "Network", "Cookies"), os.path.join("Default", "Cookies")):
-                p = os.path.join(self.burner_user_data_dir, rel)
-                if os.path.exists(p):
-                    try:
-                        mtime_int = max(mtime_int, int(os.path.getmtime(p)))
-                    except Exception:
-                        pass
-        return f"{auth_tail}:{ct0_tail}:{mtime_int}"
-
-    def _load_burner_health_map(self) -> Dict[str, Any]:
-        if os.path.exists(self.burner_health_path):
-            try:
-                data = read_json(self.burner_health_path)
-                if isinstance(data, dict):
-                    return data
-            except Exception:
-                pass
-        return {}
-
-    def _save_burner_health_map(self, data: Dict[str, Any]) -> None:
-        try:
-            save_json(self.burner_health_path, data)
-        except Exception:
-            pass
+        return self._burner_guard.compute_fingerprint(f"{auth_tail}:{ct0_tail}")
 
     @property
     def is_burner_usable(self) -> bool:
@@ -427,25 +410,14 @@ class XHarvester(BasePlatformHarvester):
         if self._burner_cooldown_entry and now_ts < safe_int(self._burner_cooldown_entry.get("cooldown_until"), 0):
             return False
 
-        uid_key = self.burner_account_uid
-        state_map = self._load_burner_health_map()
-        entry = state_map.get(uid_key)
-        if not isinstance(entry, dict):
-            self._burner_cooldown_entry = None
-            return True
-
-        cur_fp = self._burner_state_fingerprint
-        saved_fp = str(entry.get("fingerprint") or "")
-        cooldown_until = safe_int(entry.get("cooldown_until"), 0)
-        if saved_fp and saved_fp != cur_fp:
-            # 检测到浏览器会话目录已更新（例如用户已顺手点过验证），立即自动解除冷却
-            state_map.pop(uid_key, None)
-            self._save_burner_health_map(state_map)
-            self._burner_cooldown_entry = None
-            return True
-
-        if now_ts < cooldown_until:
-            self._burner_cooldown_entry = entry
+        auth_tail = (self.cookie_dict.get("auth_token") or "")[-6:]
+        ct0_tail = (self.cookie_dict.get("ct0") or "")[-8:]
+        cooling, rem_s, reason = self._burner_guard.check_cooldown(
+            account_key=self.burner_account_uid,
+            token_hint=f"{auth_tail}:{ct0_tail}",
+        )
+        if cooling:
+            self._burner_cooldown_entry = {"cooldown_until": now_ts + rem_s, "reason": reason}
             return False
 
         self._burner_cooldown_entry = None
@@ -458,19 +430,17 @@ class XHarvester(BasePlatformHarvester):
         channel: str,
         cooldown_sec: int = BURNER_COOLDOWN_SECONDS,
     ) -> None:
-        now_ts = int(time.time())
-        entry = {
-            "status": status,
-            "reason": reason,
-            "channel": channel,
-            "locked_at": now_ts,
-            "cooldown_until": now_ts + max(300, int(cooldown_sec)),
-            "fingerprint": self._burner_state_fingerprint,
-        }
+        auth_tail = (self.cookie_dict.get("auth_token") or "")[-6:]
+        ct0_tail = (self.cookie_dict.get("ct0") or "")[-8:]
+        entry = self._burner_guard.mark_cooldown(
+            account_key=self.burner_account_uid,
+            reason=reason,
+            channel=channel,
+            status=status,
+            token_hint=f"{auth_tail}:{ct0_tail}",
+            cooldown_sec=cooldown_sec,
+        )
         self._burner_cooldown_entry = entry
-        state_map = self._load_burner_health_map()
-        state_map[self.burner_account_uid] = entry
-        self._save_burner_health_map(state_map)
         self.record_health_issue(
             code="X_BURNER_COOLDOWN_ACTIVE",
             message=f"{reason}（已进入 {cooldown_sec // 3600}h 静默保护，热榜/大V/搜索自动走免登主干不受影响）",
@@ -480,10 +450,7 @@ class XHarvester(BasePlatformHarvester):
 
     def _mark_burner_healthy(self) -> None:
         self._burner_cooldown_entry = None
-        state_map = self._load_burner_health_map()
-        if self.burner_account_uid in state_map:
-            state_map.pop(self.burner_account_uid, None)
-            self._save_burner_health_map(state_map)
+        self._burner_guard.mark_healthy(self.burner_account_uid)
 
     def _check_gql_burner_response(self, resp: Any, payload: Optional[Dict[str, Any]], channel: str) -> bool:
         """检查小号 GraphQL 响应是否触发 326 安全验证或 401/403 鉴权失效；若异常则自动转入静默冷却。"""
@@ -2031,7 +1998,7 @@ class XHarvester(BasePlatformHarvester):
                 channel="UserTweets",
             )
 
-        all_posts = list(collected_by_id.values())
+        all_posts = self.apply_existing_post_cache(list(collected_by_id.values()), cfg)
 
         # 4. 仅在小号健康可用时，为互动最高的 Top N（默认 8 条）重点帖单线程慢速补齐评论
         if self.is_burner_usable and top_n_for_comments > 0:
