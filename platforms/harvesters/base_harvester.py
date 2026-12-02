@@ -16,7 +16,7 @@ import logging
 import re
 import time
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from common.common_utils import (
     clean_post_text,
@@ -34,6 +34,98 @@ logger = logging.getLogger(__name__)
 NEW_HARVESTED_COLLECTION_NAME = "harvested_social_posts"
 
 _RE_INLINE_MEDIA_MARK = re.compile(r"\[(?:插图|长文封面|视频封面|视频)\s*:[^\]]*\]")
+
+DEFAULT_SOURCE_CATEGORIES: Dict[str, str] = {
+    "telegram": "breaking",
+    "wallstreetcn": "finance",
+    "treenews": "crypto",
+    "rss": "global",
+    "newsnow": "social",
+    "polymarket": "prediction",
+    "x": "social",
+    "reddit": "social",
+    "hackernews": "tech",
+    "binance": "crypto",
+    "okx": "crypto",
+}
+
+DEFAULT_SUB_SOURCE_NAMES: Dict[str, str] = {
+    "hackernews": "HackerNews",
+    "binance": "币安广场",
+    "okx": "OKX Orbit",
+    "polymarket": "Polymarket 预测盘口",
+    "x": "X (Twitter)",
+}
+
+
+def _first_non_empty(*vals: Any) -> str:
+    for v in vals:
+        s = str(v or "").strip()
+        if s:
+            return s
+    return ""
+
+
+def resolve_post_sub_source(post: Dict[str, Any]) -> Tuple[str, str, str]:
+    """
+    统一从新旧 Schema 帖子中解析 `(sub_source_id, sub_source_name, category)`（SSOT）。
+    同时供全量 11 个采集适配器入库归一化与数据浏览台筛选聚合复用。
+    """
+    source = str((post or {}).get("source") or "").strip().lower()
+    meta = (post or {}).get("metadata") or {}
+    pextra = meta.get("platform_extra") or {}
+
+    wscn_fallback = ""
+    if source == "wallstreetcn":
+        gname = str(pextra.get("global_channel_name") or "").strip()
+        channels = pextra.get("channels") or []
+        if gname and gname != "7x24快讯":
+            wscn_fallback = gname
+        elif isinstance(channels, list) and channels:
+            wscn_fallback = str(channels[0]).strip()
+        elif gname:
+            wscn_fallback = "global-channel"
+
+    sub_id = _first_non_empty(
+        pextra.get("sub_source_id"),
+        pextra.get("feed_id"),
+        pextra.get("channel_handle"),
+        pextra.get("subreddit"),
+        meta.get("subreddit"),
+        wscn_fallback,
+        pextra.get("treenews_source"),
+        pextra.get("category") if source == "x" else "",
+        source,
+    )
+    sub_name = _first_non_empty(
+        pextra.get("sub_source_name"),
+        pextra.get("feed_name"),
+        pextra.get("channel_name"),
+        pextra.get("subreddit"),
+        meta.get("subreddit"),
+        pextra.get("global_channel_name"),
+        pextra.get("treenews_source"),
+        DEFAULT_SUB_SOURCE_NAMES.get(sub_id, ""),
+        sub_id,
+    )
+    default_cat = DEFAULT_SOURCE_CATEGORIES.get(source, "general")
+    category = _first_non_empty(pextra.get("category"), default_cat)
+    return sub_id, sub_name, category
+
+
+def ensure_sub_source_extra(post: Dict[str, Any]) -> Dict[str, Any]:
+    """在 `metadata.platform_extra` 中补全标准化的 `sub_source_id` / `sub_source_name` / `category`。"""
+    if not isinstance(post, dict):
+        return post
+    sub_id, sub_name, category = resolve_post_sub_source(post)
+    meta = post.setdefault("metadata", {})
+    if isinstance(meta, dict):
+        pextra = meta.setdefault("platform_extra", {})
+        if isinstance(pextra, dict):
+            pextra.setdefault("sub_source_id", sub_id)
+            pextra.setdefault("sub_source_name", sub_name)
+            pextra.setdefault("category", category)
+    return post
 
 
 class BasePlatformHarvester(ABC):
@@ -288,24 +380,28 @@ class BasePlatformHarvester(ABC):
         return create_standard_post_schema(source=self.SOURCE_NAME, card_type=card_type)
 
     def normalize_post(self, post: Dict[str, Any], download_media: bool = False) -> Dict[str, Any]:
-        """将单条帖子抹平平台差异（统一时间戳、内嵌 `[插图: url]`、统一 `comments`、对齐互动量纲）"""
+        """将单条帖子抹平平台差异（统一时间戳、内嵌 `[插图: url]`、统一 `comments`、对齐互动量纲与子源标记）"""
         post["source"] = self.SOURCE_NAME
-        return normalize_and_enrich_post_schema(
+        normalized = normalize_and_enrich_post_schema(
             post,
             download_media=download_media,
             proxies=self.proxies,
         )
+        return ensure_sub_source_extra(normalized)
 
     def normalize_batch(self, posts: List[Dict[str, Any]], download_media: bool = True) -> List[Dict[str, Any]]:
-        """批量并发抹平差异并下载配图至本地 `media_downloads/`"""
+        """批量并发抹平差异、统一子源标记并下载配图至本地 `media_downloads/`"""
         for p in posts:
             if isinstance(p, dict):
                 p["source"] = self.SOURCE_NAME
-        return normalize_and_enrich_posts_batch(
+        normalized_list = normalize_and_enrich_posts_batch(
             posts,
             download_media=download_media,
             proxies=self.proxies,
         )
+        for item in normalized_list:
+            ensure_sub_source_extra(item)
+        return normalized_list
 
     def normalize_comments(self, raw_comments: List[Any], parent_post_id: str = "", default_ts: int = 0) -> List[Dict[str, Any]]:
         """将本平台原始评论列表统一转化为标准评论结构（含 `content`, `likes`, `author_name`）"""

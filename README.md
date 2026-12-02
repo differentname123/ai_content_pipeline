@@ -31,9 +31,12 @@ ai_content_pipeline/
 │       ├── mongo_base.py             # MongoDB 单例连接池
 │       └── mongo_manager.py          # UniversalPostManager / GeneratedArticleManager / HarvestedPostManager
 │
-├── app/ai_api/model_api.py           # OpenAI 兼容网关统一调度、多模型负载均衡与文件锁审计
+├── app/
+│   ├── ai_api/model_api.py           # OpenAI 兼容网关统一调度、多模型负载均衡与文件锁审计
+│   ├── harvest_viewer.py             # 【多源情报数据浏览台】全源浏览/筛选/图库详情/质检与即时触发服务
+│   └── static/harvest_viewer/        # 情报浏览台前端页面与交互脚本
 │
-├── platforms/                        # 平台接口、共享浏览器底座、五大平台采集与 X 被动执行守护
+├── platforms/                        # 平台接口、共享浏览器底座、11 大平台采集与 X 被动执行守护
 │   ├── playwright_base.py            # `persistent_browser_session`、真实 Chrome 会话与通用页面原语
 │   ├── x_browser.py                  # X 专用 Patchright + 本机正版有头 Chrome 引擎、全物理输入与 48h 熔断器
 │   ├── binance_api.py / binance_playwright.py
@@ -42,8 +45,8 @@ ai_content_pipeline/
 │   ├── x_playwright.py               # X 原子页动作（发帖/回复/关注/置顶/只读通知嗅探 + 响应级风控拦截）
 │   ├── x_ops_daemon.py               # X 纯被动单 Chrome 任务执行守护（`enqueue_x_action` / `wait_x_action` / 配额顺延）
 │   ├── external_link_extractor.py    # 站外长文正文与头图通用抓取提取器
-│   ├── harvesters/                   # 五大平台采集器（`binance` / `okx` / `x` / `reddit` / `hackernews` + `base_harvester.py`）
-│   ├── harvester_runner.py           # 【五大平台采集总控】广谱每小时定时全量采集与按关键词定向深挖统一入口
+│   ├── harvesters/                   # 11 源统一采集器（`x`/`reddit`/`hackernews`/`binance`/`okx` + `rss`/`telegram`/`wallstreetcn`/`newsnow`/`polymarket`/`treenews`）
+│   ├── harvester_runner.py           # 【全平台采集总控】社交/突发新闻单双频常驻入库与定向深挖唯一入口
 │   └── x_auto_publisher.py           # 【生产守护进程 2】X 中文爆款精选改写与自动发帖
 │
 ├── content_pipeline/                 # 【跨五平台热点感知与原创图文总控】通用全领域多模态生产流水线
@@ -93,9 +96,17 @@ playwright install chromium
 
 ### 2. 核心运行入口
 
-- **五大平台（X / Reddit / HackerNews / Binance / OKX）广谱全量采集总控**：
+- **全源统一采集总控（11 个活跃适配器，支持自由搭配 + 分源独立频率 + 限流底线保护）**：
   ```bash
-  python platforms/harvester_runner.py               # 默认按文件顶部 GLOBAL_SCHEDULE_CONFIG["continuous_loop"] 每小时常驻采集入库（harvested_social_posts）
+  python platforms/harvester_runner.py --show-schedule                       # 预览全 11 源限流风控档案与生效周期
+  python platforms/harvester_runner.py --daemon --group all                  # 启动全源分频常驻监控（见闻/TG 3m、热榜 10m、RSS/PM 15m、HN/交易所 30m、Reddit 40m、X 60m）
+  python platforms/harvester_runner.py --daemon --group news                 # 仅启动突发新闻源分频监控
+  python platforms/harvester_runner.py --daemon --sources wallstreetcn,rss,x --schedule wallstreetcn=120,rss=900,x=3600
+  python platforms/harvester_runner.py --once --group news                   # 单轮并行拉取全部已启用的突发新闻源
+  ```
+- **多源情报数据浏览台（本地 Web 可视化检验与即时触发）**：
+  ```bash
+  python app/harvest_viewer.py --host 127.0.0.1 --port 8765  # 浏览器访问 http://127.0.0.1:8765
   ```
 - **跨五平台全领域热门题材感知与原创图文生产总控**：
   ```bash

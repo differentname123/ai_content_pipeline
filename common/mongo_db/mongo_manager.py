@@ -216,9 +216,13 @@ class HarvestedPostManager(UniversalPostManager):
             "publish_time": 1,
             "first_seen_at": 1,
             "db_update_time": 1,
+            "content.text_content": 1,
             "engagement": 1,
             "engagement_history": 1,
+            "media.images": 1,
+            "media.cover_image": 1,
             "media.local_mapping": 1,
+            "metadata.platform_extra.external_link_enriched": 1,
             "comments": 1,
         }
         for src, pids in ids_by_source.items():
@@ -297,8 +301,30 @@ class HarvestedPostManager(UniversalPostManager):
                 eng["likes_per_hour"] = likes_per_hour
                 eng["views_per_hour"] = views_per_hour
 
-                # 非破坏性合并本地图片映射与已拉取的热评
-                old_mapping = (old_doc.get("media") or {}).get("local_mapping") or {}
+                # 非破坏性合并已富化的外链全文、本地图片映射与已拉取的热评
+                old_text = str((old_doc.get("content") or {}).get("text_content") or "")
+                cur_content = item.setdefault("content", {})
+                cur_text = str(cur_content.get("text_content") or "")
+                if "【原帖关联外链全文" in old_text and "【原帖关联外链全文" not in cur_text:
+                    cur_content["text_content"] = old_text
+                    cur_meta = item.setdefault("metadata", {})
+                    cur_extra = cur_meta.setdefault("platform_extra", {})
+                    if isinstance(cur_extra, dict):
+                        cur_extra["external_link_enriched"] = True
+
+                old_media = old_doc.get("media") or {}
+                old_images = [u for u in (old_media.get("images") or []) if u]
+                if old_images:
+                    cur_media = item.setdefault("media", {})
+                    cur_images = list(cur_media.get("images") or [])
+                    for u in old_images:
+                        if u not in cur_images:
+                            cur_images.append(u)
+                    cur_media["images"] = cur_images
+                    if not cur_media.get("cover_image") and old_media.get("cover_image"):
+                        cur_media["cover_image"] = old_media.get("cover_image")
+
+                old_mapping = old_media.get("local_mapping") or {}
                 if old_mapping:
                     cur_media = item.setdefault("media", {})
                     cur_mapping = cur_media.setdefault("local_mapping", {})

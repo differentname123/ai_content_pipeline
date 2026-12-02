@@ -356,5 +356,6 @@
    - **`P2` 垂直长尾爆点**：垂直高热源（如 ScienceDaily 突破论文、9to5Mac 实测、Electrek 新车谍照、IT之家趣味热闻）虽不一定会跨全网屠榜，但在对应垂直账号下转化极高，直接按行业标签路由。
 3. **「一鱼多吃」垂直切角路由（One Event → N Vertical Angles）**：
    - 面对 P0 级超级新闻，AI 不应给所有号发同一篇通稿，而是从第 2、3 波源里自动拆出垂直切角：例如同一条“巴菲特逝世”，**财经号**写遗产配置与市场反应（见闻/`@EQNtradfi`）、**科技数码号**写库克与苹果往事（`9to5Mac`/`Techmeme`）、**大众生活号**写三个孩子与牛排馆故事（微博/百度/`IT之家`）。
-4. **与本仓库现有架构的衔接说明**：
-   - 若后续将上述现成高速源接入本仓库，可直接在 [`platforms/harvesters/`](./platforms/harvesters/) 新增独立适配或聚合接入层（遵守 [`CORE_MODULE_RULES.md`](./CORE_MODULE_RULES.md) 免登优先与零业务过滤入库红线），统一写入 `harvested_social_posts`，再由 [`content_pipeline/`](./content_pipeline/) 现有的多模态理解与热点雷达直接消费，替代脆弱的自建重型反爬监控。
+4. **与本仓库现有架构的衔接说明（已落地）**：
+   - 已在 [`platforms/harvesters/`](./platforms/harvesters/) 落地 6 个标准化免登适配器（`rss_harvester.py`、`telegram_harvester.py`、`wallstreetcn_harvester.py`、`newsnow_harvester.py`、`polymarket_harvester.py`、`treenews_harvester.py`），统一注册于 `HARVESTER_REGISTRY`，输出完全一致的通用帖子 Schema 并幂等写入 `harvested_social_posts`（[`CORE_MODULE_RULES.md`](./CORE_MODULE_RULES.md) 免登优先与零业务过滤入库红线）；
+   - 所有具体 RSS/TG/NewsNow/见闻 订阅源统一托管在 [`config/news_sources.json`](./config/news_sources.json)（含各自 `"enabled"` 开关与推荐 `"interval_seconds"` 周期），统一采集与分源自适应调度入口见 [`platforms/harvester_runner.py`](./platforms/harvester_runner.py)（支持 `--show-schedule`、`--daemon --group all` 全源分频监控、`--daemon --sources ... --schedule ...` 自由组合自定义频率，并内置防封最低间隔保护），可直接对接 [`content_pipeline/`](./content_pipeline/) 与 [`app/harvest_viewer.py`](./app/harvest_viewer.py) 消费与浏览。

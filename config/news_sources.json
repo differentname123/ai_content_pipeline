@@ -1,0 +1,802 @@
+{
+  "_comment": "全领域突发新闻源统一声明式注册表：修改 enabled (true/false) 或增删条目即可生效，无需改动任何 Python 代码。",
+  "rss": {
+    "enabled": true,
+    "interval_seconds": 900,
+    "per_feed_limit": 20,
+    "fetch_external_links": true,
+    "external_link_min_chars": 800,
+    "feeds": [
+      {
+        "id": "google_us_top",
+        "name": "Google News US Top",
+        "url": "https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en",
+        "category": "global",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": false,
+        "enabled": true
+      },
+      {
+        "id": "google_world",
+        "name": "Google News World",
+        "url": "https://news.google.com/rss/headlines/section/topic/WORLD?hl=en-US&gl=US&ceid=US:en",
+        "category": "global",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": false,
+        "enabled": true
+      },
+      {
+        "id": "google_business",
+        "name": "Google News Business",
+        "url": "https://news.google.com/rss/headlines/section/topic/BUSINESS?hl=en-US&gl=US&ceid=US:en",
+        "category": "finance",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": false,
+        "enabled": true
+      },
+      {
+        "id": "google_tech",
+        "name": "Google News Technology",
+        "url": "https://news.google.com/rss/headlines/section/topic/TECHNOLOGY?hl=en-US&gl=US&ceid=US:en",
+        "category": "tech",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": false,
+        "enabled": true
+      },
+      {
+        "id": "google_ent",
+        "name": "Google News Entertainment",
+        "url": "https://news.google.com/rss/headlines/section/topic/ENTERTAINMENT?hl=en-US&gl=US&ceid=US:en",
+        "category": "entertainment",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": false,
+        "enabled": true
+      },
+      {
+        "id": "google_sports",
+        "name": "Google News Sports",
+        "url": "https://news.google.com/rss/headlines/section/topic/SPORTS?hl=en-US&gl=US&ceid=US:en",
+        "category": "sports",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": false,
+        "enabled": true
+      },
+      {
+        "id": "google_science",
+        "name": "Google News Science",
+        "url": "https://news.google.com/rss/headlines/section/topic/SCIENCE?hl=en-US&gl=US&ceid=US:en",
+        "category": "science",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": false,
+        "enabled": true
+      },
+      {
+        "id": "google_health",
+        "name": "Google News Health",
+        "url": "https://news.google.com/rss/headlines/section/topic/HEALTH?hl=en-US&gl=US&ceid=US:en",
+        "category": "science",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": false,
+        "enabled": true
+      },
+      {
+        "id": "google_zh_top",
+        "name": "Google News ZH Top",
+        "url": "https://news.google.com/rss?hl=zh-CN&gl=CN&ceid=CN:zh-Hans",
+        "category": "global",
+        "lang": "zh",
+        "use_proxy": true,
+        "fetch_external_links": false,
+        "enabled": true
+      },
+      {
+        "id": "bbc_top",
+        "name": "BBC Top News",
+        "url": "https://feeds.bbci.co.uk/news/rss.xml",
+        "category": "global",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "techmeme",
+        "name": "Techmeme",
+        "url": "https://www.techmeme.com/feed.xml",
+        "category": "tech",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "ithome",
+        "name": "IT之家",
+        "url": "https://www.ithome.com/rss/",
+        "category": "tech",
+        "lang": "zh",
+        "use_proxy": false,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "techcrunch",
+        "name": "TechCrunch",
+        "url": "https://techcrunch.com/feed/",
+        "category": "tech",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "theverge",
+        "name": "The Verge",
+        "url": "https://www.theverge.com/rss/index.xml",
+        "category": "tech",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "variety",
+        "name": "Variety",
+        "url": "https://variety.com/feed/",
+        "category": "entertainment",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "deadline",
+        "name": "Deadline",
+        "url": "https://deadline.com/feed/",
+        "category": "entertainment",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "bbc_sport",
+        "name": "BBC Sport",
+        "url": "https://feeds.bbci.co.uk/sport/rss.xml",
+        "category": "sports",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "ign_all",
+        "name": "IGN All",
+        "url": "https://feeds.feedburner.com/ign/all",
+        "category": "gaming",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "sciencedaily",
+        "name": "ScienceDaily",
+        "url": "https://www.sciencedaily.com/rss/all.xml",
+        "category": "science",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "statnews",
+        "name": "STAT News",
+        "url": "https://www.statnews.com/feed/",
+        "category": "science",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "electrek",
+        "name": "Electrek",
+        "url": "https://electrek.co/feed/",
+        "category": "auto",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "cnbc_top",
+        "name": "CNBC Top News",
+        "url": "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114",
+        "category": "finance",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "bbc_world",
+        "name": "BBC World",
+        "url": "https://feeds.bbci.co.uk/news/world/rss.xml",
+        "category": "global",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "nyt_homepage",
+        "name": "NYT HomePage",
+        "url": "https://rss.nytimes.com/services/xml/rss/nyt/HomePage.xml",
+        "category": "global",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "aljazeera",
+        "name": "Al Jazeera All",
+        "url": "https://www.aljazeera.com/xml/rss/all.xml",
+        "category": "global",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "npr",
+        "name": "NPR News",
+        "url": "https://feeds.npr.org/1001/rss.xml",
+        "category": "global",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "marketwatch",
+        "name": "MarketWatch Top",
+        "url": "https://feeds.content.dowjones.io/public/rss/mw_topstories",
+        "category": "finance",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "arstechnica",
+        "name": "Ars Technica",
+        "url": "https://feeds.arstechnica.com/arstechnica/index",
+        "category": "tech",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "9to5mac",
+        "name": "9to5Mac",
+        "url": "https://9to5mac.com/feed/",
+        "category": "tech",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "macrumors",
+        "name": "MacRumors",
+        "url": "https://feeds.macrumors.com/MacRumors-All",
+        "category": "tech",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "hollywoodreporter",
+        "name": "The Hollywood Reporter",
+        "url": "https://www.hollywoodreporter.com/feed/",
+        "category": "entertainment",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "sky_sports",
+        "name": "Sky Sports",
+        "url": "https://www.skysports.com/rss/12040",
+        "category": "sports",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "motorsport_f1",
+        "name": "Motorsport F1",
+        "url": "https://www.motorsport.com/rss/f1/news/",
+        "category": "sports",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "pcgamer",
+        "name": "PC Gamer",
+        "url": "https://www.pcgamer.com/rss/",
+        "category": "gaming",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "gematsu",
+        "name": "Gematsu",
+        "url": "https://www.gematsu.com/feed",
+        "category": "gaming",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "eurogamer",
+        "name": "Eurogamer",
+        "url": "https://www.eurogamer.net/feed",
+        "category": "gaming",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "vgc",
+        "name": "VGC News",
+        "url": "https://www.videogameschronicle.com/feed/",
+        "category": "gaming",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "phys_org",
+        "name": "Phys.org",
+        "url": "https://phys.org/rss-feed/",
+        "category": "science",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "space_com",
+        "name": "Space.com",
+        "url": "https://www.space.com/feeds/all",
+        "category": "science",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "carscoops",
+        "name": "Carscoops",
+        "url": "https://www.carscoops.com/feed/",
+        "category": "auto",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "insideevs",
+        "name": "InsideEVs",
+        "url": "https://insideevs.com/rss/news/all/",
+        "category": "auto",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "google_jp_top",
+        "name": "Google News JP Top",
+        "url": "https://news.google.com/rss?hl=ja&gl=JP&ceid=JP:ja",
+        "category": "global",
+        "lang": "ja",
+        "use_proxy": true,
+        "fetch_external_links": false,
+        "enabled": true
+      }
+    ]
+  },
+  "telegram": {
+    "enabled": true,
+    "interval_seconds": 180,
+    "per_channel_limit": 20,
+    "fetch_external_links": true,
+    "external_link_min_chars": 500,
+    "channels": [
+      {
+        "handle": "EQNtradfi",
+        "name": "方程式财经 EQN TradFi",
+        "category": "finance",
+        "lang": "bilingual",
+        "enabled": true
+      },
+      {
+        "handle": "BWEnews",
+        "name": "方程式新闻 EquationNews",
+        "category": "global_crypto",
+        "lang": "bilingual",
+        "enabled": true
+      },
+      {
+        "handle": "watcherguru",
+        "name": "Watcher Guru",
+        "category": "finance_crypto",
+        "lang": "en",
+        "enabled": true
+      },
+      {
+        "handle": "tnews365",
+        "name": "竹新社",
+        "category": "global",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "handle": "France24_en",
+        "name": "FRANCE 24 English",
+        "category": "global",
+        "lang": "en",
+        "enabled": true
+      },
+      {
+        "handle": "zaihuapd",
+        "name": "在花科技圈",
+        "category": "tech",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "handle": "xhqcankao",
+        "name": "风向旗参考快讯",
+        "category": "tech_biz",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "handle": "FinanceNewsDaily",
+        "name": "华尔街见闻-财经时讯",
+        "category": "finance",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "handle": "financialjuice",
+        "name": "FinancialJuice",
+        "category": "finance",
+        "lang": "en",
+        "enabled": true
+      },
+      {
+        "handle": "jin10light",
+        "name": "金十数据 闪电资讯",
+        "category": "finance",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "handle": "TechFlowDaily",
+        "name": "TechFlow 深潮",
+        "category": "crypto",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "handle": "theblockbeats",
+        "name": "BlockBeats 律动",
+        "category": "crypto",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "handle": "ChannelPANews",
+        "name": "PANews",
+        "category": "crypto",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "handle": "foresightnews",
+        "name": "Foresight News",
+        "category": "crypto",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "handle": "Odaily_News",
+        "name": "Odaily 星球日报",
+        "category": "crypto",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "handle": "wublockchainenglish",
+        "name": "Wu Blockchain News",
+        "category": "crypto",
+        "lang": "en",
+        "enabled": true
+      },
+      {
+        "handle": "insiderpaper",
+        "name": "Insider Paper",
+        "category": "global",
+        "lang": "en",
+        "enabled": true
+      },
+      {
+        "handle": "disclosetv",
+        "name": "Disclose.tv",
+        "category": "global",
+        "lang": "en",
+        "enabled": true
+      },
+      {
+        "handle": "clashreport",
+        "name": "Clash Report",
+        "category": "geopolitics",
+        "lang": "en",
+        "enabled": true
+      },
+      {
+        "handle": "zaobaosg",
+        "name": "联合早报",
+        "category": "global",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "handle": "landiansub",
+        "name": "蓝点网订阅频道",
+        "category": "tech",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "handle": "hacker_news_feed",
+        "name": "Hacker News Feed",
+        "category": "tech",
+        "lang": "en",
+        "enabled": true
+      },
+      {
+        "handle": "fabrizioromano",
+        "name": "Fabrizio Romano",
+        "category": "sports",
+        "lang": "en",
+        "enabled": true
+      },
+      {
+        "handle": "eqn_tradfi_bigmoves",
+        "name": "方程式美股重大异动",
+        "category": "finance",
+        "lang": "bilingual",
+        "enabled": true
+      },
+      {
+        "handle": "eqn_bigmoves",
+        "name": "方程式加密重大异动",
+        "category": "crypto",
+        "lang": "bilingual",
+        "enabled": true
+      }
+    ]
+  },
+  "wallstreetcn": {
+    "enabled": true,
+    "interval_seconds": 180,
+    "channels": [
+      "global-channel"
+    ],
+    "limit": 50,
+    "enrich_linked_articles": true,
+    "use_proxy": false
+  },
+  "newsnow": {
+    "enabled": true,
+    "interval_seconds": 600,
+    "use_proxy": true,
+    "enrich_wallstreetcn_articles": true,
+    "enrich_article_links": true,
+    "sources": [
+      {
+        "id": "weibo",
+        "name": "微博热搜",
+        "category": "social",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "id": "baidu",
+        "name": "百度热搜",
+        "category": "social",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "id": "toutiao",
+        "name": "今日头条",
+        "category": "social",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "id": "douyin",
+        "name": "抖音热榜",
+        "category": "social",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "id": "zhihu",
+        "name": "知乎热榜",
+        "category": "social",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "id": "bilibili-hot-search",
+        "name": "B站热搜",
+        "category": "social",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "id": "cls-telegraph",
+        "name": "财联社电报",
+        "category": "finance",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "id": "wallstreetcn-hot",
+        "name": "华尔街见闻热榜",
+        "category": "finance",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "id": "thepaper",
+        "name": "澎湃新闻",
+        "category": "global",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "id": "ifeng",
+        "name": "凤凰网",
+        "category": "global",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "id": "hupu",
+        "name": "虎扑热榜",
+        "category": "sports",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "id": "douban",
+        "name": "豆瓣热门",
+        "category": "entertainment",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "id": "cls-hot",
+        "name": "财联社热门",
+        "category": "finance",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "id": "wallstreetcn-quick",
+        "name": "见闻快讯",
+        "category": "finance",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "id": "jin10",
+        "name": "金十数据",
+        "category": "finance",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "id": "gelonghui",
+        "name": "格隆汇",
+        "category": "finance",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "id": "fastbull-express",
+        "name": "快懂财经",
+        "category": "finance",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "id": "ithome",
+        "name": "IT之家热榜",
+        "category": "tech",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "id": "hackernews",
+        "name": "HackerNews",
+        "category": "tech",
+        "lang": "en",
+        "enabled": true
+      },
+      {
+        "id": "github-trending-today",
+        "name": "GitHub Trending",
+        "category": "tech",
+        "lang": "en",
+        "enabled": true
+      },
+      {
+        "id": "sspai",
+        "name": "少数派",
+        "category": "tech",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "id": "v2ex",
+        "name": "V2EX",
+        "category": "tech",
+        "lang": "zh",
+        "enabled": true
+      }
+    ]
+  },
+  "polymarket": {
+    "enabled": true,
+    "interval_seconds": 900,
+    "limit": 20,
+    "use_proxy": true
+  },
+  "treenews": {
+    "enabled": true,
+    "interval_seconds": 120,
+    "limit": 30,
+    "use_proxy": true,
+    "fetch_external_links": true
+  }
+}

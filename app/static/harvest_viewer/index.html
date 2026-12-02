@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>多源情报与社媒采集数据浏览台</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 顶部总控栏 -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <span class="brand-title">多源情报浏览台</span>
+          <span class="brand-sub" id="db-name-badge">harvested_social_posts</span>
+        </div>
+
+        <nav class="mode-tabs" aria-label="视图切换">
+          <button type="button" class="mode-tab active" data-view="feed">信息流浏览</button>
+          <button type="button" class="mode-tab" data-view="overview">数据源质量对比总览</button>
+        </nav>
+
+        <div class="group-pills" id="group-pills" role="group" aria-label="来源分组">
+          <button type="button" class="group-pill active" data-group="">全部源</button>
+          <button type="button" class="group-pill" data-group="fast_news">突发快讯</button>
+          <button type="button" class="group-pill" data-group="broad_news">广谱资讯</button>
+          <button type="button" class="group-pill" data-group="social">社媒社区</button>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="summary-chips" id="summary-chips">
+          <span class="stat-chip">总入库 <b id="stat-total">-</b></span>
+          <span class="stat-chip stat-accent">24h 新鲜 <b id="stat-24h">-</b></span>
+          <span class="stat-chip">含实图 <b id="stat-img">-</b></span>
+          <span class="stat-chip">外链全文 <b id="stat-ext">-</b></span>
+        </div>
+
+        <div class="search-box">
+          <input
+            type="search"
+            id="search-input"
+            placeholder="搜索标题 / 正文 / 作者 / ID..."
+            autocomplete="off"
+          />
+        </div>
+
+        <button type="button" class="btn btn-secondary" id="btn-open-config">配置与拉取</button>
+        <button type="button" class="btn btn-primary" id="btn-refresh">刷新</button>
+      </div>
+    </header>
+
+    <!-- 视图一：三栏信息流浏览工作台 -->
+    <main class="workspace" id="view-feed">
+      <!-- 左栏：数据源与子频道树 -->
+      <aside class="sidebar">
+        <div class="sidebar-header">
+          <span>数据源与子频道</span>
+          <button type="button" class="link-btn" id="btn-clear-source">全部显示</button>
+        </div>
+        <div class="sidebar-scroll" id="source-tree">
+          <div class="loading-state">正在加载数据源统计...</div>
+        </div>
+      </aside>
+
+      <!-- 中栏：筛选栏 + 帖子列表 -->
+      <section class="feed-pane">
+        <div class="filter-bar">
+          <div class="filter-row">
+            <select id="filter-hours" class="select-ctrl" title="时间窗口">
+              <option value="0">全部时间</option>
+              <option value="6">最近 6 小时</option>
+              <option value="24" selected>最近 24 小时</option>
+              <option value="48">最近 48 小时</option>
+              <option value="168">最近 7 天</option>
+            </select>
+
+            <select id="filter-category" class="select-ctrl" title="领域分类">
+              <option value="">全部分类</option>
+            </select>
+
+            <select id="filter-sort" class="select-ctrl" title="排序方式">
+              <option value="publish_time">最新发布</option>
+              <option value="viral_score">热度分优先</option>
+              <option value="text_len">正文最长优先</option>
+              <option value="rank">热榜排名优先</option>
+            </select>
+
+            <button type="button" class="link-btn" id="btn-reset-filters">重置筛选</button>
+          </div>
+
+          <div class="filter-row toggles-row">
+            <label class="toggle-pill">
+              <input type="checkbox" id="filter-has-image" />
+              <span>仅看有图</span>
+            </label>
+            <label class="toggle-pill">
+              <input type="checkbox" id="filter-enriched" />
+              <span>仅含外链全文</span>
+            </label>
+            <label class="toggle-pill">
+              <input type="checkbox" id="filter-exclude-video" />
+              <span>排除纯视频</span>
+            </label>
+            <span class="result-counter" id="result-counter">0 条</span>
+          </div>
+
+          <div class="active-crumb hidden" id="active-crumb"></div>
+        </div>
+
+        <div class="feed-list" id="feed-list">
+          <div class="loading-state">正在查询数据...</div>
+        </div>
+
+        <footer class="pagination-bar" id="pagination-bar">
+          <button type="button" class="btn btn-sm" id="btn-prev-page" disabled>上一页</button>
+          <span class="page-info" id="page-info">1 / 1</span>
+          <button type="button" class="btn btn-sm" id="btn-next-page" disabled>下一页</button>
+        </footer>
+      </section>
+
+      <!-- 右栏：单帖完整详情检查器 -->
+      <section class="detail-pane" id="detail-pane">
+        <div class="empty-detail">
+          <div class="empty-icon">📰</div>
+          <h3>点击左侧任意一条新闻或帖子</h3>
+          <p>可无损查看：完整主帖正文、已合并的外部长文正文、本地高清原图、关联评论、互动指标与原始元数据，支持 ↑ / ↓ 键盘快速翻阅。</p>
+        </div>
+      </section>
+    </main>
+
+    <!-- 视图二：多源质量对比总览 -->
+    <main class="overview-workspace hidden" id="view-overview">
+      <div class="overview-container">
+        <div class="overview-header">
+          <div>
+            <h2>全数据源抓取质量对比总览</h2>
+            <p>基于 MongoDB `harvested_social_posts` 实时聚合，用于评估各来源的数量、时效新鲜度、配图完整率、外链全文富化率与平均正文信息量。</p>
+          </div>
+          <div class="overview-actions">
+            <select id="overview-hours" class="select-ctrl">
+              <option value="0">统计范围：全库累计</option>
+              <option value="24">统计范围：最近 24 小时</option>
+              <option value="48">统计范围：最近 48 小时</option>
+              <option value="168">统计范围：最近 7 天</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="overview-cards" id="overview-cards"></div>
+
+        <div class="overview-table-wrap">
+          <table class="overview-table" id="overview-table">
+            <thead>
+              <tr>
+                <th>数据源</th>
+                <th>所属分组</th>
+                <th>活跃子源数</th>
+                <th>入库总条数</th>
+                <th>24h 新鲜条数</th>
+                <th>最新数据时间</th>
+                <th>带图条数 / 比率</th>
+                <th>外链全文 / 比率</th>
+                <th>含评论帖</th>
+                <th>平均字数</th>
+                <th>快捷操作</th>
+              </tr>
+            </thead>
+            <tbody id="overview-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- 配置查看与即时拉取弹窗 -->
+  <div class="modal-backdrop hidden" id="config-modal">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <div>
+          <h3>数据源配置与即时拉取控制台</h3>
+          <p class="modal-sub">配置来源：`config/news_sources.json` 与 `platforms/harvester_runner.py`</p>
+        </div>
+        <button type="button" class="icon-close" id="btn-close-config" aria-label="关闭">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="harvest-console">
+          <div class="harvest-buttons">
+            <button type="button" class="btn btn-primary" data-trigger-group="fast_news">⚡ 拉取快讯组 (TG/见闻/TreeNews)</button>
+            <button type="button" class="btn btn-primary" data-trigger-group="broad_news">🌐 拉取广谱组 (RSS/热榜/Polymarket)</button>
+            <button type="button" class="btn btn-secondary" data-trigger-group="news">🚀 拉取全部新闻源</button>
+            <button type="button" class="btn btn-secondary" data-trigger-group="social">💬 拉取五大社媒源</button>
+          </div>
+          <div class="single-source-triggers" id="single-source-triggers"></div>
+          <div class="harvest-status-box" id="harvest-status-box">当前无运行中的采集任务。</div>
+        </div>
+
+        <div class="config-sections" id="config-sections">
+          <div class="loading-state">正在加载配置...</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 图片放大 Lightbox -->
+  <div class="lightbox hidden" id="lightbox">
+    <button type="button" class="lightbox-close" id="lightbox-close" aria-label="关闭">✕</button>
+    <button type="button" class="lightbox-nav prev" id="lightbox-prev" aria-label="上一张">‹</button>
+    <div class="lightbox-stage">
+      <img id="lightbox-img" src="" alt="原图预览" />
+      <div class="lightbox-caption" id="lightbox-caption"></div>
+    </div>
+    <button type="button" class="lightbox-nav next" id="lightbox-next" aria-label="下一张">›</button>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

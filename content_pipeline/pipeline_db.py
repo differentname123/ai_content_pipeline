@@ -70,14 +70,16 @@ def is_video_post(raw_post: Dict[str, Any]) -> bool:
 def sort_posts_within_platform(source: str, posts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
     按各平台原生有效热度指标在平台内部排序：
-    - Reddit：若具备真实赞数 (`viral_score > 0` 或 `like_count > 0`) 优先结合热榜排位与赞数，否则按 24h 热榜名次 `rank_in_feed` 升序；
-    - 其他平台（X / HackerNews / Binance / OKX）：按 `engagement.viral_score` 倒序，其次按发布时间倒序。
+    - Reddit / NewsNow（无原生点赞分时）：优先按热榜名次 `rank_in_feed` 升序，其次按赞数与发布时间倒序；
+    - 其他平台（X / HackerNews / Binance / OKX / Telegram / RSS / WallstreetCN 等）：按 `engagement.viral_score` 倒序，其次按发布时间倒序。
     """
-    if str(source).lower() == "reddit":
+    src_low = str(source).lower()
+    if src_low in ("reddit", "newsnow"):
         return sorted(
             posts,
             key=lambda p: (
                 int((((p.get("metadata") or {}).get("platform_extra") or {}).get("rank_in_feed")) or 9999),
+                -float((p.get("engagement") or {}).get("viral_score") or 0.0),
                 -int((p.get("engagement") or {}).get("like_count") or 0),
                 -int(p.get("publish_time") or 0),
             ),
@@ -110,7 +112,7 @@ def round_robin_interleave_by_source(
     sorted_buckets: Dict[str, List[Dict[str, Any]]] = {}
     for src, bucket in by_src.items():
         if raw_lookup is not None:
-            if src == "reddit":
+            if src in ("reddit", "newsnow"):
                 sorted_buckets[src] = sorted(
                     bucket,
                     key=lambda d: (
@@ -121,6 +123,10 @@ def round_robin_interleave_by_source(
                                 or {}
                             ).get("rank_in_feed")
                             or 9999
+                        ),
+                        -float(
+                            ((raw_lookup.get(d.get("post_key", "")) or {}).get("engagement") or {}).get("viral_score")
+                            or 0.0
                         ),
                         -int(
                             ((raw_lookup.get(d.get("post_key", "")) or {}).get("engagement") or {}).get("like_count")
