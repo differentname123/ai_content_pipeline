@@ -728,11 +728,12 @@ def _dedup_vos(all_vos, label):
     return deduped
 
 
-def _paginate_feed(url, headers, build_payload, required_count, label, on_page=None):
+def _paginate_feed(url, headers, build_payload, required_count, label, on_page=None, raise_on_error=False):
     """币安广场分页采集核心引擎（POST 分页流通用）"""
     all_vos = []
     page_index = 1
     retry_count = 0
+    last_exc = None
 
     while len(all_vos) < required_count:
         payload = build_payload(page_index)
@@ -752,6 +753,7 @@ def _paginate_feed(url, headers, build_payload, required_count, label, on_page=N
             retry_count = 0
             time.sleep(random.uniform(0.5, 1.5))
         except Exception as e:
+            last_exc = e
             detail = f"HTTP {response.status_code}" if (response is not None and response.status_code >= 400) else "网络或解析异常"
             retry_count += 1
             if retry_count >= MAX_RETRIES:
@@ -760,6 +762,8 @@ def _paginate_feed(url, headers, build_payload, required_count, label, on_page=N
                     f"| 尝试: [{retry_count}/{MAX_RETRIES}] | 状态: [{detail}] | 原因: [{e}] "
                     f"| 排查方向: [检查代理连通性或币安接口限流]"
                 )
+                if raise_on_error and not all_vos:
+                    raise RuntimeError(f"币安采集[{label}]分页请求连续失败达上限 ({detail}): {e}") from e
                 break
             logger.warning(
                 f"[币安采集/{label}] 分页请求异常，准备重试 | 页码: [{page_index}] "
@@ -770,7 +774,7 @@ def _paginate_feed(url, headers, build_payload, required_count, label, on_page=N
     return _dedup_vos(all_vos, label)
 
 
-def fetch_binance_feed_recommend(required_count, content_ids=None):
+def fetch_binance_feed_recommend(required_count, content_ids=None, raise_on_error=False):
     """拉取币安广场推荐流数据"""
     if content_ids is None:
         content_ids = []
@@ -803,10 +807,10 @@ def fetch_binance_feed_recommend(required_count, content_ids=None):
             if item_id:
                 content_ids.append(str(item_id))
 
-    return _paginate_feed(url, headers, build_payload, required_count, "推荐流", on_page=collect_ids)
+    return _paginate_feed(url, headers, build_payload, required_count, "推荐流", on_page=collect_ids, raise_on_error=raise_on_error)
 
 
-def fetch_binance_feed_search(keyword, required_count, search_type=1):
+def fetch_binance_feed_search(keyword, required_count, search_type=1, raise_on_error=False):
     """拉取币安广场搜索结果"""
     url = "https://www.binance.com/bapi/composite/v2/friendly/pgc/feed/search/list"
     encoded_keyword = quote(keyword)
@@ -832,12 +836,13 @@ def fetch_binance_feed_search(keyword, required_count, search_type=1):
             "type": search_type,
         }
 
-    return _paginate_feed(url, headers, build_payload, required_count, f"搜索:{keyword}")
+    return _paginate_feed(url, headers, build_payload, required_count, f"搜索:{keyword}", raise_on_error=raise_on_error)
 
 
-def get_binance_feed_token(token="DOGE", required_count=20, orderBy=2):
+def get_binance_feed_token(token="DOGE", required_count=20, orderBy=2, raise_on_error=False):
     """获取币安指定币种的社区 Feed 数据 (orderBy: 1=热门, 2=最新)"""
     url = "https://www.binance.com/bapi/composite/v4/friendly/pgc/feed/trade/list"
+    encoded_token = quote(str(token), safe="")
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:152.0) Gecko/20100101 Firefox/152.0",
         "Accept": "*/*",
@@ -851,7 +856,7 @@ def get_binance_feed_token(token="DOGE", required_count=20, orderBy=2):
         "X-TRACE-ID": str(uuid.uuid4()),
         "csrftoken": "d41d8cd98f00b204e9800998ecf8427e",
         "BNC-Time-Zone": "Asia/Shanghai",
-        "referrer": f"https://www.binance.com/zh-CN/square/community?token={token}",
+        "referrer": f"https://www.binance.com/zh-CN/square/community?token={encoded_token}",
     }
 
     def build_payload(page_index):
@@ -863,12 +868,13 @@ def get_binance_feed_token(token="DOGE", required_count=20, orderBy=2):
             "orderBy": orderBy,
         }
 
-    return _paginate_feed(url, headers, build_payload, required_count, f"币种:{token}")
+    return _paginate_feed(url, headers, build_payload, required_count, f"币种:{token}", raise_on_error=raise_on_error)
 
 
 def fetch_binance_feed(count=20, keyword=None, token=None, existing_ids=None, download_media: bool = True, **kwargs):
     """统一的币安广场数据拉取接口（智能路由 + 增量拦截 + 自营拦截 + 清洗富化，单条聚合日志输出）"""
     started = time.monotonic()
+    raise_on_error = bool(kwargs.get("raise_on_error", False))
     if existing_ids is None:
         existing_ids = set()
     elif isinstance(existing_ids, list):
@@ -878,18 +884,18 @@ def fetch_binance_feed(count=20, keyword=None, token=None, existing_ids=None, do
         feed_type = "搜索流"
         target_desc = f"{keyword}"
         search_type = kwargs.get("search_type", 1)
-        feed_list = fetch_binance_feed_search(keyword=keyword, required_count=count, search_type=search_type)
+        feed_list = fetch_binance_feed_search(keyword=keyword, required_count=count, search_type=search_type, raise_on_error=raise_on_error)
     elif token:
         feed_type = "币种流"
         order_by = kwargs.get("orderBy", 2)
         order_label = "热门" if str(order_by) == "1" else "最新"
         target_desc = f"{token}-{order_label}"
-        feed_list = get_binance_feed_token(token=token, required_count=count, orderBy=order_by)
+        feed_list = get_binance_feed_token(token=token, required_count=count, orderBy=order_by, raise_on_error=raise_on_error)
     else:
         feed_type = "推荐流"
         target_desc = "首页推荐"
         content_ids = kwargs.get("content_ids", [])
-        feed_list = fetch_binance_feed_recommend(required_count=count, content_ids=content_ids)
+        feed_list = fetch_binance_feed_recommend(required_count=count, content_ids=content_ids, raise_on_error=raise_on_error)
 
     filtered_feed_list = []
     intercepted_count = 0

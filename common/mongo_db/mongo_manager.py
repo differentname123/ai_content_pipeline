@@ -202,9 +202,8 @@ class HarvestedPostManager(UniversalPostManager):
             "media.cover_image": 1,
             "media.local_mapping": 1,
             "comments": 1,
-            "metadata.platform_extra.external_link_enriched": 1,
-            "metadata.platform_extra.external_link_checked_at": 1,
-            "metadata.platform_extra.external_link_status": 1,
+            "metadata.url": 1,
+            "metadata.platform_extra": 1,
         }
         docs = self.db.find_many(
             self.collection_name,
@@ -249,9 +248,8 @@ class HarvestedPostManager(UniversalPostManager):
             "media.images": 1,
             "media.cover_image": 1,
             "media.local_mapping": 1,
-            "metadata.platform_extra.external_link_enriched": 1,
-            "metadata.platform_extra.external_link_checked_at": 1,
-            "metadata.platform_extra.external_link_status": 1,
+            "metadata.url": 1,
+            "metadata.platform_extra": 1,
             "comments": 1,
         }
         for src, pids in ids_by_source.items():
@@ -341,15 +339,26 @@ class HarvestedPostManager(UniversalPostManager):
                     if isinstance(cur_extra, dict):
                         cur_extra["external_link_enriched"] = True
 
-                old_extra = ((old_doc.get("metadata") or {}).get("platform_extra")) or {}
-                if isinstance(old_extra, dict) and (old_extra.get("external_link_checked_at") or old_extra.get("external_link_status")):
-                    cur_meta = item.setdefault("metadata", {})
+                old_meta = old_doc.get("metadata") or {}
+                old_url = str(old_meta.get("url") or "").strip()
+                cur_meta = item.setdefault("metadata", {})
+                cur_url = str(cur_meta.get("url") or "").strip()
+                if old_url and (not cur_url or ("xsec_token=" in old_url and "xsec_token=" not in cur_url)):
+                    cur_meta["url"] = old_url
+
+                old_extra = old_meta.get("platform_extra") or {}
+                if isinstance(old_extra, dict) and old_extra:
                     cur_extra = cur_meta.setdefault("platform_extra", {})
                     if isinstance(cur_extra, dict):
-                        if not cur_extra.get("external_link_checked_at") and old_extra.get("external_link_checked_at"):
-                            cur_extra["external_link_checked_at"] = old_extra["external_link_checked_at"]
-                        if not cur_extra.get("external_link_status") and old_extra.get("external_link_status"):
-                            cur_extra["external_link_status"] = old_extra["external_link_status"]
+                        for ek, ev in old_extra.items():
+                            if isinstance(ev, list) and (isinstance(cur_extra.get(ek), list) or ek == "search_keywords"):
+                                merged_list = list(cur_extra.get(ek) or [])
+                                for lv in ev:
+                                    if lv not in merged_list:
+                                        merged_list.append(lv)
+                                cur_extra[ek] = merged_list
+                            elif ev not in ("", None, []) and cur_extra.get(ek) in ("", None, []):
+                                cur_extra[ek] = ev
 
                 old_media = old_doc.get("media") or {}
                 old_images = [u for u in (old_media.get("images") or []) if u]

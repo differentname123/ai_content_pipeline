@@ -82,7 +82,7 @@ class BinanceHarvester(BasePlatformHarvester):
     def fetch_hot_or_recommended(self, count: int = 20, **kwargs) -> List[Dict[str, Any]]:
         """原语 1：拉取币安广场首页推荐爆款流（延迟统一阶段下载图片，避免重复阻塞）"""
         try:
-            raw_posts = fetch_binance_feed(count=count, download_media=False) or []
+            raw_posts = fetch_binance_feed(count=count, download_media=False, raise_on_error=True) or []
             if count > 0 and not raw_posts:
                 self.record_health_issue(
                     code="BINANCE_RECOMMEND_EMPTY",
@@ -196,21 +196,21 @@ class BinanceHarvester(BasePlatformHarvester):
             target_ticker = mapped_ticker or clean_coin.upper()
             try:
                 if is_ticker:
-                    raw_posts = fetch_binance_feed(count=per_kw, token=target_ticker, download_media=False) or []
+                    raw_posts = fetch_binance_feed(count=per_kw, token=target_ticker, download_media=False, raise_on_error=True) or []
                     # 对中英文币名（如“比特币”、“Ethereum”），除币种专流外再补充关键词全文搜索以兼顾长文深度帖
                     if not is_coin_token and not clean_coin.isupper():
-                        raw_posts.extend(fetch_binance_feed(count=max(6, per_kw // 2), keyword=kw, download_media=False) or [])
+                        raw_posts.extend(fetch_binance_feed(count=max(6, per_kw // 2), keyword=kw, download_media=False, raise_on_error=True) or [])
                 else:
-                    raw_posts = fetch_binance_feed(count=per_kw, keyword=kw, download_media=False) or []
+                    raw_posts = fetch_binance_feed(count=per_kw, keyword=kw, download_media=False, raise_on_error=True) or []
                     # 币安广场搜索对空格分隔的多词长短语（如 "黄仁勋 出轨"）可能只命中精确连写，补充去空格或分词检索
                     if len(raw_posts) < 3 and " " in kw:
                         compact_kw = "".join(kw.split())
                         if not compact_kw.isascii():
-                            raw_posts.extend(fetch_binance_feed(count=per_kw, keyword=compact_kw, download_media=False) or [])
+                            raw_posts.extend(fetch_binance_feed(count=per_kw, keyword=compact_kw, download_media=False, raise_on_error=True) or [])
                         if not raw_posts:
                             sub_terms = [t.strip() for t in kw.split() if len(t.strip()) >= 2]
                             for st in sub_terms:
-                                raw_posts.extend(fetch_binance_feed(count=per_kw, keyword=st, download_media=False) or [])
+                                raw_posts.extend(fetch_binance_feed(count=per_kw, keyword=st, download_media=False, raise_on_error=True) or [])
             except Exception as e:
                 search_errors += 1
                 self.record_health_issue(

@@ -16,7 +16,7 @@ import logging
 import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import requests
 
@@ -157,6 +157,9 @@ class TelegramHarvester(BasePlatformHarvester):
         posts: List[Dict[str, Any]] = []
         now_ts = int(time.time())
         for b in blocks[1:]:
+            # 【保留过滤原因说明】跳过 Telegram 频道系统通知（如 pinned a photo/message 等 service_message 占位节点），防止非新闻操作日志入库。
+            if re.search(r'<div[^>]+class="[^"]*\bservice_message\b', b[:500]):
+                continue
             pid_m = _RE_POST_ID.search(b)
             tm_m = _RE_TIME.search(b)
             if not pid_m or not tm_m:
@@ -204,8 +207,12 @@ class TelegramHarvester(BasePlatformHarvester):
             for href in url_candidates:
                 href = href.rstrip(".,;:!?")
                 hlow = href.lower()
-                # 【保留过滤原因说明】跳过 Telegram 内部跳转链接与静态图片文件链接，仅记录真实外部新闻页面或可解析跨平台链接作可选外链富化。
+                # 【保留过滤原因说明】跳过 Telegram 内部跳转、静态图片及纯域名根首页链接（如 watcherguru.com/、自动误识为链接的股票代码 02015.HK/），
+                # 仅对带真实文章路径或查询参数的具体外部新闻/推文页触发外链富化。
                 if "t.me/" in hlow or "telegram.org/" in hlow or ("cdn" in hlow and "telesco.pe" in hlow):
+                    continue
+                sp = urlsplit(href)
+                if sp.path in ("", "/") and not sp.query:
                     continue
                 if is_enrichable_link_url(href):
                     ext_url = href
@@ -383,10 +390,17 @@ class TelegramHarvester(BasePlatformHarvester):
         if failed_channels:
             severe = (not by_id) or (len(failed_channels) >= max(3, int(len(active_channels) * 0.2)))
             for handle, err in failed_channels:
+                fail_cnt = guard.get_failure_count(handle)
+                if severe:
+                    code, lvl = "CHANNEL_FETCH_ERROR", "warning"
+                elif fail_cnt >= 3:
+                    code, lvl = "SUBSOURCE_PERSISTENT_FAILURE", "warning"
+                else:
+                    code, lvl = "SUBSOURCE_COOLDOWN", "info"
                 self.record_health_issue(
-                    code="CHANNEL_FETCH_ERROR" if severe else "SUBSOURCE_COOLDOWN",
-                    message=f"Telegram 频道 @{handle} 拉取异常: {err}",
-                    level="warning" if severe else "info",
+                    code=code,
+                    message=f"Telegram 频道 @{handle} 拉取异常: {err}（累计 {max(1, fail_cnt)} 次）",
+                    level=lvl,
                     channel=f"@{handle}",
                 )
 

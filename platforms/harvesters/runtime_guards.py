@@ -267,6 +267,18 @@ class SubSourceCooldownGuard:
                 logger.debug(f"[{self.platform}子源冷却] 写入失败 ({sub_id}): {e}")
             return delay
 
+    def get_failure_count(self, sub_id: str, now_ts: Optional[float] = None) -> int:
+        now_i = int(time.time() if now_ts is None else now_ts)
+        key = self._key(sub_id)
+        with self._lock:
+            data = self._read_map_unlocked()
+            entry = data.get(key)
+            if not isinstance(entry, dict):
+                return 0
+            if safe_int(entry.get("cooldown_until"), 0) <= now_i:
+                return 0
+            return safe_int(entry.get("failures"), 0)
+
     def record_success(self, sub_id: str) -> None:
         key = self._key(sub_id)
         now_i = int(time.time())
@@ -278,3 +290,33 @@ class SubSourceCooldownGuard:
                     self._write_map_unlocked(data, now_i)
                 except Exception:
                     pass
+
+
+def read_active_subsource_cooldowns(
+    state_path: Optional[Union[str, Path]] = None,
+    now_ts: Optional[float] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """读取当前处于冷却期内的子源状态摘要，供调度状态文件显式暴露。"""
+    target = Path(state_path) if state_path is not None else Path(get_runtime_file_path("subsource_cooldowns.json"))
+    if not target.exists():
+        return {}
+    now_i = int(time.time() if now_ts is None else now_ts)
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8") or "{}")
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    for k, entry in raw.items():
+        if not isinstance(entry, dict):
+            continue
+        until_ts = safe_int(entry.get("cooldown_until"), 0)
+        if until_ts <= now_i:
+            continue
+        out[str(k)] = {
+            "failures": safe_int(entry.get("failures"), 0),
+            "cooldown_remaining_seconds": until_ts - now_i,
+            "reason": str(entry.get("reason") or ""),
+        }
+    return out

@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from urllib.parse import quote, urljoin
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
@@ -345,7 +346,7 @@ def fetch_okx_coin_feed(
     """抓取 OKX 指定币种关联的 K 线帖子流 (kline-feed)"""
     clean_coin = str(coin_name).strip().upper()
     url = "https://www.okx.com/priapi/v5/content/public/kline-feed/1"
-    referer = f"https://www.okx.com/zh-hans/trade-swap/{clean_coin.lower()}-{group.lower()}-swap"
+    referer = f"https://www.okx.com/zh-hans/trade-swap/{quote(clean_coin.lower(), safe='')}-{quote(str(group).lower(), safe='')}-swap"
 
     if str(orderBy).lower() in ["1", "latest", "new", "time"]:
         exp_method = 1
@@ -816,8 +817,85 @@ def fetch_okx_replies(content_id, required_count=10, cookies="", extra_headers=N
     return cleaned_replies[:required_count]
 
 
+def _parse_okx_oss_blocks(blocks):
+    """递归解析 OKX OSS 文章正文 JSON blocks，提取纯文本与关联配图链接。"""
+    paragraphs = []
+    images = []
+
+    def _children_text(children):
+        if not isinstance(children, list):
+            return ""
+        return "".join(str(c.get("text") or "") for c in children if isinstance(c, dict)).strip()
+
+    def _walk(block_list, indent_prefix=""):
+        for blk in block_list or []:
+            if not isinstance(blk, dict):
+                continue
+            btype = str(blk.get("type") or "").strip()
+            if btype == "image":
+                raw_u = str(blk.get("url") or "").strip()
+                if raw_u:
+                    abs_u = raw_u if raw_u.startswith(("http://", "https://")) else urljoin("https://www.okx.com/", raw_u)
+                    if abs_u not in images:
+                        images.append(abs_u)
+                continue
+            if btype == "heading":
+                txt = _children_text(blk.get("children"))
+                if txt:
+                    paragraphs.append(f"### {txt}")
+                continue
+            if btype in ("bulletList", "orderedList"):
+                for idx, it in enumerate(blk.get("items") or [], 1):
+                    if isinstance(it, dict):
+                        it_txt = _children_text(it.get("children"))
+                        if it_txt:
+                            marker = f"{idx}." if btype == "orderedList" else "-"
+                            paragraphs.append(f"{marker} {it_txt}")
+                        if isinstance(it.get("blocks"), list):
+                            _walk(it["blocks"], indent_prefix=indent_prefix)
+                continue
+            if btype == "blockquote" and isinstance(blk.get("blocks"), list):
+                _walk(blk["blocks"], indent_prefix="> ")
+                continue
+
+            txt = _children_text(blk.get("children"))
+            if txt:
+                paragraphs.append(f"{indent_prefix}{txt}" if indent_prefix else txt)
+            elif isinstance(blk.get("blocks"), list):
+                _walk(blk["blocks"], indent_prefix=indent_prefix)
+            elif isinstance(blk.get("items"), list):
+                _walk(blk["items"], indent_prefix=indent_prefix)
+
+    _walk(blocks)
+    return _clean_text("\n\n".join(paragraphs)), images
+
+
+def _fetch_okx_long_article_body(post_id, session=None):
+    """为 OKX 长文 (BUZZ_LONG) 补全完整正文：读取 detail 中的 contentOssUrl 并解析 JSON 正文与配图。"""
+    try:
+        detail = fetch_okx_post_detail(post_id, session=session)
+        content_list = (detail or {}).get("contentList") or []
+        oss_url = ""
+        for entry in content_list:
+            if isinstance(entry, dict) and str(entry.get("contentOssUrl") or "").startswith(("http://", "https://")):
+                oss_url = str(entry["contentOssUrl"]).strip()
+                break
+        if not oss_url:
+            return "", []
+        req_client = session if session else requests
+        headers = {"User-Agent": _build_okx_headers()["user-agent"]}
+        resp = req_client.get(oss_url, headers=headers, proxies=PROXIES, timeout=REQUEST_TIMEOUT)
+        resp.raise_for_status()
+        payload = resp.json()
+        if isinstance(payload, dict) and isinstance(payload.get("blocks"), list):
+            return _parse_okx_oss_blocks(payload["blocks"])
+    except Exception as e:
+        logger.warning(f"[欧易采集/长文] 获取 contentOssUrl 失败，回退摘要 | ID: [{post_id}] | 原因: [{e}]")
+    return "", []
+
+
 def _enrich_single_okx_post(item, session, cookies="", extra_headers=None, download_media=True):
-    """单条 OKX 帖子的多模态标记融合、图片下载与评论拉取"""
+    """单条 OKX 帖子的长文正文补全、多模态标记融合与图片下载"""
     stats = {
         "long_updated": 0,
         "other_updated": 0,
@@ -832,7 +910,24 @@ def _enrich_single_okx_post(item, session, cookies="", extra_headers=None, downl
         return item, stats
 
     try:
-        media_info = item.get("media", {})
+        media_info = item.setdefault("media", {})
+        if item.get("card_type") == "BUZZ_LONG":
+            oss_text, oss_images = _fetch_okx_long_article_body(post_id, session=session)
+            if oss_text:
+                content_obj = item.setdefault("content", {})
+                cur_txt = str(content_obj.get("text_content") or "").strip()
+                if len(oss_text) > len(cur_txt):
+                    title = str(content_obj.get("title") or "").strip()
+                    content_obj["text_content"] = (
+                        f"{title}\n{oss_text}".strip() if (title and title not in oss_text) else oss_text
+                    )
+                    stats["long_updated"] = 1
+            if oss_images:
+                img_list = media_info.setdefault("images", [])
+                for oss_img in oss_images:
+                    if oss_img and oss_img not in img_list:
+                        img_list.append(oss_img)
+
         media_marks = []
 
         if media_info.get("cover_image"):

@@ -157,6 +157,13 @@ _WSCN_ARTICLE_URL_RE = re.compile(r"https?://(?:www\.|m\.)?wallstreetcn\.com/art
 _WATCHERGURU_SOURCE_RE = re.compile(r'l\.url\s*=\s*"(https?://[^"]+)"')
 
 MAX_LINK_HOPS = 2
+_RE_CJK = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+
+
+def _effective_text_len(text: str) -> int:
+    """估算信息等价长度：中文/日文/韩文单字信息密度按 2 计（100 汉字等价 200 英文字符）。"""
+    s = str(text or "")
+    return len(s) + len(_RE_CJK.findall(s))
 
 DOMESTIC_DIRECT_HOSTS = (
     "ithome.com",
@@ -197,9 +204,12 @@ def is_fetchable_external_article_url(url: str) -> bool:
 
 
 def is_enrichable_link_url(url: str) -> bool:
-    """统一链接分诊准入判定：放行具体 X 单帖、华尔街见闻长文及开放外部文章，拦截已知禁抓站点与纯主页。"""
+    """统一链接分诊准入判定：放行具体 X 单帖、华尔街见闻长文及开放外部文章，拦截已知禁抓站点、注册页与畸形链接。"""
     u = str(url or "").strip()
     if not u.startswith(("http://", "https://")):
+        return False
+    # 【保留过滤原因说明】拦截含省略号截断、域名含非 ASCII/百分号编码乱码，以及明确为注册/登录推广页的非新闻链接。
+    if "…" in u:
         return False
     if _X_STATUS_URL_RE.search(u):
         return True
@@ -208,10 +218,16 @@ def is_enrichable_link_url(url: str) -> bool:
     if not is_fetchable_external_article_url(u):
         return False
     sp = urlsplit(u)
+    if (not sp.netloc.isascii()) or re.search(r"%[89A-Fa-f][0-9A-Fa-f]", sp.netloc):
+        return False
     host = sp.netloc.lower().removeprefix("www.")
     if any(host == d or host.endswith("." + d) for d in HARD_SKIP_HOSTS):
         return False
-    if "wallstreetcn.com" in host and "/livenews/" in sp.path.lower():
+    path_low = sp.path.lower()
+    path_segs = [seg for seg in path_low.strip("/").split("/") if seg]
+    if any(seg in ("register", "signup", "sign-up", "login", "signin") for seg in path_segs):
+        return False
+    if "wallstreetcn.com" in host and "/livenews/" in path_low:
         return False
     return True
 
@@ -404,7 +420,7 @@ def _extract_structured_article_text(raw_html: str) -> Tuple[str, str, str]:
             if isinstance(hp, dict) and hp.get("isAccessibleForFree") is False:
                 return "", "", ""
             body = clean_post_text(str(node.get("articleBody") or ""))
-            if len(body) >= 120:
+            if _effective_text_len(body) >= 120:
                 texts.append(body)
             if not title and node.get("headline"):
                 title = clean_post_text(str(node.get("headline")))
@@ -431,12 +447,18 @@ def _extract_structured_article_text(raw_html: str) -> Tuple[str, str, str]:
                 for cand in candidates:
                     if not isinstance(cand, dict):
                         continue
-                    raw_c = cand.get("content") or cand.get("brief") or ""
-                    clean_c = clean_post_text(re.sub(r"<[^>]+>", " ", str(raw_c)))
-                    if len(clean_c) >= 120:
-                        texts.append(clean_c)
-                    if not title and cand.get("title"):
-                        title = clean_post_text(str(cand.get("title")))
+                    best_c = ""
+                    for field in ("content", "brief", "summary"):
+                        raw_val = cand.get(field)
+                        if not raw_val:
+                            continue
+                        cleaned_val = clean_post_text(re.sub(r"<[^>]+>", " ", str(raw_val)))
+                        if len(cleaned_val) > len(best_c):
+                            best_c = cleaned_val
+                    if _effective_text_len(best_c) >= 120:
+                        texts.append(best_c)
+                    if not title and (cand.get("title") or cand.get("name")):
+                        title = clean_post_text(str(cand.get("title") or cand.get("name")))
             except Exception:
                 pass
 
@@ -667,9 +689,9 @@ def _build_article_result(
     clean_body = clean_post_text(article_text)
     clean_title = clean_post_text(title)
     # 【保留过滤原因说明】外链无效页剔除与超长正文截断：
-    # 1) 少于 200 字符的网页通常为登录弹窗、Cookie 同意页、跳转短链或 403/404 拦截壳，非有效新闻正文，直接跳过避免污染原帖；
+    # 1) 等价信息量少于 200 字符（英文 <200 字符或中文 <100 字）的网页通常为登录弹窗、Cookie 同意页、跳转短链或 403/404 拦截壳，非有效新闻正文，直接跳过避免污染原帖；
     # 2) 单篇外链最多保留 15000 字符（约合数千词深度长文），防止偶发抓取到巨型 API 文档/日志页面撑爆单帖存储与下游上下文。
-    if len(clean_body) < 200:
+    if _effective_text_len(clean_body) < 200:
         return None
     if _looks_like_blocked_or_error_page(clean_title, clean_body):
         return None
@@ -894,6 +916,7 @@ def _fetch_external_article_or_spa_candidate(
     fallback_proxies: Optional[Dict[str, str]] = None,
     _depth: int = 0,
     _visited: Optional[set] = None,
+    _classify_transient: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
     """
     统一链接分诊一步到位执行器（严格 <= MAX_LINK_HOPS 跳且防环路、100% 免登）：
@@ -992,16 +1015,29 @@ def _fetch_external_article_or_spa_candidate(
         )
     except Exception as e:
         logger.debug(f"[外链提取] 请求失败 {norm_u}: {e}")
-        resp = None
+        return (None, {"_transient_error": True}) if _classify_transient else (None, None)
 
-    if resp is None or resp.status_code != 200:
+    if resp is None:
+        return (None, {"_transient_error": True}) if _classify_transient else (None, None)
+    if resp.status_code != 200:
+        if _classify_transient and resp.status_code >= 500:
+            return None, {"_transient_error": True}
         return None, None
 
     ctype = str(resp.headers.get("content-type") or "").lower()
     if ctype and not any(t in ctype for t in ("text/html", "application/xhtml")):
         return None, None
 
-    raw_html = resp.text or ""
+    raw_content = getattr(resp, "content", None)
+    resp_enc = str(getattr(resp, "encoding", None) or "").lower()
+    if isinstance(raw_content, (bytes, bytearray)) and (not resp_enc or resp_enc in ("iso-8859-1", "latin-1", "latin1")):
+        apparent = getattr(resp, "apparent_encoding", None) or "utf-8"
+        try:
+            raw_html = raw_content.decode(apparent, errors="replace")
+        except Exception:
+            raw_html = raw_content.decode("utf-8", errors="replace")
+    else:
+        raw_html = resp.text or ""
     if len(raw_html) < 250:
         return None, None
 
@@ -1029,12 +1065,15 @@ def _fetch_external_article_or_spa_candidate(
                     fallback_proxies=fallback_proxies,
                     _depth=_depth + 1,
                     _visited=visited,
+                    _classify_transient=_classify_transient,
                 )
                 if downstream_art:
                     if not downstream_art.get("og_image") and extractor.og_image:
                         downstream_art["og_image"] = extractor.og_image
                     return downstream_art, None
                 if downstream_cand:
+                    if downstream_cand.get("_transient_error"):
+                        return None, downstream_cand
                     if not downstream_cand.get("og_image") and extractor.og_image:
                         downstream_cand["og_image"] = extractor.og_image
                     downstream_cand["orig_url"] = norm_u
@@ -1050,11 +1089,11 @@ def _fetch_external_article_or_spa_candidate(
     article_text = clean_post_text("\n\n".join(dedup_blocks))
     struct_title = ""
     struct_img = ""
-    if len(article_text) < 200:
+    if _effective_text_len(article_text) < 200:
         struct_txt, struct_title, struct_img = _extract_structured_article_text(raw_html)
         if len(struct_txt) > len(article_text):
             article_text = struct_txt
-    if not article_text and extractor.og_description and len(extractor.og_description) >= 200:
+    if not article_text and extractor.og_description and _effective_text_len(extractor.og_description) >= 200:
         article_text = clean_post_text(extractor.og_description)
 
     title = clean_post_text(extractor.og_title or struct_title or "".join(extractor.page_title_parts))
@@ -1270,6 +1309,7 @@ def enrich_posts_with_external_articles(
 
     enriched_count = 0
     enriched_posts = set()
+    skip_stamp_posts = set()
     headless_queue: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
     with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(targets)))) as pool:
         fut_map = {
@@ -1279,6 +1319,7 @@ def enrich_posts_with_external_articles(
                 timeout=timeout,
                 proxies=proxies,
                 fallback_proxies=fallback_proxies,
+                _classify_transient=True,
             ): p
             for p, ext_url in targets
         }
@@ -1287,21 +1328,32 @@ def enrich_posts_with_external_articles(
             try:
                 art, spa_cand = fut.result()
             except Exception:
-                art, spa_cand = None, None
+                art, spa_cand = None, {"_transient_error": True}
             if art:
                 if _apply_article_to_post(post, art, attach_og_image_when_empty=attach_og_image_when_empty):
                     enriched_count += 1
                     enriched_posts.add(id(post))
+            elif isinstance(spa_cand, dict) and spa_cand.get("_transient_error"):
+                # 【保留过滤原因说明】瞬时网络/超时或 5xx 故障不打 24h failed_or_empty 冷却，保留下轮重试机会。
+                skip_stamp_posts.add(id(post))
             elif enable_headless_fallback and spa_cand:
                 headless_queue.append((post, spa_cand))
 
     if enable_headless_fallback and headless_queue and max_headless_per_batch != 0:
+        if max_headless_per_batch > 0 and len(headless_queue) > max_headless_per_batch:
+            run_headless_queue = headless_queue[:max_headless_per_batch]
+            # 【保留过滤原因说明】超出单批无头渲染配额的候选尚未实际尝试，不打 24h failed_or_empty 冷却，留待后续轮次补全。
+            for overflow_post, _ in headless_queue[max_headless_per_batch:]:
+                skip_stamp_posts.add(id(overflow_post))
+        else:
+            run_headless_queue = headless_queue
+
         rendered_map = _fetch_articles_via_headless_browser(
-            [cand for _, cand in headless_queue],
+            [cand for _, cand in run_headless_queue],
             timeout_ms=max(int(timeout) * 1000, 12000),
             max_pages=max_headless_per_batch,
         )
-        for post, cand in headless_queue:
+        for post, cand in run_headless_queue:
             orig_u = str(cand.get("orig_url") or cand.get("url") or "")
             art = rendered_map.get(orig_u)
             if art and _apply_article_to_post(post, art, attach_og_image_when_empty=attach_og_image_when_empty):
@@ -1309,7 +1361,7 @@ def enrich_posts_with_external_articles(
                 enriched_posts.add(id(post))
 
     for post, _ in targets:
-        if id(post) not in enriched_posts:
+        if id(post) not in enriched_posts and id(post) not in skip_stamp_posts:
             _stamp_external_link_status(post, "failed_or_empty")
 
     return enriched_count

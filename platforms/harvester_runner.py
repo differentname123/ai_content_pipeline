@@ -49,6 +49,7 @@ from platforms.harvesters import (
     NEW_HARVESTED_COLLECTION_NAME,
 )
 from platforms.harvesters.news_source_config import load_news_sources_config
+from platforms.harvesters.runtime_guards import read_active_subsource_cooldowns
 
 TZ_CN = timezone(timedelta(hours=8))
 
@@ -178,6 +179,16 @@ SOURCE_PROFILES: Dict[str, Dict[str, Any]] = {
         "concurrency_safe": False,
         "note": "x_xiaohao主页流与TweetDetail补评风控极严（遇326强制熔断6h），建议60分钟，硬限30分钟。",
     },
+    "xiaohongshu": {
+        "label": "小红书 (探索推荐/搜索)",
+        "group": "social",
+        "default_interval": 3600,
+        "min_interval": 1800,
+        "rate_limit_risk": "高",
+        "auth_mode": "xhs_pull 专用拉取小号 (实测无免登热榜)",
+        "concurrency_safe": False,
+        "note": "网页端无官方免登热榜且强登录墙，默认广谱关闭；支持关键词检索与按需开启探索流轮询（建议>=60m，硬限30m）。",
+    },
 }
 
 
@@ -223,14 +234,17 @@ PLATFORM_SWITCHES: Dict[str, bool] = {
     "hackernews": True,     # 英文 HackerNews：首页 front_page + 24h 热榜 + 关键词故事 + 外链正文与评论
     "binance": True,        # 中英 币安广场：首页推荐流 + 热门标签 + 热门币种讨论流与评论
     "okx": True,            # 中英 欧易 Orbit：广场推荐流 + 热门币种讨论流与评论
-    "rss": True,            # 全领域 RSS：含中/英/日（en/zh/ja）43路媒体订阅源（明细见 config/news_sources.json）
-    "telegram": True,       # Telegram 公开频道：25路中/英/双语实时快讯频道（明细见 config/news_sources.json）
-    "wallstreetcn": True,   # 华尔街见闻 7x24 JSON：中文实时财经快讯与关联长文富化
-    "newsnow": True,        # NewsNow 热榜聚合：22路中/英热点榜单（明细见 config/news_sources.json）
+    "rss": True,            # 全领域 RSS：含中/英/日/韩（en/zh/ja/ko）49路媒体与飙升榜订阅源（明细见 config/news_sources.json）
+    "telegram": True,       # Telegram 公开频道：35路中/英/双语实时快讯频道（明细见 config/news_sources.json）
+    "wallstreetcn": True,   # 华尔街见闻 7x24 JSON：中文实时财经快讯（2路通道：全球+A股）与关联长文富化
+    "newsnow": True,        # NewsNow 热榜聚合：25路中/英热点榜单（明细见 config/news_sources.json）
     "polymarket": True,     # Polymarket 预测市场：按 24h 成交量排序的赔率异动事件
     "treenews": True,       # TreeNews 极速电报 API：含英/中/韩（en/zh/ko）交易所公告与突发财经加密快讯
     "zhihu": False,         # 预留扩展槽位：知乎（尚未接入，保持 False）
-    "xiaohongshu": False,   # 预留扩展槽位：小红书（尚未接入，保持 False）
+    # 2026-12-03 实测确认小红书网页端没有官方免登“热榜”，仅存在依赖小号登录态的发现页算法推荐流；
+    # 因此广谱新闻常驻定时任务默认保持 False 不空耗账号；定向推广搜索通过 harvest_by_keywords(platforms=["xiaohongshu"]) 随时按需拉取，
+    # 若希望把小红书发现页推荐流也纳入定时任务轮询，将此处改为 True 即可。
+    "xiaohongshu": False,
 }
 
 
@@ -263,7 +277,7 @@ PLATFORM_HARVEST_CONFIGS: Dict[str, Dict[str, Any]] = {
         "include_trending": False,        # 雅虎 site:x.com 接口持续 HTTP 500 失效，默认关闭防白耗 60s；核心走推荐流+大V池
         "trending_topic_count": 25,       # 保留兼容参数：手动开启 include_trending 时生效
         "tweets_per_trend": 3,
-        "kol_handles": [                  # 免登实时追踪的垂直大V账号池
+        "kol_handles": [                  # 免登实时追踪的垂直大V账号池（25位：财经/加密/AI/全球突发/娱乐/体育/游戏/航天）
             "Polymarket",
             "Kalshi",
             "KobeissiLetter",
@@ -276,6 +290,19 @@ PLATFORM_HARVEST_CONFIGS: Dict[str, Dict[str, Any]] = {
             "CoinGlass_com",
             "WuBlockchain",
             "arkham",
+            "BBCBreaking",
+            "AP",
+            "TMZ",
+            "CultureCrave",
+            "AnthropicAI",
+            "GoogleDeepMind",
+            "testingcatalog",
+            "espn",
+            "BleacherReport",
+            "F1",
+            "IGN",
+            "NASA",
+            "SpaceX",
         ],
         "tweets_per_handle": 5,           # 每个大V每轮取最新 5 条非置顶推文
         "fetch_comments_for_top_n": 8,    # 小号可用时仅给 Top 8 高互动帖慢速补评（代码硬上限 10）
@@ -375,7 +402,17 @@ PLATFORM_HARVEST_CONFIGS: Dict[str, Dict[str, Any]] = {
         "fetch_external_links": True,
     },
     "zhihu": {},
-    "xiaohongshu": {},
+    "xiaohongshu": {
+        "interval_seconds": 3600,         # 轮询周期（秒），底线 >=1800s 防风控
+        "burner_user_data_dir": resolve_session_dir("xhs_pull_browser_session_dir", "xhs_pull"),
+        "include_explore_feed": True,     # 发现页推荐流（实测无官方热榜；开启定时开关后按此项拉取）
+        "explore_limit": 15,
+        "keywords": [],                   # 如需定时固定跟踪关键词，可直接填在列表内
+        "per_keyword_limit": 5,
+        "fetch_comments": True,
+        "max_comments": 20,
+        "headless": True,
+    },
 }
 
 
@@ -383,7 +420,7 @@ PLATFORM_HARVEST_CONFIGS: Dict[str, Dict[str, Any]] = {
 # 四、运维拉取状态诊断与精简报告生成（全链路平台异常感知 + 数据质量体检）
 # ==============================================================================
 def create_harvester_instance(platform_name: str, platform_cfg: Dict[str, Any]):
-    """按平台标识实例化对应的平台适配器（X 与 Reddit 共用专用爬虫小号目录 `x_xiaohao`）"""
+    """按平台标识实例化对应的平台适配器（X/Reddit 共用 `x_xiaohao`，小红书独立使用 `xhs_pull`）"""
     cls = HARVESTER_REGISTRY.get(platform_name)
     if not cls:
         raise ValueError(f"未注册的平台适配器: {platform_name}")
@@ -392,12 +429,16 @@ def create_harvester_instance(platform_name: str, platform_cfg: Dict[str, Any]):
             burner_cookies=platform_cfg.get("burner_cookies", ""),
             burner_user_data_dir=platform_cfg.get("burner_user_data_dir"),
         )
+    if platform_name == "xiaohongshu":
+        return cls(
+            burner_user_data_dir=platform_cfg.get("burner_user_data_dir"),
+        )
     return cls()
 
 
 def _resolve_auth_mode_desc(plat_name: str, harvester: Any) -> str:
     """提取各平台当前账号与通道状态"""
-    if plat_name in ("x", "reddit"):
+    if plat_name in ("x", "reddit", "xiaohongshu"):
         return str(getattr(harvester, "burner_account_summary", "免登录模式"))
     if plat_name == "hackernews":
         return "免登录 (Algolia首页+24h高分榜+外链全文)"
@@ -1327,6 +1368,9 @@ def _has_rate_limit_issue(plat_summary: Dict[str, Any]) -> bool:
         if str(issue.get("level") or "").lower() == "info":
             continue
         code = str(issue.get("code") or "").upper()
+        if code == "SUBSOURCE_PERSISTENT_FAILURE":
+            # 单个子源持续失败仅上报警告与账本，不触发整组健康平台退避
+            continue
         msg = str(issue.get("message") or "").upper()
         if "429" in code or "RATE" in code or "LIMIT" in code or "429" in msg:
             return True
@@ -1578,6 +1622,7 @@ class FlexibleHarvestScheduler:
         return {
             "updated_at": datetime.now(TZ_CN).strftime("%Y-%m-%d %H:%M:%S"),
             "incident_log": f"logs/runtime/{INCIDENTS_LOG_FILENAME}",
+            "cooling_subsources": read_active_subsource_cooldowns(),
             "active_sources": list(self.plan.keys()),
             "sources": sources_status,
         }

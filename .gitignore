@@ -13,6 +13,7 @@ app/ai_api/logs/
 media_downloads/
 forensics_logs/
 parser/forensics_logs/
+promotion/data/
 
 # Playwright 浏览器持久化会话目录
 browser_sessions/

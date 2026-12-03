@@ -24,6 +24,7 @@ X (Twitter) 平台专用采集与差异抹平适配器 (XHarvester)
 ================================================================================
 """
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import html
 import json
 import logging
 import os
@@ -187,6 +188,20 @@ VERIFIED_X_ACCOUNTS = {
     "CoinGlass_com": {"uid": "1169095068164050945", "guest_realtime": True, "category": "liquidation_drama"},
     "arkham": {"uid": "1123403704323805184", "guest_realtime": True, "category": "whale_tracker"},
     "WuBlockchain": {"uid": "111533746", "guest_realtime": True, "category": "crypto_scoop"},
+    # 全球突发、娱乐、AI、体育、游戏、航天高爆实证免登实时大 V（2026-12-03 Guest Token 实测实时返回）
+    "BBCBreaking": {"uid": "5402612", "guest_realtime": True, "category": "global_breaking"},
+    "AP": {"uid": "51241574", "guest_realtime": True, "category": "global_breaking"},
+    "TMZ": {"uid": "16331010", "guest_realtime": True, "category": "entertainment"},
+    "CultureCrave": {"uid": "1115495508519182336", "guest_realtime": True, "category": "entertainment"},
+    "AnthropicAI": {"uid": "1353836358901501952", "guest_realtime": True, "category": "ai_tech"},
+    "GoogleDeepMind": {"uid": "4783690002", "guest_realtime": True, "category": "ai_tech"},
+    "testingcatalog": {"uid": "3980735590", "guest_realtime": True, "category": "ai_tech"},
+    "espn": {"uid": "2557521", "guest_realtime": True, "category": "sports"},
+    "BleacherReport": {"uid": "890891", "guest_realtime": True, "category": "sports"},
+    "F1": {"uid": "69008563", "guest_realtime": True, "category": "sports"},
+    "IGN": {"uid": "18927441", "guest_realtime": True, "category": "gaming"},
+    "NASA": {"uid": "11348282", "guest_realtime": True, "category": "science_space"},
+    "SpaceX": {"uid": "34743251", "guest_realtime": True, "category": "science_space"},
     # 免登返回历史 Top100 旧帖的大 V（仅小号登录态返回今日实时流，不放入默认免登监控池）
     "StockMKTNewz": {"uid": "1250830691824283648", "guest_realtime": False, "category": "macro_money"},
     "charliebilello": {"uid": "1413027896", "guest_realtime": False, "category": "macro_money"},
@@ -205,6 +220,10 @@ VERIFIED_X_ACCOUNTS = {
     "lookonchain": {"uid": "1462727797135216641", "guest_realtime": False, "category": "whale_story"},
 }
 
+DEFAULT_REALTIME_KOL_HANDLES = [
+    h for h, info in VERIFIED_X_ACCOUNTS.items() if info.get("guest_realtime")
+]
+
 def _clean_x_text_with_entities(raw_text: str, legacy: dict) -> str:
     """利用 X 原生 entities 结构替换或剔除短链 t.co，不依赖脆弱正则"""
     txt = str(raw_text or "")
@@ -216,7 +235,7 @@ def _clean_x_text_with_entities(raw_text: str, legacy: dict) -> str:
     for m_obj in (ext_entities.get("media") or []) + (entities.get("media") or []):
         if isinstance(m_obj, dict) and m_obj.get("url"):
             txt = txt.replace(m_obj["url"], "")
-    return clean_post_text(txt)
+    return clean_post_text(html.unescape(txt))
 
 
 def _parse_cookie_dict(cookie_str: str) -> dict:
@@ -752,7 +771,10 @@ class XHarvester(BasePlatformHarvester):
         quoted_data = None
         if isinstance(quoted_res, dict) and quoted_res.get("legacy"):
             q_leg = quoted_res["legacy"]
-            q_user = (((quoted_res.get("core") or {}).get("user_results") or {}).get("result") or {}).get("legacy") or {}
+            q_user_res = (((quoted_res.get("core") or {}).get("user_results") or {}).get("result")) or {}
+            q_user_core = q_user_res.get("core") or {}
+            q_user_legacy = q_user_res.get("legacy") or {}
+            q_screen_name = str(q_user_core.get("screen_name") or q_user_legacy.get("screen_name") or "").strip()
             q_note = (((quoted_res.get("note_tweet") or {}).get("note_tweet_results") or {}).get("result") or {}).get("text")
             q_txt = _clean_x_text_with_entities(q_note or q_leg.get("full_text") or "", q_leg)
             if not external_url:
@@ -790,14 +812,15 @@ class XHarvester(BasePlatformHarvester):
 
             quoted_data = {
                 "post_id": str(quoted_res.get("rest_id") or ""),
-                "username": q_user.get("screen_name", ""),
+                "username": q_screen_name,
                 "text": q_txt,
                 "likes": safe_int(q_leg.get("favorite_count"), 0),
                 "images": q_images,
                 "has_video": q_has_video,
             }
             if q_txt and q_txt not in clean_txt:
-                clean_txt = f"{clean_txt}\n[引用 @{quoted_data['username']}]: {q_txt}".strip()
+                q_prefix = f"[引用 @{q_screen_name}]:" if q_screen_name else "[引用推文]:"
+                clean_txt = f"{clean_txt}\n{q_prefix} {q_txt}".strip()
 
         item = self.create_empty_post(
             card_type="BUZZ_VIDEO" if video_url else ("BUZZ_LONG" if note_text else "BUZZ_SHORT")
@@ -1915,20 +1938,7 @@ class XHarvester(BasePlatformHarvester):
     def harvest(self, config: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
         self.reset_health_state()
         cfg = config or {}
-        handles = cfg.get("kol_handles") or [
-            "Polymarket",
-            "Kalshi",
-            "KobeissiLetter",
-            "WatcherGuru",
-            "Dexerto",
-            "wallstreetbets",
-            "MorningBrew",
-            "Barchart",
-            "OpenAI",
-            "CoinGlass_com",
-            "WuBlockchain",
-            "arkham",
-        ]
+        handles = cfg.get("kol_handles") or list(DEFAULT_REALTIME_KOL_HANDLES)
         tweets_per_handle = safe_int(cfg.get("tweets_per_handle"), 5)
         include_home_feed = bool(cfg.get("include_home_feed", True))
         include_trending = bool(cfg.get("include_trending", True))

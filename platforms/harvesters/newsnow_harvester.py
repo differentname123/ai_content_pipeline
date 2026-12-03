@@ -11,6 +11,7 @@ NewsNow 开源统一热榜 JSON 适配器 (NewsNowHarvester)
 """
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
+import html
 import logging
 import re
 import time
@@ -72,6 +73,17 @@ def _is_enrichable_newsnow_url(url: str) -> bool:
     return True
 
 
+def _strip_inline_html(raw: str) -> str:
+    """清除 NewsNow 标题或 hover 摘要中残留的 `<br/>`、`<span>` 与 HTML 转义实体。"""
+    s = str(raw or "")
+    if "<" in s or "&" in s:
+        s = re.sub(r"<br\s*/?>", "\n", s, flags=re.I)
+        s = re.sub(r"</(?:p|div|li)>", "\n", s, flags=re.I)
+        s = re.sub(r"<[^>]+>", "", s)
+        s = html.unescape(s)
+    return clean_post_text(s)
+
+
 class NewsNowHarvester(BasePlatformHarvester):
     """NewsNow 多热榜与快讯聚合统一适配器（100% 免登录、批量 JSON 拉取）。"""
 
@@ -100,8 +112,10 @@ class NewsNowHarvester(BasePlatformHarvester):
                 for row in rows or []:
                     if isinstance(row, dict) and row.get("id"):
                         out[str(row["id"])] = row
+            else:
+                logger.warning(f"[NewsNow] /api/s/entire 批量接口返回 HTTP {resp.status_code}")
         except Exception as e:
-            logger.debug(f"[NewsNow] /api/s/entire 批量请求异常: {e}")
+            logger.warning(f"[NewsNow] /api/s/entire 批量请求异常: {e}")
         return out
 
     def _fetch_single_source(self, sid: str, use_proxy: bool = True) -> Optional[Dict[str, Any]]:
@@ -151,7 +165,7 @@ class NewsNowHarvester(BasePlatformHarvester):
         for rank, raw in enumerate(items, 1):
             if not isinstance(raw, dict):
                 continue
-            title = clean_post_text(str(raw.get("title") or ""))
+            title = _strip_inline_html(str(raw.get("title") or ""))
             if not title:
                 continue
 
@@ -159,7 +173,7 @@ class NewsNowHarvester(BasePlatformHarvester):
             url = str(raw.get("url") or raw.get("mobileUrl") or "").strip()
             mobile_url = str(raw.get("mobileUrl") or "").strip()
             extra = raw.get("extra") if isinstance(raw.get("extra"), dict) else {}
-            hover = clean_post_text(str(extra.get("hover") or ""))
+            hover = _strip_inline_html(str(extra.get("hover") or ""))
             heat_info = clean_post_text(str(extra.get("info") or ""))
             icon_obj = extra.get("icon") if isinstance(extra.get("icon"), dict) else {}
 
@@ -253,6 +267,7 @@ class NewsNowHarvester(BasePlatformHarvester):
         batch_map = self._fetch_entire_batch(sids, use_proxy=effective_proxy)
 
         missing = [s for s in active_sources if not (batch_map.get(str(s.get("id"))) or {}).get("items")]
+        errored_sids = set()
         if missing:
             with ThreadPoolExecutor(max_workers=min(6, len(missing))) as pool:
                 fut_map = {
@@ -264,6 +279,8 @@ class NewsNowHarvester(BasePlatformHarvester):
                     data = fut.result()
                     if data:
                         batch_map[sid] = data
+                    else:
+                        errored_sids.add(sid)
 
         all_posts: List[Dict[str, Any]] = []
         self._last_board_counts: Dict[str, int] = {}
@@ -272,7 +289,7 @@ class NewsNowHarvester(BasePlatformHarvester):
             payload = batch_map.get(sid) or {}
             posts = self._convert_board_items(s_cfg, payload, limit=count)
             self._last_board_counts[sid] = len(posts)
-            if not posts:
+            if not posts and sid not in errored_sids:
                 self.record_health_issue(
                     code="BOARD_EMPTY",
                     message=f"NewsNow 榜单 [{sid}] 返回 0 条内容",

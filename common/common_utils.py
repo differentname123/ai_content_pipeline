@@ -531,12 +531,13 @@ async def _download_media_async(url: str, save_dir: Optional[str] = None, proxy:
         max_image_bytes = 15 * 1024 * 1024
         chunks = []
         total_bytes = 0
-        async with httpx.AsyncClient(proxy=proxy, verify=False) as client:
+        async with httpx.AsyncClient(proxy=proxy, verify=False, follow_redirects=True) as client:
             async with client.stream("GET", clean_url, headers=headers, timeout=30.0) as response:
                 response.raise_for_status()
-                # 【保留过滤原因说明】底层流式下载协议层强制拒收 video/* 与 audio/* 响应及 >15MB 超大未压缩单图/动图，防止无后缀视频直链伪装成图片落盘或异常巨图撑爆磁盘。
+                # 【保留过滤原因说明】底层流式下载协议层强制拒收 video/*、audio/*、text/*、JSON/XML 页面响应及 >15MB 超大未压缩单图/动图，
+                # 防止无后缀视频直链或 301 跳转后的 HTML/报错页伪装成图片落盘或异常巨图撑爆磁盘。
                 ctype = str(response.headers.get("content-type") or "").lower()
-                if ctype.startswith(("video/", "audio/")):
+                if ctype.startswith(("video/", "audio/", "text/")) or ("json" in ctype) or ("xml" in ctype and "svg" not in ctype):
                     return None
                 raw_cl = str(response.headers.get("content-length") or "").strip()
                 content_len = int(raw_cl) if raw_cl.isdigit() else 0
@@ -630,6 +631,7 @@ PLATFORM_TELEGRAM = "telegram"
 PLATFORM_WALLSTREETCN = "wallstreetcn"
 PLATFORM_NEWSNOW = "newsnow"
 PLATFORM_TREENEWS = "treenews"
+PLATFORM_XIAOHONGSHU = "xiaohongshu"
 POST_SOURCES = (PLATFORM_BINANCE, PLATFORM_OKX)
 ALL_POST_SOURCES = (
     PLATFORM_BINANCE,
@@ -643,6 +645,7 @@ ALL_POST_SOURCES = (
     PLATFORM_WALLSTREETCN,
     PLATFORM_NEWSNOW,
     PLATFORM_TREENEWS,
+    PLATFORM_XIAOHONGSHU,
 )
 
 # 【账号安全隔离说明】qiqi (Square-Creator-ff5e108f93e48) 因 Binance 服务端 accountLang='en'，
@@ -1136,7 +1139,13 @@ def normalize_and_enrich_post_schema(
     base["post_id"] = str(raw_pid).strip() if raw_pid is not None else ""
     base["author_id"] = str(post.get("author_id")).strip() if post.get("author_id") is not None else None
 
-    pub_ts = normalize_publish_timestamp(post.get("publish_time"))
+    raw_meta_in = post.get("metadata") if isinstance(post.get("metadata"), dict) else {}
+    raw_extra_in = raw_meta_in.get("platform_extra") if isinstance(raw_meta_in.get("platform_extra"), dict) else {}
+    raw_pub = post.get("publish_time")
+    if not raw_pub and bool(raw_extra_in.get("publish_time_unknown")):
+        pub_ts = 0
+    else:
+        pub_ts = normalize_publish_timestamp(raw_pub)
     base["publish_time"] = pub_ts
 
     # 1. Author 严格通用字段提取

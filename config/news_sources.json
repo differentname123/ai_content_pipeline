@@ -385,6 +385,7 @@
         "lang": "en",
         "use_proxy": true,
         "fetch_external_links": true,
+        "user_agent": "AIContentResearchBot/1.0 (+https://github.com/ai-content-pipeline)",
         "enabled": true
       },
       {
@@ -436,6 +437,66 @@
         "enabled": true,
         "use_proxy": true,
         "fetch_external_links": false
+      },
+      {
+        "id": "cnbc_breaking",
+        "name": "CNBC Breaking News",
+        "url": "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000664",
+        "category": "finance",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "google_trends_us",
+        "name": "Google Trends US",
+        "url": "https://trends.google.com/trending/rss?geo=US",
+        "category": "trends",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "google_trends_gb",
+        "name": "Google Trends UK",
+        "url": "https://trends.google.com/trending/rss?geo=GB",
+        "category": "trends",
+        "lang": "en",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "google_trends_jp",
+        "name": "Google Trends JP",
+        "url": "https://trends.google.com/trending/rss?geo=JP",
+        "category": "trends",
+        "lang": "ja",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "google_trends_tw",
+        "name": "Google Trends TW",
+        "url": "https://trends.google.com/trending/rss?geo=TW",
+        "category": "trends",
+        "lang": "zh",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
+      },
+      {
+        "id": "google_trends_kr",
+        "name": "Google Trends KR",
+        "url": "https://trends.google.com/trending/rss?geo=KR",
+        "category": "trends",
+        "lang": "ko",
+        "use_proxy": true,
+        "fetch_external_links": true,
+        "enabled": true
       }
     ]
   },
@@ -620,6 +681,76 @@
         "category": "crypto",
         "lang": "bilingual",
         "enabled": true
+      },
+      {
+        "handle": "binance_announcements",
+        "name": "币安官方公告",
+        "category": "crypto",
+        "lang": "en",
+        "enabled": true
+      },
+      {
+        "handle": "clsvip",
+        "name": "财联社 VIP 题材",
+        "category": "finance",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "handle": "jin10data",
+        "name": "金十数据全量",
+        "category": "finance",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "handle": "bricsnews",
+        "name": "BRICS News",
+        "category": "global",
+        "lang": "en",
+        "enabled": true
+      },
+      {
+        "handle": "solidot",
+        "name": "Solidot 奇客",
+        "category": "tech",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "handle": "NewlearnerChannel",
+        "name": "Newlearner 自留地",
+        "category": "tech",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "handle": "AI_Copilot_Channel",
+        "name": "AI Copilot 动态",
+        "category": "tech",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "handle": "worldnews",
+        "name": "World News 地缘",
+        "category": "geopolitics",
+        "lang": "en",
+        "enabled": true
+      },
+      {
+        "handle": "liveuamap",
+        "name": "Liveuamap 全球态势",
+        "category": "geopolitics",
+        "lang": "en",
+        "enabled": true
+      },
+      {
+        "handle": "osintdefender",
+        "name": "OSINTdefender 开源情报",
+        "category": "geopolitics",
+        "lang": "en",
+        "enabled": true
       }
     ]
   },
@@ -627,7 +758,8 @@
     "enabled": true,
     "interval_seconds": 180,
     "channels": [
-      "global-channel"
+      "global-channel",
+      "a-stock-channel"
     ],
     "limit": 50,
     "enrich_linked_articles": true,
@@ -791,6 +923,27 @@
         "id": "v2ex",
         "name": "V2EX",
         "category": "tech",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "id": "cls-depth",
+        "name": "财联社深度",
+        "category": "finance",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "id": "wallstreetcn-news",
+        "name": "华尔街见闻资讯",
+        "category": "finance",
+        "lang": "zh",
+        "enabled": true
+      },
+      {
+        "id": "tencent-hot",
+        "name": "腾讯新闻热榜",
+        "category": "social",
         "lang": "zh",
         "enabled": true
       }

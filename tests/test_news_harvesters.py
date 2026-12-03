@@ -1103,6 +1103,450 @@ class TestNewsHarvesters(unittest.TestCase):
             self.assertIsNone(out_big)
             self.assertEqual(list(Path(tmpdir).iterdir()), [])
 
+    def test_okx_buzz_long_oss_hydration_and_non_ascii_coin_referer(self):
+        """验证 OKX BUZZ_LONG 自动拉取并解析 contentOssUrl 正文与配图，且非 ASCII 币种 referer 安全编码。"""
+        from types import SimpleNamespace
+        from platforms import okx_api
+
+        blocks = [
+            {"type": "heading", "children": [{"text": "策略原理"}]},
+            {"type": "paragraph", "children": [{"text": "第一段完整正文分析"}, {"text": "$BTC", "marks": ["cashtag"]}]},
+            {"type": "bulletList", "items": [{"children": [{"text": "买入现货"}]}]},
+            {"type": "orderedList", "items": [{"children": [{"text": "设置对冲"}]}]},
+            {"type": "blockquote", "blocks": [{"type": "paragraph", "children": [{"text": "关键公式"}]}]},
+            {"type": "image", "url": "cdn/trade/content/planet/images/test_oss.jpg"},
+        ]
+        parsed_txt, parsed_imgs = okx_api._parse_okx_oss_blocks(blocks)
+        self.assertIn("### 策略原理", parsed_txt)
+        self.assertIn("第一段完整正文分析$BTC", parsed_txt)
+        self.assertIn("- 买入现货", parsed_txt)
+        self.assertIn("1. 设置对冲", parsed_txt)
+        self.assertIn("> 关键公式", parsed_txt)
+        self.assertEqual(parsed_imgs, ["https://www.okx.com/cdn/trade/content/planet/images/test_oss.jpg"])
+
+        item = {
+            "post_id": "94438013365728",
+            "card_type": "BUZZ_LONG",
+            "content": {"title": "策略标题", "text_content": "策略标题\n短短导语摘要"},
+            "media": {"images": [], "local_mapping": {}},
+        }
+        fake_session = MagicMock()
+        fake_session.get.return_value = SimpleNamespace(
+            status_code=200,
+            raise_for_status=lambda: None,
+            json=lambda: {"version": 1, "blocks": blocks},
+        )
+        with patch("platforms.okx_api.fetch_okx_post_detail", return_value={"contentList": [{"contentOssUrl": "https://www.okx.com/cdn/trade/content/article-body/94438013365728.json"}]}):
+            okx_api._enrich_single_okx_post(item, session=fake_session, download_media=False)
+        self.assertIn("策略标题", item["content"]["text_content"])
+        self.assertIn("第一段完整正文分析$BTC", item["content"]["text_content"])
+        self.assertIn("[插图: https://www.okx.com/cdn/trade/content/planet/images/test_oss.jpg]", item["content"]["text_content"])
+        self.assertIn("https://www.okx.com/cdn/trade/content/planet/images/test_oss.jpg", item["media"]["images"])
+
+        # Fallback: OSS HTTP fails -> excerpt preserved cleanly
+        item_fb = {
+            "post_id": "94438013365729",
+            "card_type": "BUZZ_LONG",
+            "content": {"title": "标题", "text_content": "原有摘要"},
+            "media": {"images": [], "local_mapping": {}},
+        }
+        with patch("platforms.okx_api.fetch_okx_post_detail", side_effect=RuntimeError("network")):
+            okx_api._enrich_single_okx_post(item_fb, session=fake_session, download_media=False)
+        self.assertEqual(item_fb["content"]["text_content"], "原有摘要")
+
+        # Non-ASCII coin referer safety in fetch_okx_coin_feed
+        with patch("platforms.okx_api._paginate_okx_cursor_feed", return_value=[]) as mock_pg:
+            okx_api.fetch_okx_coin_feed("哈基米", required_count=5)
+            passed_ref = mock_pg.call_args.kwargs.get("referer") or mock_pg.call_args.args[1]
+            passed_ref.encode("latin-1")
+
+    def test_binance_non_ascii_token_encoding_and_error_surfacing(self):
+        """验证币安中文热搜币 referer 编码与失败显式上抛健康预警。"""
+        from platforms import binance_api
+        from platforms.harvesters.binance_harvester import BinanceHarvester
+
+        with patch("platforms.binance_api.requests.post") as mock_post:
+            mock_resp = MagicMock()
+            mock_resp.status_code = 200
+            mock_resp.raise_for_status.return_value = None
+            mock_resp.json.return_value = {"data": []}
+            mock_post.return_value = mock_resp
+
+            binance_api.get_binance_feed_token(token="哈基米", required_count=5, raise_on_error=True)
+            sent_headers = mock_post.call_args.kwargs["headers"]
+            for k, v in sent_headers.items():
+                str(v).encode("latin-1")
+            self.assertIn("%E5%93%88%E5%9F%BA%E7%B1%B3", sent_headers["referrer"])
+
+        bh = BinanceHarvester()
+        with patch("platforms.harvesters.binance_harvester.fetch_binance_feed", side_effect=RuntimeError("boom")):
+            hits = bh.search_or_topic_posts("哈基米", count=5, is_coin_token=True, reset_health=True)
+        self.assertEqual(hits, [])
+        issues = bh.get_health_summary()["issues"]
+        self.assertTrue(any(i["code"] == "BINANCE_SEARCH_ERROR" and i["level"] == "warning" for i in issues))
+
+    def test_media_download_follows_redirects_and_rejects_html_redirects(self):
+        """验证媒体下载开启 follow_redirects=True 并拒收重定向后的 text/html 网页响应。"""
+        import asyncio
+        from common import common_utils as cu
+
+        class _FakeStreamResp:
+            def __init__(self, headers, chunks):
+                self.headers = headers
+                self._chunks = chunks
+            def raise_for_status(self):
+                return None
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+            async def aiter_bytes(self):
+                for c in self._chunks:
+                    yield c
+
+        captured_kwargs = []
+
+        class _FakeAsyncClient:
+            def __init__(self, **kwargs):
+                captured_kwargs.append(kwargs)
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+            def stream(self, *args, **kwargs):
+                return _FakeStreamResp({"content-type": "text/html; charset=utf-8"}, [b"<html>redirected</html>"])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("httpx.AsyncClient", side_effect=_FakeAsyncClient):
+                out = asyncio.run(cu._download_media_async("http://www.techmeme.com/261203/i13.jpg", save_dir=tmpdir, proxy=""))
+            self.assertIsNone(out)
+            self.assertTrue(captured_kwargs and captured_kwargs[0].get("follow_redirects") is True)
+            self.assertEqual(list(Path(tmpdir).iterdir()), [])
+
+    def test_external_link_extractor_cjk_length_utf8_next_data_and_overflow_non_lockout(self):
+        """验证缺省编码 UTF-8 回退、CJK 等价长度、__NEXT_DATA__ 取最长正文、广告/畸形链接拦截与超额/瞬时错不锁死。"""
+        from types import SimpleNamespace
+        from platforms import external_link_extractor as ext
+
+        # 1. URL hygiene
+        self.assertFalse(ext.is_enrichable_link_url("https://www.bsmkweb.cc/register?ref=107466145"))
+        self.assertFalse(ext.is_enrichable_link_url("http://AMZN%EF%BC%88Amazon.com/"))
+        self.assertFalse(ext.is_enrichable_link_url("https://example.com/news/abc…"))
+        self.assertTrue(ext.is_enrichable_link_url("https://ai-killchain.airwars.org"))
+
+        # 2. Missing charset UTF-8 decode + CJK __NEXT_DATA__ articleDetail (140 CJK chars) + detailData.summary
+        cls_body = "财联社12月3日电，据中核矿业科技集团有限公司消息，核工业北京化工冶金研究院与中核海外有限公司在广州签署四方合作协议，中国—纳米比亚铀资源高效开发联合实验室科研试验基地正式签约揭牌成立，各方将围绕天然铀绿色开采与选冶协同攻关。"
+        nd_payload = json.dumps({"props": {"pageProps": {"articleDetail": {"title": "签约揭牌", "content": cls_body}}}}, ensure_ascii=False)
+        cls_html_bytes = f'<html><head><title>财联社</title></head><body><script id="__NEXT_DATA__" type="application/json">{nd_payload}</script></body></html>'.encode("utf-8")
+        cls_resp = SimpleNamespace(
+            status_code=200,
+            headers={"content-type": "text/html"},
+            content=cls_html_bytes,
+            encoding="ISO-8859-1",
+            apparent_encoding="utf-8",
+            text=cls_html_bytes.decode("latin-1", errors="replace"),
+            url="https://www.cls.cn/detail/2552308",
+        )
+        with patch("platforms.external_link_extractor._http_get_with_fallback", return_value=cls_resp):
+            art = ext.fetch_external_article("https://www.cls.cn/detail/2552308", proxies={})
+        self.assertIsNotNone(art)
+        self.assertIn("核工业北京化工冶金研究院", art["text"])
+
+        # Short English shell still rejected (< 200)
+        en_short_html = "<html><head><title>Sign in</title></head><body><p>Please sign in to read full content on this portal today.</p></body></html>"
+        en_resp = SimpleNamespace(status_code=200, headers={"content-type": "text/html"}, text=en_short_html, url="https://example.com/p")
+        with patch("platforms.external_link_extractor._http_get_with_fallback", return_value=en_resp):
+            self.assertIsNone(ext.fetch_external_article("https://example.com/p", proxies={}))
+
+        # 3. Headless overflow & transient 500 error MUST NOT stamp failed_or_empty
+        spa_html = '<html><head><title>SPA</title></head><body><div id="root"></div><script src="/a.js"></script>' + ("<!--x-->" * 160) + "</body></html>"
+        def fake_get_mixed(url, **kwargs):
+            if "http500" in url:
+                return SimpleNamespace(status_code=500, headers={"content-type": "text/html"}, text="err", url=url)
+            if "403" in url:
+                return SimpleNamespace(status_code=403, headers={"content-type": "text/html"}, text="forbidden", url=url)
+            return SimpleNamespace(status_code=200, headers={"content-type": "text/html"}, text=spa_html, url=url)
+
+        posts = [
+            {"content": {"text_content": "t1"}, "metadata": {"platform_extra": {"external_url": "https://spa.example/1"}}, "media": {"images": []}},
+            {"content": {"text_content": "t2"}, "metadata": {"platform_extra": {"external_url": "https://spa.example/2"}}, "media": {"images": []}},
+            {"content": {"text_content": "t500"}, "metadata": {"platform_extra": {"external_url": "https://http500.example/3"}}, "media": {"images": []}},
+            {"content": {"text_content": "t403"}, "metadata": {"platform_extra": {"external_url": "https://403.example/4"}}, "media": {"images": []}},
+        ]
+        with patch("platforms.external_link_extractor._http_get_with_fallback", side_effect=fake_get_mixed), \
+             patch("platforms.external_link_extractor._fetch_articles_via_headless_browser", return_value={"https://spa.example/1": {"url": "https://spa.example/1", "title": "SPA1", "text": "完整渲染长文正文详情内容。" * 15, "og_image": None}}) as mock_hl:
+            enriched = ext.enrich_posts_with_external_articles(posts, proxies={}, max_headless_per_batch=1)
+        self.assertEqual(enriched, 1)
+        self.assertEqual(len(mock_hl.call_args.args[0]), 1)
+        self.assertEqual(posts[0]["metadata"]["platform_extra"].get("external_link_status"), "ok")
+        self.assertIsNone(posts[1]["metadata"]["platform_extra"].get("external_link_status"))
+        self.assertIsNone(posts[2]["metadata"]["platform_extra"].get("external_link_status"))
+        self.assertEqual(posts[3]["metadata"]["platform_extra"].get("external_link_status"), "failed_or_empty")
+
+    def test_telegram_skips_service_messages_and_bare_root_urls(self):
+        """验证 Telegram 剔除 pinned 等 service_message，并跳过纯根域名与股票假域名外链。"""
+        tg_html = """
+        <div class="tgme_channel_info_header_title"><span dir="auto">Jin10</span></div>
+        <div class="tgme_header_counter">10K subscribers</div>
+        <div class="tgme_widget_message_wrap">
+          <div class="tgme_widget_message service_message" data-post="jin10light/1">
+            <div class="tgme_widget_message_text">Jin10 pinned a photo</div>
+            <time datetime="2026-12-03T10:00:00+00:00"></time>
+          </div>
+        </div>
+        <div class="tgme_widget_message_wrap">
+          <div class="tgme_widget_message" data-post="jin10light/2">
+            <div class="tgme_widget_message_text">港股理想汽车(<a href="http://02015.HK">02015.HK</a>)跌超3%，点此关注<a href="https://watcherguru.com/">主页</a></div>
+            <time datetime="2026-12-03T10:01:00+00:00"></time>
+          </div>
+        </div>
+        <div class="tgme_widget_message_wrap">
+          <div class="tgme_widget_message" data-post="jin10light/3">
+            <div class="tgme_widget_message_text">真实快讯 <a href="https://example.com/news/2026">详情</a></div>
+            <time datetime="2026-12-03T10:02:00+00:00"></time>
+          </div>
+        </div>
+        """
+        harvester = TelegramHarvester(proxies={})
+        with patch.object(harvester.session, "get", return_value=_make_response(200, text=tg_html)):
+            posts = harvester.harvest({
+                "enabled": True,
+                "download_media": False,
+                "fetch_external_links": False,
+                "channels": [{"handle": "jin10light", "name": "Jin10", "category": "finance", "lang": "zh", "enabled": True}],
+            })
+        by_id = {p["post_id"]: p for p in posts}
+        self.assertNotIn("tg_jin10light_1", by_id)
+        self.assertIsNone(by_id["tg_jin10light_2"]["metadata"]["platform_extra"]["external_url"])
+        self.assertEqual(by_id["tg_jin10light_3"]["metadata"]["platform_extra"]["external_url"], "https://example.com/news/2026")
+
+    def test_x_quoted_core_screen_name_unescape_and_newsnow_html_strip_and_dedup_alerts(self):
+        """验证 X 新版 quoted.core.screen_name 与 HTML 反转义，及 NewsNow HTML 清洗与告警去重。"""
+        from platforms.harvesters.x_harvester import XHarvester
+
+        xh = XHarvester()
+        tw = {
+            "rest_id": "999001",
+            "core": {"user_results": {"result": {"core": {"screen_name": "poster", "name": "Poster"}, "legacy": {}}}},
+            "legacy": {"id_str": "999001", "full_text": "S&amp;P 500 update", "entities": {}, "extended_entities": {}, "created_at": "Wed Dec 03 10:00:00 +0000 2026"},
+            "quoted_status_result": {
+                "result": {
+                    "rest_id": "888001",
+                    "core": {"user_results": {"result": {"core": {"screen_name": "alice"}, "legacy": {}}}},
+                    "legacy": {"full_text": "Quoted AT&amp;T post", "entities": {}},
+                }
+            },
+        }
+        parsed = xh._convert_raw_tweet(tw)
+        self.assertIn("S&P 500 update", parsed["content"]["text_content"])
+        self.assertIn("[引用 @alice]: Quoted AT&T post", parsed["content"]["text_content"])
+
+        nh = NewsNowHarvester(proxies={})
+        with patch.object(nh, "_fetch_entire_batch", return_value={"ok_b": {"items": [{"id": "1", "title": "A &amp; B", "url": "https://example.com/a", "extra": {"hover": "Line1<br/><span class='s'>Line2</span>"}}]}}), \
+             patch.object(nh.session, "get", return_value=_make_response(500, text="err")):
+            posts = nh.fetch_hot_or_recommended(
+                count=5,
+                sources=[
+                    {"id": "ok_b", "name": "OK", "enabled": True},
+                    {"id": "err_b", "name": "ERR", "enabled": True},
+                ],
+                use_proxy=False,
+            )
+        self.assertEqual(len(posts), 1)
+        self.assertIn("A & B", posts[0]["content"]["text_content"])
+        self.assertIn("Line1\nLine2", posts[0]["content"]["text_content"])
+        self.assertNotIn("<br", posts[0]["content"]["text_content"])
+        codes = [i["code"] for i in nh.get_health_summary()["issues"]]
+        self.assertIn("HTTP_500", codes)
+        self.assertNotIn("BOARD_EMPTY", codes)
+
+    def test_comment_cache_reuse_and_persistent_subsource_alert(self):
+        """验证老帖已存评论优先复用以释放补评配额，及持续失败子源上警告但不连坐整源退避。"""
+        from datetime import datetime, timedelta, timezone
+        from platforms.harvesters.base_harvester import BasePlatformHarvester
+        from platforms.harvesters.runtime_guards import SubSourceCooldownGuard, read_active_subsource_cooldowns
+
+        class _DummyCmtHarv(BasePlatformHarvester):
+            SOURCE_NAME = "binance"
+            def fetch_hot_or_recommended(self, count=20, **kwargs):
+                return []
+            def harvest(self, config=None):
+                return []
+
+        old_time = datetime.now(timezone.utc) - timedelta(hours=2)
+        existing_db = {
+            "p_cached_5": {
+                "post_id": "p_cached_5",
+                "db_update_time": old_time,
+                "content": {"text_content": "Cached 5 comments"},
+                "metadata": {"platform_extra": {}},
+                "media": {},
+                "comments": [{"reply_id": f"c{i}", "content": f"hi {i}"} for i in range(5)],
+            },
+            "p_surged": {
+                "post_id": "p_surged",
+                "db_update_time": old_time,
+                "content": {"text_content": "Surged comments"},
+                "metadata": {"platform_extra": {}},
+                "media": {},
+                "comments": [{"reply_id": "s1", "content": "one"}],
+            },
+        }
+        in_posts = [
+            {"post_id": "p_cached_5", "content": {"text_content": "Cached 5 comments"}, "engagement": {"comment_count": 100}, "metadata": {"platform_extra": {}}, "media": {}, "comments": []},
+            {"post_id": "p_surged", "content": {"text_content": "Surged comments"}, "engagement": {"comment_count": 20}, "metadata": {"platform_extra": {}}, "media": {}, "comments": []},
+            {"post_id": "p_missing", "content": {"text_content": "No comments yet"}, "engagement": {"comment_count": 15}, "metadata": {"platform_extra": {}}, "media": {}, "comments": []},
+        ]
+        dh = _DummyCmtHarv(proxies={})
+        active = dh.apply_existing_post_cache(in_posts, {"_existing_lookup": lambda s, pids: existing_db, "re_poll_refresh_seconds": 1800})
+        self.assertEqual(len(active[0]["comments"]), 5)
+        self.assertEqual(active[1]["comments"], [])
+        with patch.object(dh, "fetch_post_comments", return_value=[{"reply_id": "new1", "content": "fresh"}]) as mock_fetch:
+            attached = dh.attach_comments_concurrent(active, top_n_comments=2, max_workers=1)
+        self.assertEqual(attached, 2)
+        called_ids = {c.args[0] for c in mock_fetch.call_args_list}
+        self.assertEqual(called_ids, {"p_surged", "p_missing"})
+
+        # Persistent subsource >= 3 emits SUBSOURCE_PERSISTENT_FAILURE warning without platform backoff
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cd_path = Path(tmpdir) / "cd.json"
+            guard = SubSourceCooldownGuard("rss", state_path=cd_path, base_cooldown_seconds=1800)
+            guard.record_failure("phys_org", "HTTP 429", now_ts=1000)
+            guard.record_failure("phys_org", "HTTP 429", now_ts=1001)
+            self.assertEqual(guard.get_failure_count("phys_org", now_ts=1002), 2)
+            active_cd = read_active_subsource_cooldowns(cd_path, now_ts=1002)
+            self.assertEqual(active_cd["rss:phys_org"]["failures"], 2)
+
+            rh = RssHarvester(subsource_guard=guard)
+            rss_ok_xml = '<?xml version="1.0"?><rss version="2.0"><channel><item><title>OK Title</title><link>https://ok.example/1</link><description>Valid description text here.</description></item></channel></rss>'
+            fake_cfg = {
+                "enabled": True,
+                "per_feed_limit": 5,
+                "fetch_external_links": False,
+                "feeds": [
+                    {"id": "good1", "name": "Good", "url": "https://good.example/rss", "enabled": True, "use_proxy": False},
+                    {"id": "phys_org", "name": "Phys", "url": "https://phys.org/rss-feed/", "enabled": True, "use_proxy": False, "user_agent": "AIContentResearchBot/1.0 (+https://example)"},
+                ],
+            }
+            seen_headers = []
+            def _fake_get(url, proxies=None, timeout=15, headers=None):
+                seen_headers.append((url, headers))
+                if "phys.org" in url:
+                    return _make_response(429, text="rate limit")
+                return _make_response(200, content=rss_ok_xml.encode("utf-8"))
+
+            with patch.object(guard, "is_cooling_down", return_value=(False, 0, "")), \
+                 patch("platforms.harvesters.rss_harvester.get_adapter_source_config", return_value=fake_cfg), \
+                 patch.object(rh.session, "get", side_effect=_fake_get), \
+                 patch("platforms.harvesters.rss_harvester.normalize_and_enrich_posts_batch", side_effect=lambda ps, **kw: ps):
+                rh.harvest({"download_media": False, "_subsource_guard": guard})
+            self.assertTrue(any("phys.org" in u and (h or {}).get("User-Agent", "").startswith("AIContentResearchBot") for u, h in seen_headers))
+            summary = rh.get_health_summary()
+            self.assertEqual(summary["health_status"], "degraded")
+            self.assertTrue(any(i["code"] == "SUBSOURCE_PERSISTENT_FAILURE" and i["level"] == "warning" for i in summary["issues"]))
+
+            next_st = compute_next_due_state(
+                prev_state=None,
+                plat_summary={"status": "degraded", "health_issues": summary["issues"], "harvested_count": 1, "new_count": 1, "elapsed_seconds": 1.0},
+                base_interval=900,
+                now_ts=2000.0,
+            )
+            self.assertEqual(next_st["consecutive_failures"], 0)
+            self.assertEqual(next_st["last_delay_seconds"], 900)
+
+    def test_rss_harvester_google_trends_ht_namespace_and_unique_ids(self):
+        trends_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:ht="https://trends.google.com/trending/rss">
+  <channel>
+    <title>Daily Search Trends</title>
+    <item>
+      <title>caitlin clark</title>
+      <ht:approx_traffic>500+</ht:approx_traffic>
+      <description />
+      <link>https://trends.google.com/trending/rss?geo=US</link>
+      <pubDate>Thu, 3 Dec 2026 05:40:00 -0800</pubDate>
+      <ht:picture>https://encrypted-tbn0.gstatic.com/images?q=tbn:hero1</ht:picture>
+      <ht:news_item>
+        <ht:news_item_title>Highlights Video</ht:news_item_title>
+        <ht:news_item_snippet />
+        <ht:news_item_url>https://www.youtube.com/watch?v=abc123</ht:news_item_url>
+        <ht:news_item_picture>https://encrypted-tbn0.gstatic.com/images?q=tbn:thumb1</ht:news_item_picture>
+        <ht:news_item_source>YouTube</ht:news_item_source>
+      </ht:news_item>
+      <ht:news_item>
+        <ht:news_item_title>Clark calls teammates ride-or-die</ht:news_item_title>
+        <ht:news_item_snippet>Full story on Indiana Fever training camp.</ht:news_item_snippet>
+        <ht:news_item_url>https://www.indystar.com/story/sports/2026/12/03/clark/123/</ht:news_item_url>
+        <ht:news_item_picture>https://encrypted-tbn0.gstatic.com/images?q=tbn:thumb2</ht:news_item_picture>
+        <ht:news_item_source>IndyStar</ht:news_item_source>
+      </ht:news_item>
+    </item>
+    <item>
+      <title>amazon ergo</title>
+      <ht:approx_traffic>200+</ht:approx_traffic>
+      <description />
+      <link>https://trends.google.com/trending/rss?geo=US</link>
+      <pubDate>Thu, 3 Dec 2026 06:10:00 -0800</pubDate>
+      <ht:picture>https://encrypted-tbn0.gstatic.com/images?q=tbn:hero2</ht:picture>
+      <ht:news_item>
+        <ht:news_item_title>Introducing Amazon Ergo</ht:news_item_title>
+        <ht:news_item_snippet />
+        <ht:news_item_url>https://www.aboutamazon.com/amazon-ergo</ht:news_item_url>
+        <ht:news_item_picture>https://encrypted-tbn0.gstatic.com/images?q=tbn:thumb3</ht:news_item_picture>
+        <ht:news_item_source>About Amazon</ht:news_item_source>
+      </ht:news_item>
+    </item>
+  </channel>
+</rss>""".encode("utf-8")
+
+        rh = RssHarvester(proxies={})
+        feed_cfg = {
+            "id": "google_trends_us",
+            "name": "Google Trends US",
+            "url": "https://trends.google.com/trending/rss?geo=US",
+            "category": "trends",
+            "lang": "en",
+            "use_proxy": False,
+            "fetch_external_links": True,
+        }
+        with patch.object(rh.session, "get", return_value=_make_response(200, content=trends_xml)):
+            fid, posts, err = rh._fetch_single_feed(feed_cfg, limit=10)
+        self.assertIsNone(err)
+        self.assertEqual(fid, "google_trends_us")
+        self.assertEqual(len(posts), 2)
+        self.assertNotEqual(posts[0]["post_id"], posts[1]["post_id"])
+
+        p0 = posts[0]
+        self.assertIn("500+", p0["content"]["text_content"])
+        self.assertIn("[IndyStar] Clark calls teammates ride-or-die", p0["content"]["text_content"])
+        self.assertIn("Full story on Indiana Fever training camp.", p0["content"]["text_content"])
+        self.assertEqual(p0["content"]["title"], "caitlin clark — Highlights Video")
+        self.assertEqual(
+            p0["metadata"]["platform_extra"]["external_url"],
+            "https://www.indystar.com/story/sports/2026/12/03/clark/123/",
+        )
+        self.assertTrue(p0["metadata"]["platform_extra"]["allow_external_enrich"])
+        self.assertEqual(p0["metadata"]["platform_extra"]["approx_traffic"], "500+")
+        self.assertEqual(p0["metadata"]["platform_extra"]["cluster_count"], 2)
+        self.assertEqual(len(p0["media"]["images"]), 3)
+
+    def test_news_sources_json_no_duplicates_and_expected_additions(self):
+        cfg = load_news_sources_config()
+        rss_ids = [f["id"] for f in cfg["rss"]["feeds"]]
+        tg_handles = [c["handle"].lower() for c in cfg["telegram"]["channels"]]
+        nn_ids = [s["id"] for s in cfg["newsnow"]["sources"]]
+        self.assertEqual(len(rss_ids), len(set(rss_ids)))
+        self.assertEqual(len(tg_handles), len(set(tg_handles)))
+        self.assertEqual(len(nn_ids), len(set(nn_ids)))
+        self.assertGreaterEqual(len(rss_ids), 49)
+        self.assertGreaterEqual(len(tg_handles), 35)
+        self.assertGreaterEqual(len(nn_ids), 25)
+        self.assertIn("a-stock-channel", cfg["wallstreetcn"]["channels"])
+        self.assertIn("google_trends_us", rss_ids)
+        self.assertIn("cnbc_breaking", rss_ids)
+        self.assertIn("binance_announcements", tg_handles)
+        self.assertIn("cls-depth", nn_ids)
+
 
 if __name__ == "__main__":
     unittest.main()

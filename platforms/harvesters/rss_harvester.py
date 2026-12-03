@@ -31,7 +31,10 @@ from common.common_utils import (
     normalize_and_enrich_posts_batch,
     safe_int,
 )
-from platforms.external_link_extractor import enrich_posts_with_external_articles
+from platforms.external_link_extractor import (
+    enrich_posts_with_external_articles,
+    is_enrichable_link_url,
+)
 from platforms.harvesters.base_harvester import BasePlatformHarvester
 from platforms.harvesters.news_source_config import get_adapter_source_config
 from platforms.harvesters.runtime_guards import SubSourceCooldownGuard
@@ -48,6 +51,11 @@ _ATOM_NS = "http://www.w3.org/2005/Atom"
 _CONTENT_NS = "http://purl.org/rss/1.0/modules/content/"
 _MEDIA_NS = "http://search.yahoo.com/mrss/"
 _DC_NS = "http://purl.org/dc/elements/1.1/"
+_HT_NS = "https://trends.google.com/trending/rss"
+
+# 【保留过滤原因说明】为 Google Trends 飙升词挑选外链全文抓取目标时跳过纯视频/直播站点：
+# youtube.com / tiktok.com 等页面无新闻长文正文，跳过后可把抓正文机会顺延给同热词下的第 2/3 条新闻报道链接。
+_VIDEO_ONLY_HOSTS = ("youtube.com", "youtu.be", "m.youtube.com", "tiktok.com", "vimeo.com")
 
 
 class _RssHtmlExtractor(HTMLParser):
@@ -154,6 +162,74 @@ def _resolve_rss_external_url(link: str, html_links: List[str], is_google_news: 
     return link or None
 
 
+def _is_valid_rss_image_url(url: str) -> bool:
+    u = str(url or "").strip()
+    return u.startswith(("http://", "https://")) and not u.lower().endswith((".svg", ".ico", ".mp3", ".mp4", ".webm"))
+
+
+def _parse_google_trends_item(
+    el: ET.Element,
+    title: str,
+) -> Tuple[str, Optional[str], List[str], Optional[str], Dict[str, Any]]:
+    """解析 Google Trends RSS 条目中的 `<ht:approx_traffic>` / `<ht:picture>` / `<ht:news_item>` 多路关联报道。"""
+    approx_traffic = clean_post_text(html.unescape(_first_text(el, [f"{{{_HT_NS}}}approx_traffic"])))
+    ht_pic = _first_text(el, [f"{{{_HT_NS}}}picture"])
+
+    imgs: List[str] = []
+    if _is_valid_rss_image_url(ht_pic):
+        imgs.append(ht_pic)
+
+    news_items = el.findall(f"{{{_HT_NS}}}news_item")
+    related_lines: List[str] = []
+    resolved_ext_url: Optional[str] = None
+    first_news_url: Optional[str] = None
+    first_news_title = ""
+
+    for ni in news_items:
+        ntitle = clean_post_text(html.unescape(_first_text(ni, [f"{{{_HT_NS}}}news_item_title"])))
+        nsnippet = clean_post_text(html.unescape(_first_text(ni, [f"{{{_HT_NS}}}news_item_snippet"])))
+        nurl = _first_text(ni, [f"{{{_HT_NS}}}news_item_url"])
+        npic = _first_text(ni, [f"{{{_HT_NS}}}news_item_picture"])
+        nsrc = clean_post_text(html.unescape(_first_text(ni, [f"{{{_HT_NS}}}news_item_source"])))
+
+        if _is_valid_rss_image_url(npic) and npic not in imgs:
+            imgs.append(npic)
+
+        if ntitle:
+            if not first_news_title:
+                first_news_title = ntitle
+            line = f"- [{nsrc}] {ntitle}" if nsrc else f"- {ntitle}"
+            if nsnippet and nsnippet not in ntitle:
+                line = f"{line} — {nsnippet}"
+            related_lines.append(line)
+
+        if nurl.startswith(("http://", "https://")):
+            if not first_news_url:
+                first_news_url = nurl
+            if not resolved_ext_url and is_enrichable_link_url(nurl):
+                host = urlparse(nurl).netloc.lower()
+                if not any(host == vh or host.endswith("." + vh) for vh in _VIDEO_ONLY_HOSTS):
+                    resolved_ext_url = nurl
+
+    header = (
+        f"【Google Trends 飙升热词 | 热度 {approx_traffic}】{title}"
+        if approx_traffic
+        else f"【Google Trends 飙升热词】{title}"
+    )
+    if related_lines:
+        body_text = f"{header}\n\n【关联实时报道】\n" + "\n".join(related_lines)
+    else:
+        body_text = header
+
+    display_title = f"{title} — {first_news_title}" if first_news_title else (title or None)
+    meta = {
+        "approx_traffic": approx_traffic,
+        "related_news_count": len(news_items),
+        "first_news_url": first_news_url,
+    }
+    return body_text.strip(), display_title, imgs, resolved_ext_url, meta
+
+
 def _extract_entry_images(el: ET.Element, html_imgs: List[str]) -> List[str]:
     imgs: List[str] = []
 
@@ -161,9 +237,8 @@ def _extract_entry_images(el: ET.Element, html_imgs: List[str]) -> List[str]:
         u = str(url or "").strip()
         # 【保留过滤原因说明】仅收录合法 HTTP/HTTPS 静态图片 URL，跳过矢量图标与非图片附件：
         # 部分播客/视频 RSS 的 <enclosure> 或 <media:content> 为音频/视频或 .svg 图标，不可作为图片下载。
-        if u.startswith(("http://", "https://")) and not u.lower().endswith((".svg", ".ico", ".mp3", ".mp4", ".webm")):
-            if u not in imgs:
-                imgs.append(u)
+        if _is_valid_rss_image_url(u) and u not in imgs:
+            imgs.append(u)
 
     for tag in (f"{{{_MEDIA_NS}}}content", f"{{{_MEDIA_NS}}}thumbnail"):
         for node in el.findall(f".//{tag}"):
@@ -214,8 +289,17 @@ class RssHarvester(BasePlatformHarvester):
             return fid, [], f"订阅源 {fid} 缺少 url"
 
         req_proxies = self.proxies if use_proxy else {}
+        custom_ua = str(feed_cfg.get("user_agent") or "").strip()
         try:
-            resp = self.session.get(url, proxies=req_proxies, timeout=REQUEST_TIMEOUT)
+            if custom_ua:
+                resp = self.session.get(
+                    url,
+                    proxies=req_proxies,
+                    timeout=REQUEST_TIMEOUT,
+                    headers={"User-Agent": custom_ua},
+                )
+            else:
+                resp = self.session.get(url, proxies=req_proxies, timeout=REQUEST_TIMEOUT)
             if resp.status_code != 200:
                 return fid, [], f"HTTP {resp.status_code}"
             root = ET.fromstring(resp.content)
@@ -230,7 +314,9 @@ class RssHarvester(BasePlatformHarvester):
 
         now_ts = int(time.time())
         posts: List[Dict[str, Any]] = []
-        is_google_news = "news.google.com" in url.lower()
+        url_lower = url.lower()
+        is_google_news = "news.google.com" in url_lower
+        is_google_trends = "trends.google.com" in url_lower
 
         for e in entries[:limit]:
             if is_atom:
@@ -261,16 +347,29 @@ class RssHarvester(BasePlatformHarvester):
             pub_ts = _parse_rss_datetime(raw_date) or now_ts
             plain_body, html_imgs, li_items, html_links = _parse_rss_html(raw_body)
             imgs = _extract_entry_images(e, html_imgs)
-            is_techmeme = ("techmeme.com" in url.lower()) or ("techmeme.com" in str(link or "").lower())
-            resolved_ext_url = _resolve_rss_external_url(link, html_links, is_google_news, is_techmeme, allow_ext)
+            is_techmeme = ("techmeme.com" in url_lower) or ("techmeme.com" in str(link or "").lower())
 
-            if is_google_news and li_items:
-                cluster_block = "\n".join(f"- {line}" for line in li_items)
-                body_text = f"{title}\n\n【Google News 同事件聚合报道】\n{cluster_block}".strip()
+            gt_meta: Dict[str, Any] = {}
+            if is_google_trends:
+                # Google Trends 所有条目共用同一个 feed <link>，必须用「热词 + 发布日期前缀」构造唯一 guid 防哈希碰撞覆盖
+                guid = f"{title}:{raw_date[:16]}"
+                body_text, display_title, gt_imgs, gt_ext_url, gt_meta = _parse_google_trends_item(e, title)
+                for gi in gt_imgs:
+                    if gi not in imgs:
+                        imgs.append(gi)
+                title = display_title or title
+                resolved_ext_url = gt_ext_url if allow_ext else None
+                item_url = resolved_ext_url or gt_meta.get("first_news_url") or link or url
             else:
-                body_text = plain_body or title
-                if title and title not in body_text:
-                    body_text = f"{title}\n{body_text}".strip()
+                resolved_ext_url = _resolve_rss_external_url(link, html_links, is_google_news, is_techmeme, allow_ext)
+                item_url = resolved_ext_url or link or url
+                if is_google_news and li_items:
+                    cluster_block = "\n".join(f"- {line}" for line in li_items)
+                    body_text = f"{title}\n\n【Google News 同事件聚合报道】\n{cluster_block}".strip()
+                else:
+                    body_text = plain_body or title
+                    if title and title not in body_text:
+                        body_text = f"{title}\n{body_text}".strip()
 
             stable_hash = hashlib.sha1(f"{fid}:{guid}".encode("utf-8", errors="ignore")).hexdigest()[:16]
             item = self.create_empty_post(card_type="BUZZ_LONG" if len(body_text) > 400 else "BUZZ_SHORT")
@@ -293,10 +392,10 @@ class RssHarvester(BasePlatformHarvester):
                 "cover_image": imgs[0] if imgs else None,
             })
             item["metadata"].update({
-                "url": resolved_ext_url or link or url,
+                "url": item_url,
                 "lang": lang,
             })
-            item["metadata"]["platform_extra"].update({
+            platform_extra_upd: Dict[str, Any] = {
                 "external_url": resolved_ext_url,
                 "feed_link": link or url,
                 "sub_source_id": fid,
@@ -307,8 +406,11 @@ class RssHarvester(BasePlatformHarvester):
                 "publisher": publisher,
                 "use_proxy": use_proxy,
                 "allow_external_enrich": bool(resolved_ext_url) and allow_ext and (not is_google_news),
-                "cluster_count": len(li_items) if is_google_news else 0,
-            })
+                "cluster_count": len(li_items) if is_google_news else gt_meta.get("related_news_count", 0),
+            }
+            if gt_meta.get("approx_traffic"):
+                platform_extra_upd["approx_traffic"] = gt_meta["approx_traffic"]
+            item["metadata"]["platform_extra"].update(platform_extra_upd)
             if self.is_valuable_post(item):
                 posts.append(item)
 
@@ -470,10 +572,17 @@ class RssHarvester(BasePlatformHarvester):
         if failed_feeds:
             severe = (not by_id) or (len(failed_feeds) >= max(3, int(len(active_feeds) * 0.2)))
             for fid, err in failed_feeds:
+                fail_cnt = guard.get_failure_count(fid)
+                if severe:
+                    code, lvl = "FEED_FETCH_ERROR", "warning"
+                elif fail_cnt >= 3:
+                    code, lvl = "SUBSOURCE_PERSISTENT_FAILURE", "warning"
+                else:
+                    code, lvl = "SUBSOURCE_COOLDOWN", "info"
                 self.record_health_issue(
-                    code="FEED_FETCH_ERROR" if severe else "SUBSOURCE_COOLDOWN",
-                    message=f"RSS 订阅源 [{fid}] 拉取失败: {err}（已按单子源独立冷却，不影响其余健康源）",
-                    level="warning" if severe else "info",
+                    code=code,
+                    message=f"RSS 订阅源 [{fid}] 拉取失败: {err}（累计 {max(1, fail_cnt)} 次，已按单子源独立冷却，不影响其余健康源）",
+                    level=lvl,
                     channel=fid,
                 )
 

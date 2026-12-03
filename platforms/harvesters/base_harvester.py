@@ -49,6 +49,7 @@ DEFAULT_SOURCE_CATEGORIES: Dict[str, str] = {
     "hackernews": "tech",
     "binance": "crypto",
     "okx": "crypto",
+    "xiaohongshu": "social",
 }
 
 DEFAULT_SUB_SOURCE_NAMES: Dict[str, str] = {
@@ -57,6 +58,7 @@ DEFAULT_SUB_SOURCE_NAMES: Dict[str, str] = {
     "okx": "OKX Orbit",
     "polymarket": "Polymarket 预测盘口",
     "x": "X (Twitter)",
+    "xiaohongshu": "小红书",
 }
 
 
@@ -536,6 +538,14 @@ class BasePlatformHarvester(ABC):
                 cur_map = cur_media.setdefault("local_mapping", {})
                 for k_u, v_p in old_mapping.items():
                     cur_map.setdefault(k_u, v_p)
+
+            # 【保留过滤原因说明】复用库内已抓齐的热评缓存，把本轮有限的补评配额留给库内 comments 仍为空的新/高评论帖；
+            # 若原缓存不足 5 条且评论数显著飙升（+5 以上），允许重新放行补刷一次。
+            old_comments = old_doc.get("comments") or []
+            if not (p.get("comments") or []) and old_comments:
+                cur_cc = safe_int((p.get("engagement") or {}).get("comment_count"), 0)
+                if len(old_comments) >= 5 or cur_cc < len(old_comments) + 5:
+                    p["comments"] = list(old_comments)
 
             active.append(p)
 
