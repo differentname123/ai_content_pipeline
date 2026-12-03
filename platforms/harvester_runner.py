@@ -1137,7 +1137,7 @@ def harvest_by_keywords(
         p_cfg = dict(effective_p_cfgs.get(plat_name) or {})
         harvester = create_harvester_instance(plat_name, p_cfg)
         extra_kwargs: Dict[str, Any] = {}
-        for key in ("max_comments", "headless", "sort", "note_type"):
+        for key in ("max_comments", "headless", "sort", "note_type", "card_selector"):
             if key in p_cfg and p_cfg[key] is not None:
                 extra_kwargs[key] = p_cfg[key]
         raw_hits = harvester.search_or_topic_posts(

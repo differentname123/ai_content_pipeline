@@ -23,9 +23,10 @@ from platforms.harvester_runner import PLATFORM_HARVEST_CONFIGS, harvest_by_keyw
 from platforms.xhs_actions import XhsClient, build_xhs_note_url, parse_xhs_note_url
 from promotion.config import (
     BATCH_SCREEN_SIZE,
+    COLLECT_CARDS_PER_KEYWORD,
+    COLLECT_DETAIL_LIMIT,
     COLLECT_DOWNLOAD_MEDIA,
     COLLECT_HEADLESS,
-    COLLECT_LIMIT,
     COLLECT_TARGET_COMMENTS,
     CONSECUTIVE_FOLDED_LIMIT,
     DISPATCH_HEADLESS,
@@ -43,6 +44,7 @@ from promotion.config import (
 )
 from promotion.store import PromoStore, make_action
 
+CARD_SCREEN_PROMPT_REL = "promotion/card_screen.md"
 BATCH_SCREEN_PROMPT_REL = "promotion/batch_screen.md"
 DEEP_REPLY_PROMPT_REL = "promotion/reply_post_and_comments.md"
 FOLLOWUP_PROMPT_REL = "promotion/reply_followup.md"
@@ -120,6 +122,227 @@ def _build_item_cards_view(items: Sequence[Dict[str, Any]]) -> List[Dict[str, An
     ]
 
 
+def _screen_and_rank_search_cards(
+    store: PromoStore,
+    merged_cards: List[Dict[str, Any]],
+    kw_by_note_id: Dict[str, List[str]],
+    *,
+    platform: str,
+    items: Sequence[Dict[str, Any]],
+    detail_limit: int,
+    incremental_min_delta: int,
+    llm_fn: Optional[Callable[..., Optional[Dict[str, Any]]]],
+    logger: logging.Logger,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    方案 A 卡面预筛与优先级排序：
+    1. 先查出已有公共库与推广台账快照，再把本轮全部搜索卡片非破坏性写入公共库（绝不覆盖已抓正文/评论）；
+    2. 仅淘汰能 100% 判定无潜力的卡片；无法判定（含空标题）或有潜力的均保留，由大模型排优先级；
+    3. 仅返回前 `detail_limit` 篇高优先级帖去同会话抓完整详情（0 表示全部非淘汰帖均抓）。
+    """
+    plat = str(platform or PLATFORM).strip().lower()
+    note_ids = [str(c.get("note_id") or "").strip() for c in merged_cards if str(c.get("note_id") or "").strip()]
+    post_keys = [f"{plat}:{nid}" for nid in note_ids]
+
+    old_raw_map: Dict[str, Dict[str, Any]] = {}
+    if note_ids:
+        for doc in store.raw_posts.find({"source": plat, "post_id": {"$in": note_ids}}, {"_id": 0}):
+            old_raw_map[str(doc.get("post_id") or "")] = doc
+
+    old_promo_map: Dict[str, Dict[str, Any]] = {}
+    if post_keys:
+        for doc in store.posts.find({"post_key": {"$in": post_keys}}, {"_id": 0}):
+            old_promo_map[str(doc.get("post_key") or "")] = doc
+
+    save_stat = store.save_search_cards_to_raw_posts(merged_cards, kw_by_note_id, source=plat)
+
+    screen_candidates: List[Dict[str, Any]] = []
+    incremental_candidates: List[Dict[str, Any]] = []
+    skipped_already_fetched = 0
+    skipped_prior_rejected = 0
+    min_delta = max(1, int(incremental_min_delta or 5))
+
+    for card in merged_cards:
+        nid = str(card.get("note_id") or "").strip()
+        if not nid:
+            continue
+        pk = f"{plat}:{nid}"
+        old_raw = old_raw_map.get(nid)
+        old_promo = old_promo_map.get(pk)
+        if old_raw is not None:
+            old_extra = ((old_raw.get("metadata") or {}).get("platform_extra") or {})
+            if old_extra.get("detail_fetched") is not False:
+                cur_cmt_cnt = int(card.get("comment_count") or 0)
+                old_cmt_cnt = len(old_raw.get("comments") or [])
+                if cur_cmt_cnt - old_cmt_cnt >= min_delta:
+                    incremental_candidates.append(card)
+                else:
+                    skipped_already_fetched += 1
+                continue
+
+        if old_promo is not None and old_promo.get("card_screen_passed") is False:
+            skipped_prior_rejected += 1
+            continue
+
+        screen_candidates.append(card)
+
+    survivors: List[Tuple[Tuple[int, int, int], Dict[str, Any], str, str]] = []
+    kept_cnt = 0
+    uncertain_cnt = 0
+    rejected_cnt = 0
+    llm_errors = 0
+
+    if screen_candidates:
+        cards_catalog = _build_item_cards_view(items)
+        limit_num = max(0, int(detail_limit or 0))
+        detail_limit_text = f"前 {limit_num} 篇" if limit_num > 0 else "不限（保留全部非 reject 帖子）"
+        logger.info(
+            f"[卡面预筛] 已落盘全部 {len(merged_cards)} 张摘要卡片（新增 {save_stat['new']} / 更新 {save_stat['updated']}）"
+            f"| 已跳过: 已详抓={skipped_already_fetched} 历史淘汰={skipped_prior_rejected} "
+            f"| 送审 AI 预筛排序: {len(screen_candidates)} 张（目标精抓 {detail_limit_text}）..."
+        )
+
+        chunk_size = 100
+        idx_offset = 0
+        for chunk_start in range(0, len(screen_candidates), chunk_size):
+            chunk = screen_candidates[chunk_start : chunk_start + chunk_size]
+            cards_view = [
+                {
+                    "post_key": f"{plat}:{c.get('note_id')}",
+                    "title": str(c.get("title") or "").strip(),
+                    "author_name": str(c.get("author_name") or "").strip(),
+                    "note_type": str(c.get("note_type") or "unknown"),
+                    "publish_time_text": str(c.get("publish_time_text") or "").strip(),
+                    "like_count": int(c.get("liked_count") or 0),
+                    "collected_count": int(c.get("collected_count") or 0),
+                    "comment_count": int(c.get("comment_count") or 0),
+                    "search_keywords": list(kw_by_note_id.get(str(c.get("note_id") or ""), [])),
+                    "has_cover_image": bool(c.get("images")),
+                }
+                for c in chunk
+            ]
+            prompt, meta = render_prompt_template(
+                CARD_SCREEN_PROMPT_REL,
+                {
+                    "PLATFORM_NAME": _PLATFORM_LABELS.get(plat, plat),
+                    "DETAIL_LIMIT_TEXT": detail_limit_text,
+                    "ITEMS_CATALOG_JSON": json.dumps(cards_catalog, ensure_ascii=False, indent=2),
+                    "CARDS_BATCH_JSON": json.dumps(cards_view, ensure_ascii=False, indent=2),
+                },
+            )
+            ai_res = _invoke_llm(
+                llm_fn,
+                prompt,
+                meta,
+                preset_model_group=SCREEN_MODEL_GROUP,
+                task_label="promo_card_screen",
+            )
+            if ai_res is None:
+                llm_errors += 1
+
+            by_pk: Dict[str, Dict[str, Any]] = {}
+            for row in (ai_res or {}).get("results") or []:
+                if isinstance(row, dict) and row.get("post_key"):
+                    by_pk[str(row["post_key"]).strip()] = row
+
+            for local_idx, card in enumerate(chunk):
+                orig_idx = idx_offset + local_idx
+                nid = str(card.get("note_id") or "").strip()
+                pk = f"{plat}:{nid}"
+                row = by_pk.get(pk)
+                if row is None:
+                    decision = "uncertain"
+                    priority_val: Optional[int] = None
+                    reason = "AI 未返回本卡结论（或调用异常），按防误杀原则保留待详抓"
+                else:
+                    raw_dec = str(row.get("decision") or "").strip().lower()
+                    decision = raw_dec if raw_dec in ("keep", "uncertain", "reject") else "uncertain"
+                    raw_prio = row.get("priority")
+                    try:
+                        p_int = int(raw_prio) if raw_prio is not None and str(raw_prio).strip() != "" else None
+                    except (TypeError, ValueError):
+                        p_int = None
+                    priority_val = p_int if (decision != "reject" and p_int is not None and p_int > 0) else None
+                    reason = str(row.get("reason") or "").strip() or (
+                        "卡面有潜力" if decision == "keep" else ("卡面无法判定，保留待详抓" if decision == "uncertain" else "卡面判定无潜力")
+                    )
+
+                post_meta = {
+                    "post_key": pk,
+                    "source": plat,
+                    "post_id": nid,
+                    "post_url": str(card.get("note_url") or ""),
+                    "post_title": str(card.get("title") or "").strip(),
+                    "platform_extra": {
+                        "xsec_token": str(card.get("xsec_token") or "").strip(),
+                        "xsec_source": str(card.get("xsec_source") or "pc_search").strip(),
+                        "publish_time_text": str(card.get("publish_time_text") or "").strip(),
+                        "search_keywords": list(kw_by_note_id.get(nid, [])),
+                    },
+                }
+                store.save_card_screen_result(
+                    post_meta,
+                    decision=decision,
+                    priority=priority_val,
+                    reason=reason,
+                )
+
+                if decision == "reject":
+                    rejected_cnt += 1
+                else:
+                    if decision == "keep":
+                        kept_cnt += 1
+                    else:
+                        uncertain_cnt += 1
+                    sort_key = (
+                        priority_val if priority_val is not None else (999999 + orig_idx),
+                        0 if decision == "keep" else 1,
+                        orig_idx,
+                    )
+                    survivors.append((sort_key, card, decision, reason))
+            idx_offset += len(chunk)
+
+    survivors.sort(key=lambda x: x[0])
+    ordered_selected: List[Dict[str, Any]] = [c for _, c, _, _ in survivors]
+    seen_sel_ids = {str(c.get("note_id") or "") for c in ordered_selected}
+    for inc in incremental_candidates:
+        nid = str(inc.get("note_id") or "")
+        if nid and nid not in seen_sel_ids:
+            seen_sel_ids.add(nid)
+            ordered_selected.append(inc)
+
+    limit_n = max(0, int(detail_limit or 0))
+    final_selected = ordered_selected[:limit_n] if limit_n > 0 else ordered_selected
+    selected_meta_by_id = {str(c.get("note_id") or ""): (dec, rsn) for _, c, dec, rsn in survivors}
+
+    logger.info(
+        f"[卡面预筛] 完成 | 明确推荐(keep)={kept_cnt} | 无法判定保留(uncertain)={uncertain_cnt} "
+        f"| 确定淘汰(reject)={rejected_cnt} | 评论增量待补={len(incremental_candidates)} "
+        f"| 最终入选点开详情: {len(final_selected)}/{len(merged_cards)} 篇"
+    )
+    for rank_i, card in enumerate(final_selected, start=1):
+        nid = str(card.get("note_id") or "")
+        dec, rsn = selected_meta_by_id.get(nid, ("incremental", f"评论增量待刷新"))
+        label = str(card.get("title") or "").strip() or f"(无标题:{nid})"
+        logger.info(f"[卡面预筛]   Top {rank_i}: [{dec}] 《{label}》 | 理由: {rsn}")
+
+    stats = {
+        "cards_total": len(merged_cards),
+        "cards_new": save_stat["new"],
+        "cards_updated": save_stat["updated"],
+        "skipped_already_fetched": skipped_already_fetched,
+        "skipped_prior_rejected": skipped_prior_rejected,
+        "screened": len(screen_candidates),
+        "kept": kept_cnt,
+        "uncertain": uncertain_cnt,
+        "rejected": rejected_cnt,
+        "incremental": len(incremental_candidates),
+        "selected_for_detail": len(final_selected),
+        "llm_errors": llm_errors,
+    }
+    return final_selected, stats
+
+
 # ==============================================================================
 # 任务 1：按选品库上游 keywords 搜帖（collect_posts）
 # ==============================================================================
@@ -129,15 +352,18 @@ def collect_posts(
     platform: str = PLATFORM,
     keywords: Optional[Sequence[str]] = None,
     item_ids: Optional[Sequence[str]] = None,
-    limit: int = COLLECT_LIMIT,
+    limit: int = COLLECT_CARDS_PER_KEYWORD,
+    detail_limit: int = COLLECT_DETAIL_LIMIT,
+    incremental_min_delta: int = INCREMENTAL_COMMENT_MIN_DELTA,
     max_comments: int = COLLECT_TARGET_COMMENTS,
     sort: str = SEARCH_SORT,
     download_media: bool = COLLECT_DOWNLOAD_MEDIA,
     headless: bool = COLLECT_HEADLESS,
     observer_user_data_dir: str = OBSERVER_USER_DATA_DIR,
     harvest_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    card_screen_llm_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
 ) -> Dict[str, Any]:
-    """直接读取上游在 `promo_items.keywords` 中填入的搜索词拉帖入公共原帖库（不对已拉回评论截断）。"""
+    """直接读取上游在 `promo_items.keywords` 中填入的搜索词扫卡片入库，经 AI 卡面预筛排序后仅抓高优先级帖子详情与评论。"""
     logger = _get_logger()
     t0 = time.monotonic()
     target_kws = (
@@ -152,10 +378,20 @@ def collect_posts(
             "message": "选品库 (promo_items) 中没有启用商品的搜索关键词 (keywords)，请先由上游填入后再拉取",
         }
 
+    eff_detail_limit = max(0, int(detail_limit or 0))
     logger.info(
         f"[搜帖任务] 启动 | 平台: {platform} | 关键词({len(target_kws)}个): {target_kws} "
-        f"| 每词抓帖上限: {limit} | 评论停滚目标: {max_comments} | 无头模式: {headless} | 观察号: {observer_user_data_dir}"
+        f"| 每词抓卡片上限: {limit} | 本轮精拉详情上限: {eff_detail_limit or '不限'} "
+        f"| 评论停滚目标: {max_comments} | 无头模式: {headless} | 观察号: {observer_user_data_dir}"
     )
+
+    active_items = store.list_items(enabled_only=True)
+    if item_ids:
+        wanted = set(str(x).strip() for x in item_ids if str(x).strip())
+        active_items = [it for it in active_items if it["item_id"] in wanted]
+
+    card_screen_stats: Dict[str, Any] = {}
+    plat_lower = str(platform or PLATFORM).strip().lower()
 
     p_cfgs = {k: dict(v) for k, v in PLATFORM_HARVEST_CONFIGS.items()}
     xhs_cfg = dict(p_cfgs.get("xiaohongshu") or {})
@@ -164,12 +400,29 @@ def collect_posts(
     xhs_cfg["max_comments"] = int(max_comments)
     xhs_cfg["headless"] = bool(headless)
     xhs_cfg["sort"] = str(sort or SEARCH_SORT)
+    if plat_lower == "xiaohongshu" and active_items:
+        def _card_selector(merged_cards: List[Dict[str, Any]], kw_by_note_id: Dict[str, List[str]]) -> List[Dict[str, Any]]:
+            selected, stats = _screen_and_rank_search_cards(
+                store,
+                merged_cards,
+                kw_by_note_id,
+                platform=plat_lower,
+                items=active_items,
+                detail_limit=eff_detail_limit,
+                incremental_min_delta=incremental_min_delta,
+                llm_fn=card_screen_llm_fn,
+                logger=logger,
+            )
+            card_screen_stats.update(stats)
+            return selected
+
+        xhs_cfg["card_selector"] = _card_selector
     p_cfgs["xiaohongshu"] = xhs_cfg
 
     eff_harvest = harvest_fn or harvest_by_keywords
     res = eff_harvest(
         target_kws,
-        platforms=[str(platform or PLATFORM).strip().lower()],
+        platforms=[plat_lower],
         per_platform_limit=max(1, int(limit)),
         hours_back=0,
         fetch_comments=True,
@@ -179,6 +432,8 @@ def collect_posts(
         collection_name=store.raw_posts_name,
         platform_configs=p_cfgs,
     )
+    if card_screen_stats:
+        res["card_screen"] = card_screen_stats
 
     p_health = res.get("platform_health") or {}
     has_critical = any(
@@ -192,7 +447,7 @@ def collect_posts(
         res["message"] = "; ".join(str(a) for a in alerts[:3]) or "平台拉取异常或观察账号处于冷却/风控状态"
     if res["ok"]:
         logger.info(
-            f"[搜帖任务] 完成 | 抓回总帖数: {res.get('total_posts', 0)} | 新增: {res.get('new_count', 0)} "
+            f"[搜帖任务] 完成 | 详情入库总帖数: {res.get('total_posts', 0)} | 新增: {res.get('new_count', 0)} "
             f"| 复抓更新: {res.get('updated_count', 0)} | 耗时: {elapsed}s"
         )
     else:

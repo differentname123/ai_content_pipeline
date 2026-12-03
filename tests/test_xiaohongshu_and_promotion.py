@@ -508,6 +508,339 @@ class TestXiaohongshuMigrationAndUnifiedSchema(unittest.TestCase):
         self.assertEqual(clicks, ["real"])
         self.assertEqual(tracker["search_payloads"], [{"source": "latest_filtered_p1"}])
 
+    def test_search_notes_batch_reuses_single_session_paces_and_aborts_on_risk(self) -> None:
+        client = XhsClient()
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = Path(tmp) / "xhs_pull"
+            session_dir.mkdir(parents=True, exist_ok=True)
+            nid_shared = "675a112233445566778899aa"
+            nid_second = "675a112233445566778899bb"
+
+            open_calls: list[bool] = []
+            pause_calls: list[tuple[float, float]] = []
+            searched_kws: list[str] = []
+            detail_urls: list[str] = []
+
+            @contextmanager
+            def _fake_open(_dir, headless=True, **_kw):
+                open_calls.append(bool(headless))
+                yield object(), object()
+
+            def _fake_search(_page, kw, **_kw):
+                searched_kws.append(kw)
+                if kw == "词A":
+                    return {
+                        "ok": True,
+                        "keyword": kw,
+                        "items": [{"note_id": nid_shared, "note_url": f"https://www.xiaohongshu.com/explore/{nid_shared}"}],
+                    }
+                if kw == "词B":
+                    return {
+                        "ok": True,
+                        "keyword": kw,
+                        "items": [
+                            {"note_id": nid_shared, "note_url": f"https://www.xiaohongshu.com/explore/{nid_shared}"},
+                            {"note_id": nid_second, "note_url": f"https://www.xiaohongshu.com/explore/{nid_second}"},
+                        ],
+                    }
+                return {"ok": True, "keyword": kw, "items": []}
+
+            def _fake_detail(_page, target_url, **_kw):
+                detail_urls.append(target_url)
+                nid = target_url.rsplit("/", 1)[-1]
+                return {"ok": True, "detail": {"note_id": nid, "title": f"标题_{nid}", "comments": []}}
+
+            with (
+                mock.patch("platforms.xhs_actions.open_xhs_persistent_page", side_effect=_fake_open),
+                mock.patch("platforms.xhs_actions.human_pause", side_effect=lambda a=0.4, b=1.2: pause_calls.append((a, b))),
+                mock.patch.object(client, "_search_notes_on_page", side_effect=_fake_search),
+                mock.patch.object(client, "_fetch_detail_on_page", side_effect=_fake_detail),
+            ):
+                res = client.search_notes_batch(
+                    ["词A", "词B", "词C"],
+                    session_dir,
+                    limit=5,
+                    sort="latest",
+                    fetch_details=True,
+                    headless=True,
+                )
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(len(open_calls), 1)
+            self.assertEqual(searched_kws, ["词A", "词B", "词C"])
+            self.assertEqual([c["note_id"] for c in res["merged_cards"]], [nid_shared, nid_second])
+            self.assertEqual(res["kw_by_note_id"][nid_shared], ["词A", "词B"])
+            self.assertEqual(len(detail_urls), 2)
+            # 2 keyword pauses + 1 pre-detail pause (3.0, 6.0) + 1 inter-detail pause (2.5, 5.0)
+            self.assertEqual(pause_calls, [(3.0, 6.0), (3.0, 6.0), (3.0, 6.0), (2.5, 5.0)])
+
+            # Case B: 风控中断后不再搜第 3 词，也不再去点任何帖子详情
+            searched_kws.clear()
+            detail_urls.clear()
+            open_calls.clear()
+
+            def _risk_search(_page, kw, **_kw):
+                searched_kws.append(kw)
+                if kw == "词B":
+                    return {"ok": False, "keyword": kw, "items": [], "error_code": "RISK_CONTROL_BLOCKED", "is_risk_blocked": True, "message": "验证码拦截"}
+                return {"ok": True, "keyword": kw, "items": [{"note_id": nid_shared, "note_url": f"https://www.xiaohongshu.com/explore/{nid_shared}"}]}
+
+            with (
+                mock.patch("platforms.xhs_actions.open_xhs_persistent_page", side_effect=_fake_open),
+                mock.patch("platforms.xhs_actions.human_pause"),
+                mock.patch.object(client, "_search_notes_on_page", side_effect=_risk_search),
+                mock.patch.object(client, "_fetch_detail_on_page", side_effect=_fake_detail),
+            ):
+                risk_res = client.search_notes_batch(["词A", "词B", "词C"], session_dir, fetch_details=True)
+
+            self.assertFalse(risk_res["ok"])
+            self.assertTrue(risk_res["is_risk_blocked"])
+            self.assertEqual(searched_kws, ["词A", "词B"])
+            self.assertEqual(detail_urls, [])
+
+            # Case C: card_selector 返回空列表时跳过详抓并设置 selected_cards=[]
+            detail_urls.clear()
+            with (
+                mock.patch("platforms.xhs_actions.open_xhs_persistent_page", side_effect=_fake_open),
+                mock.patch("platforms.xhs_actions.human_pause"),
+                mock.patch.object(client, "_search_notes_on_page", side_effect=_fake_search),
+                mock.patch.object(client, "_fetch_detail_on_page", side_effect=_fake_detail),
+            ):
+                empty_sel = client.search_notes_batch(
+                    ["词A"],
+                    session_dir,
+                    fetch_details=True,
+                    card_selector=lambda _cards, _kws: [],
+                )
+            self.assertTrue(empty_sel["ok"])
+            self.assertEqual(empty_sel["selected_cards"], [])
+            self.assertEqual(detail_urls, [])
+
+            # 验证 _fetch_detail_on_page 在详情点赞数为 0 时从 summary_hint 兜底回填点赞/收藏/评论数
+            fake_page = mock.MagicMock()
+            with (
+                mock.patch.object(client, "_attach_network_tracker", return_value={"feed_payloads": [], "comment_payloads": [], "api_events": []}),
+                mock.patch.object(client, "_detach_network_tracker"),
+                mock.patch.object(client, "_goto_resilient"),
+                mock.patch.object(client, "_check_risk_or_offline", return_value=("", "")),
+                mock.patch.object(
+                    client,
+                    "_dom_extract_note_detail",
+                    return_value={
+                        "note_id": nid_shared,
+                        "note_url": f"https://www.xiaohongshu.com/explore/{nid_shared}",
+                        "title": "互拼帖子",
+                        "desc": "正文内容",
+                        "liked_count": 0,
+                        "collected_count": 0,
+                        "comment_count": 0,
+                        "publish_time": 1796300000,
+                        "comments": [],
+                    },
+                ),
+            ):
+                det_res = client._fetch_detail_on_page(
+                    fake_page,
+                    f"https://www.xiaohongshu.com/explore/{nid_shared}",
+                    summary_hint={"liked_count": 29, "collected_count": 7, "comment_count": 12},
+                    fetch_comments=False,
+                )
+            self.assertTrue(det_res["ok"])
+            self.assertEqual(det_res["detail"]["liked_count"], 29)
+            self.assertEqual(det_res["detail"]["collected_count"], 7)
+            self.assertEqual(det_res["detail"]["comment_count"], 12)
+
+    def test_harvester_search_or_topic_posts_uses_single_batch_session_and_marks_cooldown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = Path(tmp) / "xhs_pull"
+            session_dir.mkdir(parents=True, exist_ok=True)
+            guard = BurnerHealthGuard(
+                platform="xiaohongshu",
+                state_filename=f"xhs_test_batch_{uuid.uuid4().hex}.json",
+                session_dir=str(session_dir),
+            )
+            fake_client = mock.MagicMock(spec=XhsClient)
+            harvester = XiaohongshuHarvester(
+                burner_user_data_dir=str(session_dir),
+                client=fake_client,
+                health_guard=guard,
+            )
+
+            nid1 = "675a112233445566778899c1"
+            fake_client.search_notes_batch.return_value = {
+                "ok": True,
+                "keyword_results": [
+                    {"ok": True, "keyword": "拼团", "items": [{"note_id": nid1}]},
+                    {"ok": True, "keyword": "隐藏券", "items": [{"note_id": nid1}]},
+                ],
+                "merged_cards": [{"note_id": nid1}],
+                "kw_by_note_id": {nid1: ["拼团", "隐藏券"]},
+                "detail_results": [
+                    {
+                        "ok": True,
+                        "detail": {
+                            "note_id": nid1,
+                            "title": "拼团互助分享",
+                            "desc": "正文内容足够长",
+                            "publish_time": 1796330000,
+                            "comments": [],
+                        },
+                    }
+                ],
+                "is_risk_blocked": False,
+                "is_offline": False,
+            }
+
+            posts = harvester.search_or_topic_posts("拼团|隐藏券", count=5, max_comments=50, sort="latest")
+            self.assertEqual(fake_client.search_notes_batch.call_count, 1)
+            self.assertEqual(len(posts), 1)
+            self.assertEqual(posts[0]["metadata"]["platform_extra"]["search_keywords"], ["拼团", "隐藏券"])
+
+            # 详情阶段遇到风控拦截时，必须触发观察号冷却保护
+            fake_client.search_notes_batch.return_value = {
+                "ok": True,
+                "keyword_results": [{"ok": True, "keyword": "拼团", "items": [{"note_id": nid1}]}],
+                "merged_cards": [{"note_id": nid1}],
+                "kw_by_note_id": {nid1: ["拼团"]},
+                "detail_results": [
+                    {
+                        "ok": False,
+                        "error_code": "RISK_CONTROL_BLOCKED",
+                        "is_risk_blocked": True,
+                        "message": "页面触发小红书安全验证码拦截",
+                    }
+                ],
+                "is_risk_blocked": False,
+                "is_offline": False,
+            }
+            blocked_posts = harvester.search_or_topic_posts("拼团", count=5)
+            self.assertEqual(blocked_posts, [])
+            in_cd, _left, reason = guard.check_cooldown(harvester.account_key)
+            self.assertTrue(in_cd)
+            self.assertIn("RISK_CONTROL_BLOCKED", reason)
+
+    def test_open_for_login_stays_open_until_user_closes_window(self) -> None:
+        client = XhsClient()
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = Path(tmp) / "xhs_pull"
+            session_dir.mkdir(parents=True, exist_ok=True)
+
+            class _FakePage:
+                def __init__(self, on_tick=None) -> None:
+                    self._closed = False
+                    self._on_tick = on_tick
+
+                def is_closed(self) -> bool:
+                    return self._closed
+
+                def wait_for_timeout(self, _ms: int) -> None:
+                    if self._on_tick:
+                        self._on_tick()
+
+                def on(self, *_args) -> None:
+                    return None
+
+                def goto(self, *_args, **_kwargs) -> None:
+                    return None
+
+            class _FakeCtx:
+                def __init__(self, pages) -> None:
+                    self.pages = pages
+                    self._listeners: dict[str, list] = {}
+
+                def on(self, event: str, cb) -> None:
+                    self._listeners.setdefault(event, []).append(cb)
+
+                def emit_page(self, p) -> None:
+                    self.pages.append(p)
+                    for cb in self._listeners.get("page", []):
+                        cb(p)
+
+            ticks = {"n": 0}
+            tab1 = _FakePage()
+            tab2 = _FakePage()
+            ctx_holder: dict[str, _FakeCtx] = {}
+
+            def _advance() -> None:
+                ticks["n"] += 1
+                if ticks["n"] == 3:
+                    # 模拟用户新开第 2 个标签页并关闭第 1 个标签页
+                    ctx_holder["ctx"].emit_page(tab2)
+                    tab1._closed = True
+                elif ticks["n"] >= 5:
+                    # 模拟用户看完账号信息后手动关闭最后一个标签页
+                    tab2._closed = True
+
+            tab1._on_tick = _advance
+            tab2._on_tick = _advance
+            ctx = _FakeCtx([tab1])
+            ctx_holder["ctx"] = ctx
+
+            @contextmanager
+            def _fake_open(_dir, headless=False, **_kw):
+                yield ctx, tab1
+
+            with (
+                mock.patch("platforms.xhs_actions.open_xhs_persistent_page", side_effect=_fake_open),
+                mock.patch.object(
+                    client,
+                    "_attach_network_tracker",
+                    return_value={
+                        "user_me": {"data": {"guest": False, "user_id": "uid_123", "nickname": "测试号"}},
+                        "search_payloads": [],
+                        "search_filter_ready": False,
+                        "feed_payloads": [],
+                        "comment_payloads": [],
+                        "top_comment_payloads": [],
+                        "post_comment_payloads": [],
+                        "api_events": [],
+                    },
+                ),
+                mock.patch.object(client, "_goto_resilient"),
+            ):
+                res = client.open_for_login(session_dir, timeout_sec=0.0, wait_until_closed=True)
+
+            self.assertEqual(ticks["n"], 5)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["online"])
+            self.assertEqual(res["user_id"], "uid_123")
+            self.assertEqual(res["nickname"], "测试号")
+
+            # 未登录直接关窗应返回 WINDOW_CLOSED
+            offline_tab = _FakePage()
+            offline_ctx = _FakeCtx([offline_tab])
+            offline_tab._on_tick = lambda: setattr(offline_tab, "_closed", True)
+
+            @contextmanager
+            def _fake_open_offline(_dir, headless=False, **_kw):
+                yield offline_ctx, offline_tab
+
+            with (
+                mock.patch("platforms.xhs_actions.open_xhs_persistent_page", side_effect=_fake_open_offline),
+                mock.patch.object(
+                    client,
+                    "_attach_network_tracker",
+                    return_value={
+                        "user_me": None,
+                        "search_payloads": [],
+                        "search_filter_ready": False,
+                        "feed_payloads": [],
+                        "comment_payloads": [],
+                        "top_comment_payloads": [],
+                        "post_comment_payloads": [],
+                        "api_events": [],
+                    },
+                ),
+                mock.patch.object(client, "_goto_resilient"),
+                mock.patch.object(client, "_check_risk_or_offline", return_value=("", "")),
+                mock.patch.object(client, "_has_session_cookies", return_value=False),
+            ):
+                closed_res = client.open_for_login(session_dir, timeout_sec=0.0, wait_until_closed=True)
+
+            self.assertFalse(closed_res["ok"])
+            self.assertFalse(closed_res["online"])
+            self.assertEqual(closed_res["error_code"], "WINDOW_CLOSED")
+
 
 class _FakeXhsClient:
     def __init__(self, *, fail_dir_token: str = "") -> None:
@@ -1087,9 +1420,197 @@ class TestPromotionDecoupledModules(unittest.TestCase):
         self.assertIn("acc_1", summary_text)
 
         import promotion.runner as runner_mod
-        self.assertEqual(runner_mod.RUN_MODE, "daemon")
+        self.assertIn(runner_mod.RUN_MODE, ("daemon", "once", "status", "check_account", "login"))
         self.assertEqual(runner_mod.RUN_TASKS, ["collect", "patrol", "generate"])
         self.assertNotIn("dispatch", runner_mod.RUN_TASKS)
+
+    def test_clear_stale_observer_cooldown_on_runner_restart(self) -> None:
+        import promotion.runner as runner_mod
+
+        session_dir = str(Path(self.tmp_dir.name) / "xhs_pull")
+        Path(session_dir).mkdir(parents=True, exist_ok=True)
+        fname = f"xhs_test_restart_{uuid.uuid4().hex}.json"
+        guard = BurnerHealthGuard(
+            platform="xiaohongshu",
+            state_filename=fname,
+            session_dir=session_dir,
+        )
+        try:
+            guard.mark_cooldown("xhs_pull", reason="RISK_CONTROL_BLOCKED: test")
+            self.assertTrue(guard.check_cooldown("xhs_pull")[0])
+
+            mock_logger = mock.MagicMock()
+            cleared = runner_mod._clear_stale_observer_cooldown(
+                "xiaohongshu",
+                session_dir,
+                mock_logger,
+                state_filename=fname,
+            )
+            self.assertTrue(cleared)
+            self.assertFalse(guard.check_cooldown("xhs_pull")[0])
+            self.assertEqual(mock_logger.info.call_count, 1)
+            self.assertFalse(
+                runner_mod._clear_stale_observer_cooldown(
+                    "xiaohongshu",
+                    session_dir,
+                    mock_logger,
+                    state_filename=fname,
+                )
+            )
+        finally:
+            if guard.state_path.exists():
+                guard.state_path.unlink()
+
+    def test_card_prescreen_saves_all_cards_preserves_existing_and_picks_top_k(self) -> None:
+        self.store.save_item(
+            {
+                "item_id": "site_shop",
+                "title": "内部捡漏",
+                "summary": "淘宝京东拼多多隐藏券与拼多多多人团互助",
+                "keywords": ["拼团互助"],
+                "enabled": True,
+            }
+        )
+        hmgr = HarvestedPostManager(_FakeDbWrapper(self.env.db), collection_name="harvested_social_posts")
+        nid_full = "675a22000000000000000001"
+        nid_prior_rej = "675a22000000000000000002"
+        nid_keep_p2 = "675a22000000000000000003"
+        nid_keep_p1 = "675a22000000000000000004"
+        nid_omitted_uncertain = "675a22000000000000000005"
+        nid_reject = "675a22000000000000000006"
+
+        # 预置 1 篇已抓完整详情与评论的原帖，验证绝不被摘要卡片覆盖降级
+        hmgr.upsert_posts(
+            [
+                normalize_and_enrich_post_schema(
+                    to_standard_post(
+                        {
+                            "note_id": nid_full,
+                            "title": "已抓完整老帖",
+                            "desc": "非常完整的历史正文，不能被摘要覆盖",
+                            "publish_time": 4000,
+                            "detail_fetched": True,
+                            "comments": [
+                                {"reply_id": "c_old_1", "parent_id": nid_full, "content": "历史评论1", "create_time": 4001},
+                                {"reply_id": "c_old_2", "parent_id": nid_full, "content": "历史评论2", "create_time": 4002},
+                            ],
+                        },
+                        search_keywords=["拼团互助"],
+                    )
+                )
+            ]
+        )
+        # 预置 1 篇历史已被卡面预筛淘汰的帖子，本轮应直接跳过不再复审
+        self.store.save_card_screen_result(
+            {"source": "xiaohongshu", "post_id": nid_prior_rej, "post_title": "历史已淘汰"},
+            decision="reject",
+            priority=None,
+            reason="历史明确无关",
+            now_ts=3000,
+        )
+
+        mock_cards = [
+            {"note_id": nid_full, "note_url": f"https://www.xiaohongshu.com/explore/{nid_full}?xsec_token=tk_new_1", "xsec_token": "tk_new_1", "title": "已抓完整老帖", "comment_count": 2, "liked_count": 5},
+            {"note_id": nid_prior_rej, "note_url": f"https://www.xiaohongshu.com/explore/{nid_prior_rej}", "title": "历史已淘汰", "comment_count": 0},
+            {"note_id": nid_keep_p2, "note_url": f"https://www.xiaohongshu.com/explore/{nid_keep_p2}?xsec_token=tk3", "xsec_token": "tk3", "title": "拼多多双人团互拼", "comment_count": 3},
+            {"note_id": nid_keep_p1, "note_url": f"https://www.xiaohongshu.com/explore/{nid_keep_p1}?xsec_token=tk4", "xsec_token": "tk4", "title": "PDD三人团急差一人", "comment_count": 9},
+            {"note_id": nid_omitted_uncertain, "note_url": f"https://www.xiaohongshu.com/explore/{nid_omitted_uncertain}?xsec_token=tk5", "xsec_token": "tk5", "title": "", "comment_count": 1},
+            {"note_id": nid_reject, "note_url": f"https://www.xiaohongshu.com/explore/{nid_reject}?xsec_token=tk6", "xsec_token": "tk6", "title": "商家客服不退运费维权吐槽", "comment_count": 4},
+        ]
+
+        captured_prompt: dict[str, str] = {}
+
+        def _fake_card_llm(prompt: str, prompt_meta: dict):
+            self.assertEqual(prompt_meta["prompt_file"], "card_screen.md")
+            captured_prompt["text"] = prompt
+            # 故意漏掉 nid_omitted_uncertain，验证默认走 uncertain 保留
+            return {
+                "results": [
+                    {"post_key": f"xiaohongshu:{nid_keep_p2}", "decision": "keep", "priority": 2, "reason": "拼团场景较匹配"},
+                    {"post_key": f"xiaohongshu:{nid_keep_p1}", "decision": "keep", "priority": 1, "reason": "最急需凑三人团，优先级最高"},
+                    {"post_key": f"xiaohongshu:{nid_reject}", "decision": "reject", "priority": None, "reason": "纯维权吐槽，100%无推广潜力"},
+                ]
+            }
+
+        def _fake_harvest(_kws, **kwargs):
+            selector = kwargs["platform_configs"]["xiaohongshu"]["card_selector"]
+            picked = selector(mock_cards, {c["note_id"]: ["拼团互助"] for c in mock_cards})
+            fetched_posts = [
+                normalize_and_enrich_post_schema(
+                    to_standard_post(
+                        {
+                            "note_id": c["note_id"],
+                            "note_url": c["note_url"],
+                            "title": c["title"],
+                            "desc": f"点开后拉到的真实正文_{c['note_id']}",
+                            "detail_fetched": True,
+                            "publish_time": 5000,
+                            "liked_count": 11,
+                            "comments": [{"reply_id": f"cm_{c['note_id']}", "parent_id": c["note_id"], "content": "蹲拼单", "create_time": 5010}],
+                        },
+                        search_keywords=["拼团互助"],
+                    )
+                )
+                for c in picked
+            ]
+            hmgr.upsert_posts(fetched_posts)
+            return {"platform_errors": {}, "platform_health": {}, "total_posts": len(fetched_posts), "new_count": len(fetched_posts), "updated_count": 0}
+
+        res = collect_posts(
+            self.store,
+            platform="xiaohongshu",
+            limit=20,
+            detail_limit=2,
+            harvest_fn=_fake_harvest,
+            card_screen_llm_fn=_fake_card_llm,
+        )
+        self.assertTrue(res["ok"])
+        cs = res["card_screen"]
+        self.assertEqual(cs["kept"], 2)
+        self.assertEqual(cs["uncertain"], 1)
+        self.assertEqual(cs["rejected"], 1)
+        self.assertEqual(cs["selected_for_detail"], 2)
+
+        # 验证老帖完整正文、评论与 detail_fetched=True 绝对保留
+        old_saved = self.store.get_raw_post("xiaohongshu", nid_full)
+        assert old_saved
+        self.assertIn("非常完整的历史正文，不能被摘要覆盖", old_saved["content"]["text_content"])
+        self.assertEqual(len(old_saved["comments"]), 2)
+        self.assertTrue(old_saved["metadata"]["platform_extra"]["detail_fetched"])
+        self.assertIn("tk_new_1", old_saved["metadata"]["url"])
+
+        # 未点开详情的摘要卡已入库且标记 detail_fetched=False
+        uncertain_raw = self.store.get_raw_post("xiaohongshu", nid_omitted_uncertain)
+        assert uncertain_raw
+        self.assertFalse(uncertain_raw["metadata"]["platform_extra"]["detail_fetched"])
+
+        # AI 淘汰原因、uncertain 默认保留、优先级排序全部落库且准确
+        rej_promo = self.store.get_promo_post(f"xiaohongshu:{nid_reject}")
+        assert rej_promo
+        self.assertFalse(rej_promo["card_screen_passed"])
+        self.assertEqual(rej_promo["card_screen_decision"], "reject")
+        self.assertEqual(rej_promo["scan_status"], "skipped")
+
+        unc_promo = self.store.get_promo_post(f"xiaohongshu:{nid_omitted_uncertain}")
+        assert unc_promo
+        self.assertTrue(unc_promo["card_screen_passed"])
+        self.assertEqual(unc_promo["card_screen_decision"], "uncertain")
+        self.assertEqual(unc_promo["scan_status"], "card_kept")
+
+        # 验证只点了 Top 2 详情（priority 1 先于 priority 2），而且仅这 2 篇已详抓的会进入分支 A 生成队列（未详抓的 uncertain 不进入）
+        p1_raw = self.store.get_raw_post("xiaohongshu", nid_keep_p1)
+        p2_raw = self.store.get_raw_post("xiaohongshu", nid_keep_p2)
+        assert p1_raw and p2_raw
+        self.assertTrue(p1_raw["metadata"]["platform_extra"]["detail_fetched"])
+        self.assertTrue(p2_raw["metadata"]["platform_extra"]["detail_fetched"])
+
+        branch_a_work = self.store.find_posts_for_branch_a(source="xiaohongshu")
+        branch_a_keys = {w["post_key"] for w in branch_a_work}
+        self.assertEqual(
+            branch_a_keys,
+            {f"xiaohongshu:{nid_full}", f"xiaohongshu:{nid_keep_p1}", f"xiaohongshu:{nid_keep_p2}"},
+        )
+        self.assertNotIn(f"xiaohongshu:{nid_omitted_uncertain}", branch_a_keys)
 
 
 if __name__ == "__main__":

@@ -23,7 +23,7 @@ from pathlib import Path
 import random
 import re
 import time
-from typing import Any, Dict, Generator, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Generator, List, Optional, Sequence, Tuple, Union
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 if os.name == "nt":
@@ -806,6 +806,7 @@ def to_standard_post(
             "publish_time_text": str(raw_note.get("publish_time_text") or "").strip(),
             "publish_time_unknown": pub_ts <= 0,
             "search_keywords": clean_kws,
+            "detail_fetched": bool(raw_note.get("detail_fetched", True)),
         },
     }
     return post
@@ -1038,7 +1039,8 @@ class XhsClient:
     def open_for_login(
         self,
         user_data_dir: Union[str, Path],
-        timeout_sec: float = 180.0,
+        timeout_sec: float = 0.0,
+        wait_until_closed: bool = True,
     ) -> Dict[str, Any]:
         try:
             resolved_dir = normalize_xhs_user_data_dir(user_data_dir)
@@ -1046,35 +1048,129 @@ class XhsClient:
             return {"ok": False, "platform": self.platform_code, "user_data_dir": str(user_data_dir or ""), "online": False, "error_code": "INVALID_ARGUMENT", "message": str(exc)}
 
         try:
-            with open_xhs_persistent_page(resolved_dir, headless=False) as (_ctx, page):
-                tracker = self._attach_network_tracker(page)
+            with open_xhs_persistent_page(resolved_dir, headless=False) as (ctx, page):
+                trackers: List[Dict[str, Any]] = [self._attach_network_tracker(page)]
+                ctx_closed = [False]
+                if hasattr(ctx, "on"):
+                    try:
+                        ctx.on("close", lambda *_a: ctx_closed.__setitem__(0, True))
+                    except Exception:
+                        pass
+                    try:
+                        ctx.on("page", lambda new_p: trackers.append(self._attach_network_tracker(new_p)))
+                    except Exception:
+                        pass
+
+                logger.info(
+                    f"[小红书登录] 已打开浏览器窗口（目录: {resolved_dir}）。"
+                    "请扫码登录、查看账号信息或处理验证码；完成后请直接手动关闭浏览器窗口，凭证会自动保存。"
+                )
                 self._goto_resilient(page, XHS_EXPLORE_URL, timeout=15000)
 
-                deadline = time.monotonic() + max(10.0, float(timeout_sec or 180.0))
-                while time.monotonic() < deadline:
-                    online, uid, nickname = self._parse_user_me(tracker)
-                    if online:
-                        page.wait_for_timeout(1500)
-                        return {
-                            "ok": True,
-                            "platform": self.platform_code,
-                            "user_data_dir": str(resolved_dir),
-                            "online": True,
-                            "user_id": uid,
-                            "nickname": nickname,
-                            "message": "账号已登录并持久化浏览器凭证",
-                        }
-                    page.wait_for_timeout(500)
+                if wait_until_closed:
+                    deadline = time.monotonic() + float(timeout_sec) if float(timeout_sec or 0.0) > 0.0 else None
+                else:
+                    deadline = time.monotonic() + max(10.0, float(timeout_sec or 180.0))
 
-                err_code, reason = self._check_risk_or_offline(page, tracker)
+                ever_online = False
+                best_uid = ""
+                best_nickname = ""
+                announced_online = False
+                timed_out = False
+                last_err_code = ""
+                last_err_reason = ""
+
+                while not ctx_closed[0]:
+                    try:
+                        alive_pages = [p for p in list(ctx.pages) if not p.is_closed()]
+                    except Exception:
+                        ctx_closed[0] = True
+                        break
+                    if not alive_pages:
+                        break
+
+                    for trk in list(trackers):
+                        online, uid, nickname = self._parse_user_me(trk)
+                        if online:
+                            ever_online = True
+                            if uid:
+                                best_uid = uid
+                            if nickname:
+                                best_nickname = nickname
+
+                    if not ever_online:
+                        try:
+                            err_c, err_r = self._check_risk_or_offline(alive_pages[0], trackers[0])
+                            if err_c:
+                                last_err_code, last_err_reason = err_c, err_r
+                        except Exception:
+                            pass
+                        if not last_err_code and self._has_session_cookies(ctx):
+                            ever_online = True
+
+                    if ever_online:
+                        if not wait_until_closed:
+                            try:
+                                alive_pages[0].wait_for_timeout(1500)
+                            except Exception:
+                                pass
+                            return {
+                                "ok": True,
+                                "platform": self.platform_code,
+                                "user_data_dir": str(resolved_dir),
+                                "online": True,
+                                "user_id": best_uid,
+                                "nickname": best_nickname,
+                                "message": "账号已登录并持久化浏览器凭证",
+                            }
+                        if not announced_online:
+                            announced_online = True
+                            logger.info(
+                                f"[小红书登录] ✅ 检测到账号已登录（昵称: {best_nickname or '已登会话'} | ID: {best_uid or '-'}）。"
+                                "窗口不会自动关闭，您可自由查看账号信息或处理验证码；操作完成后请手动关闭浏览器窗口。"
+                            )
+                    else:
+                        if deadline is not None and time.monotonic() >= deadline:
+                            timed_out = True
+                            break
+
+                    try:
+                        alive_pages[0].wait_for_timeout(500)
+                    except KeyboardInterrupt:
+                        logger.info("[小红书登录] 收到手动中断信号，正在关闭并保存浏览器凭证...")
+                        break
+                    except Exception:
+                        continue
+
+                if ever_online:
+                    logger.info("[小红书登录] 浏览器窗口已关闭，账号登录凭证已持久化保存。")
+                    return {
+                        "ok": True,
+                        "platform": self.platform_code,
+                        "user_data_dir": str(resolved_dir),
+                        "online": True,
+                        "user_id": best_uid,
+                        "nickname": best_nickname,
+                        "message": "账号已登录，手动关闭窗口后已保存浏览器凭证",
+                    }
+                if timed_out:
+                    return {
+                        "ok": False,
+                        "platform": self.platform_code,
+                        "user_data_dir": str(resolved_dir),
+                        "online": False,
+                        "error_code": last_err_code or "LOGIN_TIMEOUT",
+                        "is_risk_blocked": (last_err_code == "RISK_CONTROL_BLOCKED"),
+                        "message": last_err_reason or f"等待扫码登录超时（{float(timeout_sec or 0.0):.0f}s）",
+                    }
                 return {
                     "ok": False,
                     "platform": self.platform_code,
                     "user_data_dir": str(resolved_dir),
                     "online": False,
-                    "error_code": err_code or "LOGIN_TIMEOUT",
-                    "is_risk_blocked": (err_code == "RISK_CONTROL_BLOCKED"),
-                    "message": reason or f"等待扫码登录超时（{timeout_sec:.0f}s）",
+                    "error_code": last_err_code or "WINDOW_CLOSED",
+                    "is_risk_blocked": (last_err_code == "RISK_CONTROL_BLOCKED"),
+                    "message": last_err_reason or "浏览器窗口已关闭，尚未检测到登录态",
                 }
         except XhsLockTimeoutError as exc:
             return {"ok": False, "platform": self.platform_code, "user_data_dir": str(resolved_dir), "online": False, "error_code": "LOCK_TIMEOUT", "message": str(exc)}
@@ -1410,42 +1506,118 @@ class XhsClient:
                 logger.warning(f"[小红书动作] 搜索筛选「{label}」未触发新搜索请求，可能仍停留在默认排序")
         return applied_any
 
-    def search_notes(
+    def _search_notes_on_page(
         self,
+        page: Any,
         keyword: str,
-        user_data_dir: Union[str, Path],
         *,
         limit: int = 10,
         sort: str = "general",
         note_type: str = "all",
-        headless: bool = True,
     ) -> Dict[str, Any]:
         kw = str(keyword or "").strip()
         if not kw:
             return {"ok": False, "platform": self.platform_code, "keyword": kw, "items": [], "error_code": "INVALID_ARGUMENT", "message": "搜索关键字不能为空"}
         # 【保留过滤原因说明】单关键词翻页上限钳位 100 条，防止深挖单词无限滚动触发风控。
         max_limit = max(1, min(100, int(limit or 10)))
+
+        tracker = self._attach_network_tracker(page)
         try:
-            resolved_dir = normalize_xhs_user_data_dir(user_data_dir)
-        except ValueError as exc:
-            return {"ok": False, "platform": self.platform_code, "keyword": kw, "items": [], "error_code": "INVALID_ARGUMENT", "message": str(exc)}
+            target_url = f"{XHS_SEARCH_URL}?keyword={quote(kw)}&source=web_search_result_notes"
+            self._goto_resilient(page, target_url, timeout=30000)
 
-        try:
-            logger.info(f"[小红书动作] 打开浏览器搜索关键词「{kw}」(目标={max_limit}条, 排序={sort}, 无头={headless})...")
-            with open_xhs_persistent_page(resolved_dir, headless=headless) as (_ctx, page):
-                tracker = self._attach_network_tracker(page)
-                target_url = f"{XHS_SEARCH_URL}?keyword={quote(kw)}&source=web_search_result_notes"
-                self._goto_resilient(page, target_url, timeout=30000)
+            deadline = time.monotonic() + 18.0
+            while time.monotonic() < deadline:
+                if any(parse_xhs_search_items(pl) for pl in tracker["search_payloads"]):
+                    break
+                err_code, _ = self._check_risk_or_offline(page, tracker)
+                if err_code:
+                    break
+                page.wait_for_timeout(250)
 
-                deadline = time.monotonic() + 18.0
-                while time.monotonic() < deadline:
-                    if any(parse_xhs_search_items(pl) for pl in tracker["search_payloads"]):
+            err_code, reason = self._check_risk_or_offline(page, tracker)
+            if err_code:
+                return {
+                    "ok": False,
+                    "platform": self.platform_code,
+                    "keyword": kw,
+                    "items": [],
+                    "error_code": err_code,
+                    "message": reason,
+                    "is_offline": (err_code == "ACCOUNT_OFFLINE"),
+                    "is_risk_blocked": (err_code == "RISK_CONTROL_BLOCKED"),
+                }
+
+            if sort not in ("", "general") or note_type not in ("", "all"):
+                filter_dl = time.monotonic() + 3.0
+                while time.monotonic() < filter_dl and not tracker.get("search_filter_ready"):
+                    page.wait_for_timeout(200)
+                applied = self._apply_search_filters(page, tracker, sort=sort, note_type=note_type)
+                if not applied:
+                    logger.info(f"[小红书动作] 搜索筛选菜单未就绪（疑似筛选接口偶发超时），刷新搜索页重试一次「{kw}」...")
+                    reload_mark = len(tracker["search_payloads"])
+                    tracker["search_filter_ready"] = False
+                    try:
+                        self._goto_resilient(page, target_url, timeout=30000)
+                        dl_reload = time.monotonic() + 12.0
+                        while time.monotonic() < dl_reload:
+                            if len(tracker["search_payloads"]) > reload_mark:
+                                break
+                            r_err, _ = self._check_risk_or_offline(page, tracker)
+                            if r_err:
+                                break
+                            page.wait_for_timeout(250)
+                        filter_dl2 = time.monotonic() + 3.0
+                        while time.monotonic() < filter_dl2 and not tracker.get("search_filter_ready"):
+                            page.wait_for_timeout(200)
+                        r_err2, _ = self._check_risk_or_offline(page, tracker)
+                        if not r_err2:
+                            self._apply_search_filters(page, tracker, sort=sort, note_type=note_type)
+                    except Exception as exc:
+                        logger.warning(f"[小红书动作] 刷新搜索页重试筛选失败「{kw}」: {exc}")
+
+            collected: List[Dict[str, Any]] = []
+            seen_ids: set[str] = set()
+
+            def _drain_payloads() -> bool:
+                has_more = True
+                for pl in tracker["search_payloads"]:
+                    data = pl.get("data") if isinstance(pl.get("data"), dict) else {}
+                    if data.get("has_more") is False:
+                        has_more = False
+                    for item in parse_xhs_search_items(pl):
+                        if item["note_id"] not in seen_ids:
+                            seen_ids.add(item["note_id"])
+                            collected.append(item)
+                return has_more
+
+            has_more = _drain_payloads()
+            no_new_rounds = 0
+            for _ in range(8):
+                if len(collected) >= max_limit or not has_more:
+                    break
+                before = len(collected)
+                before_payloads = len(tracker["search_payloads"])
+                page.mouse.wheel(0, 1400)
+                human_pause(0.9, 1.6)
+                wait_end = time.monotonic() + 4.0
+                while time.monotonic() < wait_end and len(tracker["search_payloads"]) == before_payloads:
+                    page.wait_for_timeout(200)
+                err_code, _ = self._check_risk_or_offline(page, tracker)
+                if err_code:
+                    break
+                has_more = _drain_payloads()
+                if len(collected) == before:
+                    no_new_rounds += 1
+                    if no_new_rounds >= 2:
                         break
-                    err_code, _ = self._check_risk_or_offline(page, tracker)
-                    if err_code:
-                        break
-                    page.wait_for_timeout(250)
+                else:
+                    no_new_rounds = 0
 
+            if not collected:
+                collected = self._dom_extract_note_cards(page, xsec_source="pc_search")
+
+            if not collected:
                 err_code, reason = self._check_risk_or_offline(page, tracker)
                 if err_code:
                     return {
@@ -1459,100 +1631,209 @@ class XhsClient:
                         "is_risk_blocked": (err_code == "RISK_CONTROL_BLOCKED"),
                     }
 
-                if sort not in ("", "general") or note_type not in ("", "all"):
-                    filter_dl = time.monotonic() + 3.0
-                    while time.monotonic() < filter_dl and not tracker.get("search_filter_ready"):
-                        page.wait_for_timeout(200)
-                    applied = self._apply_search_filters(page, tracker, sort=sort, note_type=note_type)
-                    if not applied:
-                        logger.info(f"[小红书动作] 搜索筛选菜单未就绪（疑似筛选接口偶发超时），刷新搜索页重试一次「{kw}」...")
-                        reload_mark = len(tracker["search_payloads"])
-                        tracker["search_filter_ready"] = False
-                        try:
-                            self._goto_resilient(page, target_url, timeout=30000)
-                            dl_reload = time.monotonic() + 12.0
-                            while time.monotonic() < dl_reload:
-                                if len(tracker["search_payloads"]) > reload_mark:
-                                    break
-                                r_err, _ = self._check_risk_or_offline(page, tracker)
-                                if r_err:
-                                    break
-                                page.wait_for_timeout(250)
-                            filter_dl2 = time.monotonic() + 3.0
-                            while time.monotonic() < filter_dl2 and not tracker.get("search_filter_ready"):
-                                page.wait_for_timeout(200)
-                            r_err2, _ = self._check_risk_or_offline(page, tracker)
-                            if not r_err2:
-                                self._apply_search_filters(page, tracker, sort=sort, note_type=note_type)
-                        except Exception as exc:
-                            logger.warning(f"[小红书动作] 刷新搜索页重试筛选失败「{kw}」: {exc}")
+            return {
+                "ok": True,
+                "platform": self.platform_code,
+                "keyword": kw,
+                "items": collected[:max_limit],
+                "message": f"共获取 {min(len(collected), max_limit)} 条结果",
+            }
+        finally:
+            self._detach_network_tracker(page, tracker)
 
-                collected: List[Dict[str, Any]] = []
-                seen_ids: set[str] = set()
+    def search_notes(
+        self,
+        keyword: str,
+        user_data_dir: Union[str, Path],
+        *,
+        limit: int = 10,
+        sort: str = "general",
+        note_type: str = "all",
+        headless: bool = True,
+    ) -> Dict[str, Any]:
+        kw = str(keyword or "").strip()
+        if not kw:
+            return {"ok": False, "platform": self.platform_code, "keyword": kw, "items": [], "error_code": "INVALID_ARGUMENT", "message": "搜索关键字不能为空"}
+        max_limit = max(1, min(100, int(limit or 10)))
+        try:
+            resolved_dir = normalize_xhs_user_data_dir(user_data_dir)
+        except ValueError as exc:
+            return {"ok": False, "platform": self.platform_code, "keyword": kw, "items": [], "error_code": "INVALID_ARGUMENT", "message": str(exc)}
 
-                def _drain_payloads() -> bool:
-                    has_more = True
-                    for pl in tracker["search_payloads"]:
-                        data = pl.get("data") if isinstance(pl.get("data"), dict) else {}
-                        if data.get("has_more") is False:
-                            has_more = False
-                        for item in parse_xhs_search_items(pl):
-                            if item["note_id"] not in seen_ids:
-                                seen_ids.add(item["note_id"])
-                                collected.append(item)
-                    return has_more
-
-                has_more = _drain_payloads()
-                no_new_rounds = 0
-                for _ in range(8):
-                    if len(collected) >= max_limit or not has_more:
-                        break
-                    before = len(collected)
-                    before_payloads = len(tracker["search_payloads"])
-                    page.mouse.wheel(0, 1400)
-                    human_pause(0.9, 1.6)
-                    wait_end = time.monotonic() + 4.0
-                    while time.monotonic() < wait_end and len(tracker["search_payloads"]) == before_payloads:
-                        page.wait_for_timeout(200)
-                    err_code, _ = self._check_risk_or_offline(page, tracker)
-                    if err_code:
-                        break
-                    has_more = _drain_payloads()
-                    if len(collected) == before:
-                        no_new_rounds += 1
-                        if no_new_rounds >= 2:
-                            break
-                    else:
-                        no_new_rounds = 0
-
-                if not collected:
-                    collected = self._dom_extract_note_cards(page, xsec_source="pc_search")
-
-                if not collected:
-                    err_code, reason = self._check_risk_or_offline(page, tracker)
-                    if err_code:
-                        return {
-                            "ok": False,
-                            "platform": self.platform_code,
-                            "keyword": kw,
-                            "items": [],
-                            "error_code": err_code,
-                            "message": reason,
-                            "is_offline": (err_code == "ACCOUNT_OFFLINE"),
-                            "is_risk_blocked": (err_code == "RISK_CONTROL_BLOCKED"),
-                        }
-
-                return {
-                    "ok": True,
-                    "platform": self.platform_code,
-                    "keyword": kw,
-                    "items": collected[:max_limit],
-                    "message": f"共获取 {min(len(collected), max_limit)} 条结果",
-                }
+        try:
+            logger.info(f"[小红书动作] 打开浏览器搜索关键词「{kw}」(目标={max_limit}条, 排序={sort}, 无头={headless})...")
+            with open_xhs_persistent_page(resolved_dir, headless=headless) as (_ctx, page):
+                return self._search_notes_on_page(page, kw, limit=max_limit, sort=sort, note_type=note_type)
         except XhsLockTimeoutError as exc:
             return {"ok": False, "platform": self.platform_code, "keyword": kw, "items": [], "error_code": "LOCK_TIMEOUT", "message": str(exc)}
         except Exception as exc:
             return {"ok": False, "platform": self.platform_code, "keyword": kw, "items": [], "error_code": "BROWSER_ERROR", "message": str(exc)}
+
+    def search_notes_batch(
+        self,
+        keywords: Sequence[str],
+        user_data_dir: Union[str, Path],
+        *,
+        limit: int = 10,
+        sort: str = "general",
+        note_type: str = "all",
+        fetch_details: bool = False,
+        fetch_comments: bool = True,
+        max_comments: int = 20,
+        headless: bool = True,
+        keyword_pause_range: Tuple[float, float] = (3.0, 6.0),
+        detail_pause_range: Tuple[float, float] = (2.5, 5.0),
+        card_selector: Optional[Callable[[List[Dict[str, Any]], Dict[str, List[str]]], List[Dict[str, Any]]]] = None,
+    ) -> Dict[str, Any]:
+        """复用单个浏览器会话按序搜索多个关键词，并可选在同一会话内经回调筛选排序后慢速点开笔记详情。"""
+        clean_kws: List[str] = []
+        seen_kws: set[str] = set()
+        for raw_kw in keywords or []:
+            kw = str(raw_kw or "").strip()
+            if kw and kw not in seen_kws:
+                seen_kws.add(kw)
+                clean_kws.append(kw)
+        if not clean_kws:
+            return {
+                "ok": False,
+                "platform": self.platform_code,
+                "keyword_results": [],
+                "merged_cards": [],
+                "selected_cards": [],
+                "kw_by_note_id": {},
+                "detail_results": [],
+                "error_code": "INVALID_ARGUMENT",
+                "message": "搜索关键字列表不能为空",
+            }
+        max_limit = max(1, min(100, int(limit or 10)))
+        try:
+            resolved_dir = normalize_xhs_user_data_dir(user_data_dir)
+        except ValueError as exc:
+            return {
+                "ok": False,
+                "platform": self.platform_code,
+                "keyword_results": [],
+                "merged_cards": [],
+                "selected_cards": [],
+                "kw_by_note_id": {},
+                "detail_results": [],
+                "error_code": "INVALID_ARGUMENT",
+                "message": str(exc),
+            }
+
+        keyword_results: List[Dict[str, Any]] = []
+        by_note_id: Dict[str, Dict[str, Any]] = {}
+        kw_by_note_id: Dict[str, List[str]] = {}
+        merged_cards: List[Dict[str, Any]] = []
+        selected_cards: List[Dict[str, Any]] = []
+        detail_results: List[Dict[str, Any]] = []
+        aborted_result: Optional[Dict[str, Any]] = None
+
+        try:
+            logger.info(
+                f"[小红书动作] 打开单个浏览器会话批量搜索 {len(clean_kws)} 个关键词"
+                f"（每词目标={max_limit}条, 排序={sort}, 同会话抓详情={fetch_details}, "
+                f"词间停顿={keyword_pause_range[0]:.1f}~{keyword_pause_range[1]:.1f}s, 无头={headless}）..."
+            )
+            with open_xhs_persistent_page(resolved_dir, headless=headless) as (_ctx, page):
+                for kw_idx, kw in enumerate(clean_kws, start=1):
+                    if kw_idx > 1:
+                        human_pause(*keyword_pause_range)
+                    logger.info(f"[小红书动作] [关键词 {kw_idx}/{len(clean_kws)}] 正在搜索「{kw}」...")
+                    try:
+                        res = self._search_notes_on_page(page, kw, limit=max_limit, sort=sort, note_type=note_type)
+                    except Exception as exc:
+                        res = {"ok": False, "platform": self.platform_code, "keyword": kw, "items": [], "error_code": "BROWSER_ERROR", "message": str(exc)}
+                    keyword_results.append(res)
+
+                    if res.get("ok"):
+                        hits = res.get("items") or []
+                        for item in hits:
+                            nid = str(item.get("note_id") or "")
+                            if not nid:
+                                continue
+                            if nid not in by_note_id:
+                                by_note_id[nid] = item
+                                merged_cards.append(item)
+                            kw_by_note_id.setdefault(nid, [])
+                            if kw not in kw_by_note_id[nid]:
+                                kw_by_note_id[nid].append(kw)
+                        logger.info(
+                            f"[小红书动作] [关键词 {kw_idx}/{len(clean_kws)}] 「{kw}」命中 {len(hits)} 条卡片"
+                            f"（累计去重 {len(merged_cards)} 篇）"
+                        )
+                    else:
+                        logger.warning(
+                            f"[小红书动作] [关键词 {kw_idx}/{len(clean_kws)}] 「{kw}」失败 [{res.get('error_code', '')}]: {res.get('message', '')}"
+                        )
+                        if res.get("is_risk_blocked") or res.get("is_offline"):
+                            aborted_result = res
+                            break
+
+                if aborted_result is None and merged_cards:
+                    selected_cards = (
+                        list(card_selector(list(merged_cards), {k: list(v) for k, v in kw_by_note_id.items()}) or [])
+                        if card_selector is not None
+                        else list(merged_cards)
+                    )
+                    if fetch_details and selected_cards:
+                        logger.info(
+                            f"[小红书动作] 全部关键词搜索完毕，共去重 {len(merged_cards)} 篇、入选待详抓 {len(selected_cards)} 篇；"
+                            f"在同一个浏览器窗口内稍作停顿后逐篇抓取详情与评论"
+                            f"（篇间停顿={detail_pause_range[0]:.1f}~{detail_pause_range[1]:.1f}s, 评论停滚目标={max_comments}）..."
+                        )
+                        human_pause(*keyword_pause_range)
+                        detail_results = self._fetch_details_on_page_batch(
+                            page,
+                            selected_cards,
+                            fetch_comments=fetch_comments,
+                            max_comments=max_comments,
+                            pause_range=detail_pause_range,
+                        )
+
+            err_code = str(aborted_result.get("error_code") or "") if aborted_result else ""
+            err_msg = str(aborted_result.get("message") or "") if aborted_result else ""
+            return {
+                "ok": aborted_result is None,
+                "platform": self.platform_code,
+                "keyword_results": keyword_results,
+                "merged_cards": merged_cards,
+                "selected_cards": selected_cards,
+                "kw_by_note_id": kw_by_note_id,
+                "detail_results": detail_results,
+                "error_code": err_code,
+                "message": err_msg,
+                "is_offline": bool(aborted_result and aborted_result.get("is_offline")),
+                "is_risk_blocked": bool(aborted_result and aborted_result.get("is_risk_blocked")),
+            }
+        except XhsLockTimeoutError as exc:
+            return {
+                "ok": False,
+                "platform": self.platform_code,
+                "keyword_results": keyword_results,
+                "merged_cards": merged_cards,
+                "selected_cards": selected_cards,
+                "kw_by_note_id": kw_by_note_id,
+                "detail_results": detail_results,
+                "error_code": "LOCK_TIMEOUT",
+                "message": str(exc),
+                "is_offline": False,
+                "is_risk_blocked": False,
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "platform": self.platform_code,
+                "keyword_results": keyword_results,
+                "merged_cards": merged_cards,
+                "selected_cards": selected_cards,
+                "kw_by_note_id": kw_by_note_id,
+                "detail_results": detail_results,
+                "error_code": "BROWSER_ERROR",
+                "message": str(exc),
+                "is_offline": False,
+                "is_risk_blocked": False,
+            }
 
     def _dom_extract_note_detail(self, page: Any, target_url: str) -> Optional[Dict[str, Any]]:
         url_id, url_token, url_source = parse_xhs_note_url(target_url)
@@ -1828,7 +2109,18 @@ class XhsClient:
                 }
 
             if summary_hint:
-                for k in ("xsec_token", "xsec_source", "title", "author_id", "author_name", "publish_time", "publish_time_text"):
+                for k in (
+                    "xsec_token",
+                    "xsec_source",
+                    "title",
+                    "author_id",
+                    "author_name",
+                    "publish_time",
+                    "publish_time_text",
+                    "liked_count",
+                    "collected_count",
+                    "comment_count",
+                ):
                     if not detail.get(k) and summary_hint.get(k):
                         detail[k] = summary_hint[k]
                 if not detail.get("images") and summary_hint.get("images"):
@@ -1867,6 +2159,58 @@ class XhsClient:
         )
         return items[0] if items else {"ok": False, "platform": self.platform_code, "error_code": "EMPTY", "detail": None}
 
+    def _fetch_details_on_page_batch(
+        self,
+        page: Any,
+        note_urls_or_items: Sequence[Union[str, Dict[str, Any]]],
+        *,
+        fetch_comments: bool = True,
+        max_comments: int = 20,
+        pause_range: Tuple[float, float] = (2.5, 5.0),
+    ) -> List[Dict[str, Any]]:
+        results: List[Dict[str, Any]] = []
+        total = len(note_urls_or_items)
+        for idx, entry in enumerate(note_urls_or_items):
+            summary_hint = entry if isinstance(entry, dict) else None
+            raw_url = str((entry.get("note_url") or entry.get("note_id") or "") if isinstance(entry, dict) else entry).strip()
+            note_id, xsec_token, _ = parse_xhs_note_url(raw_url)
+            if not note_id and isinstance(entry, dict):
+                note_id = str(entry.get("note_id") or "").strip()
+                xsec_token = str(entry.get("xsec_token") or "").strip()
+            if not note_id:
+                results.append({"ok": False, "platform": self.platform_code, "note_url": raw_url, "detail": None, "error_code": "INVALID_URL", "message": "无法解析有效小红书 24 位 note_id"})
+                continue
+            target_url = raw_url if raw_url.startswith("http") else build_xhs_note_url(note_id, xsec_token=xsec_token)
+            if idx > 0:
+                human_pause(*pause_range)
+            t_item = time.monotonic()
+            try:
+                res = self._fetch_detail_on_page(
+                    page,
+                    target_url,
+                    summary_hint=summary_hint,
+                    fetch_comments=fetch_comments,
+                    max_comments=max_comments,
+                )
+            except Exception as exc:
+                res = {"ok": False, "platform": self.platform_code, "note_url": target_url, "detail": None, "error_code": "BROWSER_ERROR", "message": str(exc)}
+            results.append(res)
+            cost_s = round(time.monotonic() - t_item, 1)
+            if res.get("ok") and isinstance(res.get("detail"), dict):
+                det = res["detail"]
+                logger.info(
+                    f"[小红书动作] [详情 {idx + 1}/{total}] 成功《{det.get('title') or note_id}》"
+                    f"| 拉回评论: {len(det.get('comments') or [])} 条 | 耗时: {cost_s}s"
+                )
+            else:
+                logger.warning(
+                    f"[小红书动作] [详情 {idx + 1}/{total}] 失败 [{res.get('error_code', '')}] "
+                    f"note={note_id} | 耗时: {cost_s}s | {res.get('message', '')}"
+                )
+            if res.get("is_risk_blocked") or res.get("is_offline"):
+                break
+        return results
+
     def get_note_details_batch(
         self,
         note_urls_or_items: Sequence[Union[str, Dict[str, Any]]],
@@ -1875,6 +2219,7 @@ class XhsClient:
         fetch_comments: bool = True,
         max_comments: int = 20,
         headless: bool = True,
+        pause_range: Tuple[float, float] = (2.5, 5.0),
     ) -> List[Dict[str, Any]]:
         """复用单个浏览器会话批量抓取笔记详情、发布时间与评论区，大幅减少冷启耗时与风控概率。"""
         if not note_urls_or_items:
@@ -1889,48 +2234,19 @@ class XhsClient:
 
         results: List[Dict[str, Any]] = []
         total = len(note_urls_or_items)
-        logger.info(f"[小红书动作] 打开浏览器开始批量抓取 {total} 篇笔记详情与评论（headless={headless}）...")
+        logger.info(
+            f"[小红书动作] 打开浏览器开始批量抓取 {total} 篇笔记详情与评论"
+            f"（篇间停顿={pause_range[0]:.1f}~{pause_range[1]:.1f}s, headless={headless}）..."
+        )
         try:
             with open_xhs_persistent_page(resolved_dir, headless=headless) as (_ctx, page):
-                for idx, entry in enumerate(note_urls_or_items):
-                    summary_hint = entry if isinstance(entry, dict) else None
-                    raw_url = str((entry.get("note_url") or entry.get("note_id") or "") if isinstance(entry, dict) else entry).strip()
-                    note_id, xsec_token, _ = parse_xhs_note_url(raw_url)
-                    if not note_id and isinstance(entry, dict):
-                        note_id = str(entry.get("note_id") or "").strip()
-                        xsec_token = str(entry.get("xsec_token") or "").strip()
-                    if not note_id:
-                        results.append({"ok": False, "platform": self.platform_code, "note_url": raw_url, "detail": None, "error_code": "INVALID_URL", "message": "无法解析有效小红书 24 位 note_id"})
-                        continue
-                    target_url = raw_url if raw_url.startswith("http") else build_xhs_note_url(note_id, xsec_token=xsec_token)
-                    if idx > 0:
-                        human_pause(1.2, 2.2)
-                    t_item = time.monotonic()
-                    try:
-                        res = self._fetch_detail_on_page(
-                            page,
-                            target_url,
-                            summary_hint=summary_hint,
-                            fetch_comments=fetch_comments,
-                            max_comments=max_comments,
-                        )
-                    except Exception as exc:
-                        res = {"ok": False, "platform": self.platform_code, "note_url": target_url, "detail": None, "error_code": "BROWSER_ERROR", "message": str(exc)}
-                    results.append(res)
-                    cost_s = round(time.monotonic() - t_item, 1)
-                    if res.get("ok") and isinstance(res.get("detail"), dict):
-                        det = res["detail"]
-                        logger.info(
-                            f"[小红书动作] [详情 {idx + 1}/{total}] 成功《{det.get('title') or note_id}》"
-                            f"| 拉回评论: {len(det.get('comments') or [])} 条 | 耗时: {cost_s}s"
-                        )
-                    else:
-                        logger.warning(
-                            f"[小红书动作] [详情 {idx + 1}/{total}] 失败 [{res.get('error_code', '')}] "
-                            f"note={note_id} | 耗时: {cost_s}s | {res.get('message', '')}"
-                        )
-                    if res.get("is_risk_blocked") or res.get("is_offline"):
-                        break
+                results = self._fetch_details_on_page_batch(
+                    page,
+                    note_urls_or_items,
+                    fetch_comments=fetch_comments,
+                    max_comments=max_comments,
+                    pause_range=pause_range,
+                )
             return results
         except XhsLockTimeoutError as exc:
             return [

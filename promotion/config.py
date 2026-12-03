@@ -37,9 +37,10 @@ POSTER_ACCOUNTS: List[Dict[str, Any]] = [
 # 观察号发现同一账号最近已裁决评论连续 N 条被折叠不可见，自动暂停跳过该账号
 CONSECUTIVE_FOLDED_LIMIT = 2
 
-# 1. 搜帖配置（COLLECT_TARGET_COMMENTS 仅控制停止继续下拉翻页的阈值，不截断已从接口拉回的评论）
+# 1. 搜帖配置（单浏览器会话先扫全部卡片入库 → AI 卡面预筛排序 → 仅点开前 N 篇详情；COLLECT_DETAIL_LIMIT=0 表示全部非淘汰均点开）
 SEARCH_SORT = "latest"
-COLLECT_LIMIT = 5
+COLLECT_CARDS_PER_KEYWORD = 20
+COLLECT_DETAIL_LIMIT = 5
 COLLECT_TARGET_COMMENTS = 100
 COLLECT_DOWNLOAD_MEDIA = False
 COLLECT_HEADLESS = True

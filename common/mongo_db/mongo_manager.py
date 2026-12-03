@@ -243,6 +243,7 @@ class HarvestedPostManager(UniversalPostManager):
             "publish_time": 1,
             "first_seen_at": 1,
             "db_update_time": 1,
+            "content.title": 1,
             "content.text_content": 1,
             "engagement": 1,
             "engagement_history": 1,
@@ -329,25 +330,41 @@ class HarvestedPostManager(UniversalPostManager):
                 eng["likes_per_hour"] = likes_per_hour
                 eng["views_per_hour"] = views_per_hour
 
-                # 非破坏性合并已富化的外链全文、本地图片映射与已拉取的热评
-                old_text = str((old_doc.get("content") or {}).get("text_content") or "")
+                # 非破坏性合并已富化的外链全文、本地图片映射、正文标题（摘要更新不降级完整帖）与热评
+                old_content = old_doc.get("content") or {}
+                old_text = str(old_content.get("text_content") or "")
+                old_title = old_content.get("title")
                 cur_content = item.setdefault("content", {})
                 cur_text = str(cur_content.get("text_content") or "")
-                if "【原帖关联外链全文" in old_text and "【原帖关联外链全文" not in cur_text:
+                cur_extra_check = (item.get("metadata") or {}).get("platform_extra") or {}
+                old_meta = old_doc.get("metadata") or {}
+                old_extra = old_meta.get("platform_extra") or {}
+                if cur_extra_check.get("detail_fetched") is False:
+                    if old_extra.get("detail_fetched") is not False:
+                        if old_text:
+                            cur_content["text_content"] = old_text
+                        if old_title and not cur_content.get("title"):
+                            cur_content["title"] = old_title
+                        if isinstance(cur_extra_check, dict):
+                            cur_extra_check["detail_fetched"] = True
+                    else:
+                        if old_text and not cur_text:
+                            cur_content["text_content"] = old_text
+                        if old_title and not cur_content.get("title"):
+                            cur_content["title"] = old_title
+                elif "【原帖关联外链全文" in old_text and "【原帖关联外链全文" not in cur_text:
                     cur_content["text_content"] = old_text
                     cur_meta = item.setdefault("metadata", {})
                     cur_extra = cur_meta.setdefault("platform_extra", {})
                     if isinstance(cur_extra, dict):
                         cur_extra["external_link_enriched"] = True
 
-                old_meta = old_doc.get("metadata") or {}
                 old_url = str(old_meta.get("url") or "").strip()
                 cur_meta = item.setdefault("metadata", {})
                 cur_url = str(cur_meta.get("url") or "").strip()
                 if old_url and (not cur_url or ("xsec_token=" in old_url and "xsec_token=" not in cur_url)):
                     cur_meta["url"] = old_url
 
-                old_extra = old_meta.get("platform_extra") or {}
                 if isinstance(old_extra, dict) and old_extra:
                     cur_extra = cur_meta.setdefault("platform_extra", {})
                     if isinstance(cur_extra, dict):

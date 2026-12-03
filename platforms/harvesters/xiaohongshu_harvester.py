@@ -161,7 +161,25 @@ class XiaohongshuHarvester(BasePlatformHarvester):
             max_comments=max(1, int(max_comments)),
             headless=headless,
         )
+        return self._detail_results_to_standard_posts(
+            det_results,
+            len(cards_to_fetch),
+            search_keywords=search_keywords,
+            sub_source_id=sub_source_id,
+            sub_source_name=sub_source_name,
+            download_media=download_media,
+        )
 
+    def _detail_results_to_standard_posts(
+        self,
+        det_results: List[Dict[str, Any]],
+        expected_count: int,
+        *,
+        search_keywords: Optional[List[str]] = None,
+        sub_source_id: str = "xiaohongshu",
+        sub_source_name: str = "小红书",
+        download_media: bool = False,
+    ) -> List[Dict[str, Any]]:
         std_posts: List[Dict[str, Any]] = []
         for det in det_results:
             if not det.get("ok") or not isinstance(det.get("detail"), dict):
@@ -178,12 +196,12 @@ class XiaohongshuHarvester(BasePlatformHarvester):
                 )
             )
 
-        if cards_to_fetch and not std_posts and not any(
+        if expected_count > 0 and not std_posts and not any(
             x.get("code") in ("RISK_CONTROL_BLOCKED", "ACCOUNT_OFFLINE") for x in self.health_issues
         ):
             self.record_health_issue(
                 code="XHS_DETAIL_ALL_FAILED",
-                message=f"拉取到 {len(cards_to_fetch)} 条小红书卡片，但详情页全部解析失败",
+                message=f"拉取到 {expected_count} 条小红书卡片，但详情页全部解析失败",
                 level="warning",
                 channel="详情补全",
             )
@@ -248,6 +266,7 @@ class XiaohongshuHarvester(BasePlatformHarvester):
         headless: bool = True,
         sort: str = "general",
         note_type: str = "all",
+        card_selector: Optional[Any] = None,
         **kwargs: Any,
     ) -> List[Dict[str, Any]]:
         """原语 3：按 `|` 分隔的多关键词或单个关键词搜索小红书笔记、详情与评论区。"""
@@ -259,57 +278,57 @@ class XiaohongshuHarvester(BasePlatformHarvester):
             return []
 
         per_kw_limit = max(1, int(count or 10))
-        by_note_id: Dict[str, Dict[str, Any]] = {}
-        kw_by_note_id: Dict[str, List[str]] = {}
         logger.info(
-            f"[小红书采集] 开始关键词搜索 | 共 {len(raw_queries)} 个词: {raw_queries} "
-            f"| 每词条数: {per_kw_limit} | 排序: {sort} | 无头: {headless}"
+            f"[小红书采集] 开始单会话批量关键词搜索与详情抓取 | 共 {len(raw_queries)} 个词: {raw_queries} "
+            f"| 每词条数: {per_kw_limit} | 排序: {sort} | 评论停滚目标: {max_comments} | 无头: {headless}"
         )
 
-        for kw_idx, kw in enumerate(raw_queries, start=1):
-            logger.info(f"[小红书采集] [关键词 {kw_idx}/{len(raw_queries)}] 正在搜索: 「{kw}」...")
-            res = self.client.search_notes(
-                kw,
-                self.burner_user_data_dir,
-                limit=per_kw_limit,
-                sort=sort,
-                note_type=note_type,
-                headless=headless,
-            )
-            hits = res.get("items") or [] if res.get("ok") else []
-            self.last_channel_stats[f"搜索:{kw}"] = len(hits)
-            if not res.get("ok"):
-                self._handle_failure(f"搜索:{kw}", res)
-                if res.get("is_risk_blocked") or res.get("is_offline"):
-                    break
-                continue
-            logger.info(f"[小红书采集] [关键词 {kw_idx}/{len(raw_queries)}] 「{kw}」命中 {len(hits)} 条卡片")
-            for item in hits:
-                nid = str(item.get("note_id") or "")
-                if not nid:
-                    continue
-                if nid not in by_note_id:
-                    by_note_id[nid] = item
-                kw_by_note_id.setdefault(nid, [])
-                if kw not in kw_by_note_id[nid]:
-                    kw_by_note_id[nid].append(kw)
-
-        if not by_note_id:
-            logger.warning("[小红书采集] 本轮关键词搜索未命中任何有效笔记")
-            return []
-
-        merged_cards = list(by_note_id.values())
-        logger.info(
-            f"[小红书采集] 搜索去重完成 | 共 {len(merged_cards)} 篇待抓详情与评论 "
-            f"(评论停滚目标={max_comments})"
-        )
-        posts = self._enrich_cards_to_standard_posts(
-            merged_cards,
+        batch_res = self.client.search_notes_batch(
+            raw_queries,
+            self.burner_user_data_dir,
+            limit=per_kw_limit,
+            sort=sort,
+            note_type=note_type,
             fetch_details=True,
             fetch_comments=fetch_comments,
-            max_comments=max_comments,
-            download_media=download_media,
+            max_comments=max(1, int(max_comments)),
             headless=headless,
+            card_selector=card_selector,
+        )
+
+        keyword_results = list(batch_res.get("keyword_results") or [])
+        for res in keyword_results:
+            kw_label = str(res.get("keyword") or "")
+            hits = res.get("items") or [] if res.get("ok") else []
+            if kw_label:
+                self.last_channel_stats[f"搜索:{kw_label}"] = len(hits)
+            if not res.get("ok"):
+                self._handle_failure(f"搜索:{kw_label or '关键词'}", res)
+
+        if not keyword_results and not batch_res.get("ok"):
+            self._handle_failure("关键词搜索", batch_res)
+            return []
+        if batch_res.get("is_risk_blocked") or batch_res.get("is_offline"):
+            return []
+
+        merged_cards = list(batch_res.get("merged_cards") or [])
+        selected_cards = list(batch_res["selected_cards"]) if "selected_cards" in batch_res else merged_cards
+        kw_by_note_id = dict(batch_res.get("kw_by_note_id") or {})
+        if not merged_cards:
+            logger.warning("[小红书采集] 本轮关键词搜索未命中任何有效笔记")
+            return []
+        if card_selector is not None and not selected_cards:
+            logger.info("[小红书采集] 本轮卡面预筛后无需新拉详情（0 篇待拉）")
+            self.health_guard.mark_healthy(self.account_key)
+            return []
+
+        detail_results = list(batch_res.get("detail_results") or [])
+        posts = self._detail_results_to_standard_posts(
+            detail_results,
+            len(selected_cards),
+            sub_source_id="xiaohongshu",
+            sub_source_name="小红书",
+            download_media=download_media,
         )
         for p in posts:
             pid = str(p.get("post_id") or "")
@@ -324,7 +343,7 @@ class XiaohongshuHarvester(BasePlatformHarvester):
             expect_comments=fetch_comments,
             expect_media_download=download_media,
         )
-        logger.info(f"[小红书采集] 本轮关键词搜索结束 | 成功规范化入库候选: {len(posts)}/{len(merged_cards)} 篇")
+        logger.info(f"[小红书采集] 本轮关键词搜索结束 | 成功规范化入库候选: {len(posts)}/{len(selected_cards)} 篇")
         return posts
 
     def fetch_post_comments(

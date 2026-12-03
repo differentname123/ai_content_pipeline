@@ -24,12 +24,14 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 from common.common_utils import DEFAULT_SESSION_ROOT
 from common.daemon import run_daemon_loop
+from platforms.harvesters.runtime_guards import BurnerHealthGuard
 from platforms.xhs_actions import XhsClient
 from promotion.config import (
     BATCH_SCREEN_SIZE,
+    COLLECT_CARDS_PER_KEYWORD,
+    COLLECT_DETAIL_LIMIT,
     COLLECT_HEADLESS,
     COLLECT_INTERVAL_SEC,
-    COLLECT_LIMIT,
     CONSECUTIVE_FOLDED_LIMIT,
     DISPATCH_HEADLESS,
     DISPATCH_INTERVAL_SEC,
@@ -66,7 +68,7 @@ VALID_TASK_NAMES: Tuple[str, ...] = ("collect", "patrol", "generate", "generate_
 # - "once"          : 只单次跑完下面 RUN_TASKS 勾选的任务后退出（跑完顺带打印中文总览）
 # - "status"        : 只看中文运行总览（只读不运行任务）
 # - "check_account" : 检查账号登录态与风控状态
-# - "login"         : 打开有头浏览器扫码登录账号
+# - "login"         : 打开有头浏览器扫码登录/查看账号信息/过验证码（登录后不会自动关窗，需手动关闭浏览器）
 RUN_MODE = "daemon"
 
 # 当前要启动的任务列表（已去掉 "dispatch" 发评任务，只跑搜帖、巡逻、生成三个任务）：
@@ -106,7 +108,8 @@ def run_once(
     observer_user_data_dir: str = OBSERVER_USER_DATA_DIR,
     consecutive_folded_limit: int = CONSECUTIVE_FOLDED_LIMIT,
     dry_run: bool = False,
-    collect_limit: int = COLLECT_LIMIT,
+    collect_limit: int = COLLECT_CARDS_PER_KEYWORD,
+    collect_detail_limit: int = COLLECT_DETAIL_LIMIT,
     patrol_window_hours: int = PATROL_WINDOW_HOURS,
     batch_size: int = BATCH_SCREEN_SIZE,
     incremental_min_delta: int = INCREMENTAL_COMMENT_MIN_DELTA,
@@ -116,6 +119,7 @@ def run_once(
     dispatch_headless: bool = DISPATCH_HEADLESS,
     now_ts: Optional[int] = None,
     harvest_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    card_screen_llm_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
     screen_llm_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
     reply_llm_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
     followup_llm_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
@@ -144,9 +148,12 @@ def run_once(
                 store,
                 platform=plat,
                 limit=collect_limit,
+                detail_limit=collect_detail_limit,
+                incremental_min_delta=incremental_min_delta,
                 headless=collect_headless,
                 observer_user_data_dir=observer_user_data_dir,
                 harvest_fn=harvest_fn,
+                card_screen_llm_fn=card_screen_llm_fn,
             )
         elif task_name == "patrol":
             result["patrol"] = patrol_comments(
@@ -315,13 +322,17 @@ def format_status_report(report: Dict[str, Any]) -> str:
     accounts = report.get("accounts") or []
     followups = report.get("pending_followups") or []
 
+    card_part = ""
+    if posts.get("card_rejected") or posts.get("card_kept_pending"):
+        card_part = f" | 卡面过滤={posts.get('card_rejected', 0)} / 待详抓精写={posts.get('card_kept_pending', 0)}"
+
     lines: List[str] = [
         f"=== 推广工作台总览 ({report.get('source', 'all')}) @ {report.get('checked_at', '')} ===",
         f"1. 选品库 (promo_items): 共 {items.get('total', 0)} 个标的，启用中 {items.get('enabled', 0)} 个",
         (
             f"2. 推广帖子台账 (promo_posts): 已建档 {posts.get('total', 0)} 篇"
             f"（初筛过={posts.get('screen_passed', 0)} / 初筛未过={posts.get('screen_rejected', 0)}"
-            f" | 命中可推={posts.get('matched', 0)} / 跳过={posts.get('skipped', 0)}）"
+            f"{card_part} | 命中可推={posts.get('matched', 0)} / 跳过={posts.get('skipped', 0)}）"
         ),
         (
             "3. 评论队列: "
@@ -366,6 +377,32 @@ def _resolve_account_dir(arg_val: str) -> str:
     if p.is_absolute() or os.sep in raw or "/" in raw:
         return raw
     return str(DEFAULT_SESSION_ROOT / raw)
+
+
+def _clear_stale_observer_cooldown(
+    platform: str,
+    observer_user_data_dir: str,
+    logger_obj: Any,
+    *,
+    state_filename: str = "xhs_burner_health_state.json",
+) -> bool:
+    """人工重启推广工作台时，跳过上次进程遗留的小红书观察号冷却（当前进程内再次遇风控仍自动冷却 6h）。"""
+    if str(platform or "").strip().lower() != "xiaohongshu":
+        return False
+    guard = BurnerHealthGuard(
+        platform="xiaohongshu",
+        state_filename=state_filename,
+        session_dir=observer_user_data_dir,
+    )
+    in_cd, left_sec, reason = guard.check_cooldown("xhs_pull")
+    if not in_cd:
+        return False
+    guard.mark_healthy("xhs_pull")
+    logger_obj.info(
+        f"[推广工作台] 检测到上次运行遗留的观察号冷却状态（剩余约 {left_sec // 60 + 1} 分钟 | 原因: {reason}），"
+        "本次重启已自动跳过并重置；运行期间若再次触发风控仍会自动冷却 6 小时保护。"
+    )
+    return True
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -414,7 +451,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
 
     if eff_mode == "login":
-        res = XhsClient().open_for_login(_resolve_account_dir(eff_target), timeout_sec=180.0)
+        res = XhsClient().open_for_login(
+            _resolve_account_dir(eff_target),
+            timeout_sec=0.0,
+            wait_until_closed=True,
+        )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
 
@@ -422,6 +463,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         res = XhsClient().check_account_status(_resolve_account_dir(eff_target), headless=eff_headless)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("online") else 1
+
+    if eff_mode in ("daemon", "once") and "collect" in selected_tasks:
+        _clear_stale_observer_cooldown(args.platform, OBSERVER_USER_DATA_DIR, logger)
 
     if eff_mode == "daemon":
         run_parallel_workers(

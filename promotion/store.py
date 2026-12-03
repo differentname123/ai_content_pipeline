@@ -398,15 +398,18 @@ class PromoStore:
             pid = str(raw.get("post_id") or "").strip()
             if not src or not pid:
                 continue
+            extra = ((raw.get("metadata") or {}).get("platform_extra") or {})
+            if extra.get("detail_fetched") is False:
+                continue
             pk = f"{src}:{pid}"
             pdoc = existing_map.get(pk)
             cur_cnt = len(raw.get("comments") or [])
-            if pdoc is None:
+            if pdoc is None or (pdoc.get("screen_passed") is None and pdoc.get("scan_status") == "card_kept"):
                 work.append(
                     {
                         "post_key": pk,
                         "raw_post": raw,
-                        "promo_post": None,
+                        "promo_post": pdoc,
                         "is_incremental": False,
                         "delta_comments": cur_cnt,
                     }
@@ -476,6 +479,115 @@ class PromoStore:
                         }
                     )
         return work
+
+    def save_search_cards_to_raw_posts(
+        self,
+        cards: Sequence[Dict[str, Any]],
+        kw_by_note_id: Dict[str, List[str]],
+        *,
+        source: str = "xiaohongshu",
+    ) -> Dict[str, int]:
+        """将搜索列表卡片非破坏性写入公共原帖库（标为 detail_fetched=False，绝不覆盖已有正文和评论）。"""
+        src = str(source or "xiaohongshu").strip().lower()
+        std_cards: List[Dict[str, Any]] = []
+        for c in cards or []:
+            if not isinstance(c, dict):
+                continue
+            nid = str(c.get("note_id") or c.get("post_id") or "").strip()
+            if not nid:
+                continue
+            raw_note = dict(c)
+            raw_note["detail_fetched"] = False
+            std = normalize_and_enrich_post_schema(
+                to_standard_post(
+                    raw_note,
+                    search_keywords=kw_by_note_id.get(nid, []),
+                    sub_source_id=src,
+                    sub_source_name="小红书" if src == "xiaohongshu" else src,
+                ),
+                download_media=False,
+            )
+            std_cards.append(std)
+        if not std_cards:
+            return {"total": 0, "new": 0, "updated": 0}
+        res = self._harvest_mgr.upsert_posts(std_cards)
+        return {
+            "total": int((res or {}).get("total") or len(std_cards)),
+            "new": int((res or {}).get("new") or 0),
+            "updated": int((res or {}).get("updated") or 0),
+        }
+
+    def save_card_screen_result(
+        self,
+        post_meta: Dict[str, Any],
+        *,
+        decision: str,
+        priority: Optional[int],
+        reason: str,
+        now_ts: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """保存搜索列表卡面预筛结论（keep / uncertain / reject）、优先级与理由。"""
+        now = int(now_ts if now_ts is not None else time.time())
+        pk, existing = self._ensure_post_skeleton(post_meta, now)
+
+        raw_dec = str(decision or "").strip().lower()
+        clean_dec = raw_dec if raw_dec in ("keep", "uncertain", "reject") else "uncertain"
+        passed = clean_dec != "reject"
+        eff_priority = int(priority) if (passed and isinstance(priority, int) and priority > 0) else None
+        clean_reason = str(reason or "").strip()
+
+        card_entry = {
+            "at": now,
+            "decision": clean_dec,
+            "passed": passed,
+            "priority": eff_priority,
+            "reason": clean_reason,
+        }
+        decision_entry = {
+            "at": now,
+            "stage": "card_screen",
+            "target_type": "post",
+            "target_comment_id": "",
+            "decision": clean_dec,
+            "passed": passed,
+            "priority": eff_priority,
+            "reason": clean_reason,
+        }
+
+        sets: Dict[str, Any] = {
+            "card_screen_decision": clean_dec,
+            "card_screen_passed": passed,
+            "card_screen_priority": eff_priority,
+            "card_screen_reason": clean_reason,
+            "updated_at": now,
+        }
+        if post_meta.get("post_url"):
+            sets["post_url"] = str(post_meta["post_url"])
+        if post_meta.get("post_title"):
+            sets["post_title"] = str(post_meta["post_title"])
+        if post_meta.get("platform_extra"):
+            sets["platform_extra"] = dict(post_meta["platform_extra"])
+
+        has_prior_valid = any(a.get("status") != "failed" for a in (existing.get("actions") or []))
+        if existing.get("screen_passed") is None and not has_prior_valid:
+            if not passed:
+                sets["scan_status"] = "skipped"
+                sets["scan_note"] = clean_reason or "卡面预筛过滤"
+            else:
+                sets["scan_status"] = "card_kept"
+                sets["scan_note"] = clean_reason or ("卡面预筛保留" if clean_dec == "keep" else "卡面无法判定默认保留")
+
+        self.posts.update_one(
+            {"post_key": pk},
+            {
+                "$set": sets,
+                "$push": {
+                    "card_screen_history": card_entry,
+                    "decision_logs": decision_entry,
+                },
+            },
+        )
+        return self.get_promo_post(pk) or existing
 
     def save_batch_screen_result(
         self,
@@ -1024,16 +1136,29 @@ class PromoStore:
 
         src_filter = str(source or "").strip().lower()
         post_query: Dict[str, Any] = {"source": src_filter} if src_filter else {}
-        post_counts = {"total": 0, "matched": 0, "skipped": 0, "screen_passed": 0, "screen_rejected": 0}
+        post_counts = {
+            "total": 0,
+            "matched": 0,
+            "skipped": 0,
+            "card_kept_pending": 0,
+            "card_rejected": 0,
+            "screen_passed": 0,
+            "screen_rejected": 0,
+        }
         action_status_counts: Dict[str, int] = {}
         visibility_counts: Dict[str, int] = {}
 
         for doc in self.posts.find(post_query, {"_id": 0}):
             post_counts["total"] += 1
-            if doc.get("scan_status") == "matched":
+            st_scan = doc.get("scan_status")
+            if st_scan == "matched":
                 post_counts["matched"] += 1
+            elif st_scan == "card_kept":
+                post_counts["card_kept_pending"] += 1
             else:
                 post_counts["skipped"] += 1
+            if doc.get("card_screen_passed") is False:
+                post_counts["card_rejected"] += 1
             if doc.get("screen_passed") is True:
                 post_counts["screen_passed"] += 1
             elif doc.get("screen_passed") is False:
