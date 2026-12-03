@@ -1557,7 +1557,7 @@ DEFAULT_X_PROMPT_TEMPLATE_PATH = str(PROMPT_DIR / "X平台_基于历史表现选
 
 def format_historical_x_posts_for_prompt(
     posts,
-    recent_count=100,
+    recent_count=50,
     include_account_summary=True,
 ):
     """将已拉取的 X 帖子列表格式化为纯客观历史数据块（不打绩效或冷启动标签，按时间取最新 N 条并标明账号信息）"""
@@ -1820,7 +1820,7 @@ if __name__ == "__main__":
     # 阶段三：按时间从新到旧截取全局最新 50 条客观数据并组装提示词
     full_prompt_text = build_x_selection_prompt(
         accounts=prompt_accounts,
-        recent_count=100,
+        recent_count=50,
         candidate_posts=None,
         candidate_hours=6,
         posts_by_account=posts_by_acc,
