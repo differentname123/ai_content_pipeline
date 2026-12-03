@@ -1,29 +1,19 @@
 # `promotion` — 极简并行 2 表独立推广工作台
 
-> **4 个彻底解耦的并行任务**（各自从数据库拉取自己关心的数据独立运行，通过原子更新协作）：
-> - **`collect`（搜帖）**：读取上游在选品表 `promo_items.keywords` 填好的关键词，搜帖存入只读公共原帖库 `harvested_social_posts`
-> - **`patrol`（巡逻）**：独立观察号查已发评论是否被折叠，并把回复我方评论的新网友追问写入 `promo_posts.incoming_comments`
-> - **`generate`（生成）**：读取外部抽象提示词 [reply_generation.md](../prompt/promotion/reply_generation.md)，一帖一次调用大模型统判主帖与所有未处理评论（统一为 `post` 与 `comment` 两类）
-> - **`dispatch`（发送）**：发评号轮转发送 `ready` 评论（连续折叠达到阈值自动跳过暂停该账号）
+> **4 个彻底解耦的并行任务**（全量吞吐、两阶段降本初筛、全链路判断留因、领即不可逆零重发）：
+> - **`collect`（搜帖）**：按 `promo_items.keywords` 搜帖，不截断已从接口拉回的评论，公共库合并上限提升至 500 条并优先保护新评
+> - **`patrol`（巡逻）**：按时间排序全量巡逻近 24 小时及未首查评论，客观保存全部楼中楼子回复（含我方自己的回复），并把拉回的新评论与最新详情同步更新回公共原帖库
+> - **`generate`（生成）**：彻底拆为两条独立分支全量执行——
+>   - 分支 A（原帖与路人评论，含新增评论 ≥ 5 条增量重算）：先每批 15 篇调 [batch_screen.md](../prompt/promotion/batch_screen.md) 初筛，过筛后再单帖调 [reply_post_and_comments.md](../prompt/promotion/reply_post_and_comments.md) 精写，全部过与不过原因均落库；
+>   - 分支 B（追问回复）：读取巡逻客观存下的楼中楼对话全集，独立调 [reply_followup.md](../prompt/promotion/reply_followup.md) 判断是否继续回并绑定原发评账号。
+> - **`dispatch`（发送）**：先查账号资格（停用或连续折叠跳过）→ 按先专用后通用原子领取 → 领即不可逆锁定，失败或断电绝不退回重发
 
 ---
 
-## 一、极简文件结构（6 个核心模块 + 1 个外部提示词）
-
-- `promotion/config.py`：显式集中配置（观察号/发评账号、周期、单批数量、截断保护、连续折叠阈值、超时回收）
-- `promotion/safety_gate.py`：确定性公域引流/违规黑话门禁（无任何字数限制）
-- `promotion/store.py`：`promo_items` + `promo_posts` 两表原子读写仓储
-- `promotion/workers.py`：4 个并行独立任务的扁平实现（`collect_posts`、`patrol_comments`、`generate_replies`、`dispatch_replies`）
-- `promotion/select_items.py`：待推广选品库管理命令行
-- `promotion/runner.py`：统一总览、单次运行、并行守护与扫码登录入口
-- `prompt/promotion/reply_generation.md`：纯抽象原则的外部提示词模板
-
----
-
-## 二、常用操作速查
+## 常用操作速查
 
 ```bash
-# 1. 查看中文运行总览（默认安全只读）
+# 1. 查看中文运行总览（默认只读）
 python promotion/runner.py
 
 # 2. 录入或启停商品（在 select_items.py 填好含 keywords 的选品表单）
@@ -34,11 +24,11 @@ python promotion/select_items.py --action list
 python promotion/runner.py --login xhs_post_1
 python promotion/runner.py --check-account
 
-# 4. 并行启动全部 4 个独立任务（或只启其中某几个）
+# 4. 并行启动全部 4 个独立任务
 python promotion/runner.py --daemon
-python promotion/runner.py --daemon --tasks collect,generate
 
-# 5. 单次调试某一个或全部模块
+# 5. 单次调试某一个或全部模块（含单独调试分支 A / 分支 B）
 python promotion/runner.py --once --dry-run
-python promotion/runner.py --once --tasks generate
+python promotion/runner.py --once --tasks generate_posts
+python promotion/runner.py --once --tasks generate_followups
 ```

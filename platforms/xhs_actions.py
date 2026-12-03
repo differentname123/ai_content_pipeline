@@ -1559,7 +1559,8 @@ class XhsClient:
         has_more = _drain()
         _maybe_expand_parent()
         no_new_rounds = 0
-        # 【保留过滤原因说明】单帖评论滚动至多 10 轮且按 max_comments 截断，防止爆窗与高频接口触发风控。
+        # 【保留过滤原因说明】单帖评论滚动至多 10 轮且达到 max_comments 后停止继续下翻，防止爆窗与高频接口触发风控；
+        # 已经从接口拉回来的评论全量保留返回，不做二次截断丢弃。
         for _ in range(10):
             if _hit_target() or len(comments) >= max_comments or not has_more:
                 break
@@ -1587,7 +1588,7 @@ class XhsClient:
             else:
                 no_new_rounds = 0
 
-        return comments[:max_comments], has_more
+        return comments, has_more
 
     def _collect_comments_on_page(
         self,
@@ -2020,6 +2021,11 @@ class XhsClient:
                 if not tracker["comment_payloads"] and not comments:
                     return {"ok": False, "platform": self.platform_code, "url": target_url, "verdict": "inconclusive", "scanned_comments": 0, "error_code": "COMMENTS_NOT_LOADED", "message": "未能拉取到评论接口数据（可能访客态被登录墙拦截），建议配置独立观察号 viewer_user_data_dir"}
 
+                note_detail: Optional[Dict[str, Any]] = None
+                feed_payloads = tracker.get("feed_payloads") or []
+                if feed_payloads:
+                    note_detail = parse_xhs_note_detail(feed_payloads[-1], note_url=target_url)
+
                 matched = match_verified_comment(comments, comment_id=comment_id, expected_text=expected_text)
                 if matched is not None:
                     mid = str(matched.get("reply_id") or "")
@@ -2049,6 +2055,8 @@ class XhsClient:
                         "matched_comment": matched,
                         "likes": safe_int(matched.get("likes"), 0),
                         "sub_replies": sub_replies,
+                        "all_comments": comments,
+                        "note_detail": note_detail,
                         "scanned_comments": len(comments),
                         "message": "公开视角验存成功：目标评论真实可见",
                     }
@@ -2063,11 +2071,24 @@ class XhsClient:
                         "scanned_comments": len(comments),
                         "likes": 0,
                         "sub_replies": [],
+                        "all_comments": comments,
+                        "note_detail": note_detail,
                         "error_code": "SCAN_TRUNCATED",
                         "message": f"大热帖评论未扫完（已扫 {len(comments)} 条且仍有更多），暂不判定折叠",
                     }
 
-                return {"ok": True, "platform": self.platform_code, "url": target_url, "verdict": "not_visible", "scanned_comments": len(comments), "likes": 0, "sub_replies": [], "message": f"已扫完 {len(comments)} 条公开评论，未找到目标评论（可能已被系统折叠或删除）"}
+                return {
+                    "ok": True,
+                    "platform": self.platform_code,
+                    "url": target_url,
+                    "verdict": "not_visible",
+                    "scanned_comments": len(comments),
+                    "likes": 0,
+                    "sub_replies": [],
+                    "all_comments": comments,
+                    "note_detail": note_detail,
+                    "message": f"已扫完 {len(comments)} 条公开评论，未找到目标评论（可能已被系统折叠或删除）",
+                }
         except XhsLockTimeoutError as exc:
             return {"ok": False, "platform": self.platform_code, "url": target_url, "verdict": "inconclusive", "error_code": "LOCK_TIMEOUT", "message": str(exc)}
         except Exception as exc:

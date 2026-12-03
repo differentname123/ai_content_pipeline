@@ -174,6 +174,7 @@ class HarvestedPostManager(UniversalPostManager):
     COLLECTION_NAME = HARVESTED_POSTS_COLLECTION
     UNIQUE_KEYS = ["source", "post_id"]
     MAX_HISTORY_SNAPSHOTS = 48
+    MAX_MERGED_COMMENTS = 500
 
     def _ensure_indexes(self):
         super()._ensure_indexes()
@@ -392,8 +393,36 @@ class HarvestedPostManager(UniversalPostManager):
                                 c["local_mapping"] = merged_by_id[rid]["local_mapping"]
                             merged_by_id[rid] = c
                     merged_list = list(merged_by_id.values())
-                    merged_list.sort(key=lambda x: int(x.get("likes") or 0), reverse=True)
-                    item["comments"] = merged_list[:30]
+                    if len(merged_list) <= self.MAX_MERGED_COMMENTS:
+                        merged_list.sort(
+                            key=lambda x: (int(x.get("create_time") or 0), int(x.get("likes") or 0)),
+                            reverse=True,
+                        )
+                        item["comments"] = merged_list
+                    else:
+                        by_time = sorted(
+                            merged_list,
+                            key=lambda x: (int(x.get("create_time") or 0), int(x.get("likes") or 0)),
+                            reverse=True,
+                        )
+                        by_likes = sorted(
+                            merged_list,
+                            key=lambda x: (int(x.get("likes") or 0), int(x.get("create_time") or 0)),
+                            reverse=True,
+                        )
+                        kept: List[Dict[str, Any]] = []
+                        seen_ids = set()
+                        half = self.MAX_MERGED_COMMENTS // 2
+                        for c in by_time[:half] + by_likes:
+                            rid = str(c.get("reply_id") or "")
+                            if rid and rid in seen_ids:
+                                continue
+                            if rid:
+                                seen_ids.add(rid)
+                            kept.append(c)
+                            if len(kept) >= self.MAX_MERGED_COMMENTS:
+                                break
+                        item["comments"] = kept
             else:
                 new_count += 1
                 item["first_seen_at"] = now_dt

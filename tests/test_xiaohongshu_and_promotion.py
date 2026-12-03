@@ -39,7 +39,15 @@ from platforms.xhs_actions import (
 from promotion.runner import format_status_report, run_once, run_parallel_workers
 from promotion.safety_gate import check_comment_safety
 from promotion.store import PromoStore, make_action
-from promotion.workers import collect_posts, dispatch_replies, generate_replies, match_candidate_items, patrol_comments
+from promotion.workers import (
+    collect_posts,
+    dispatch_replies,
+    generate_followup_replies,
+    generate_post_replies,
+    generate_replies,
+    match_candidate_items,
+    patrol_comments,
+)
 
 
 class _TempMongoEnv:
@@ -332,6 +340,70 @@ class TestXiaohongshuMigrationAndUnifiedSchema(unittest.TestCase):
                 expected_text="我发的测试评论",
             )
         self.assertEqual(res_folded["verdict"], "not_visible")
+        self.assertEqual(len(res_folded["all_comments"]), 1)
+
+    def test_collect_comments_no_longer_truncates_and_upsert_keeps_up_to_500(self) -> None:
+        client = XhsClient()
+
+        class _FakePage:
+            def wait_for_timeout(self, _ms):
+                pass
+
+        tracker = {
+            "comment_payloads": [
+                {
+                    "data": {
+                        "has_more": False,
+                        "comments": [
+                            {"id": f"c_{i}", "note_id": "nid1", "content": f"评论{i}", "like_count": str(i)}
+                            for i in range(5)
+                        ],
+                    }
+                }
+            ],
+            "top_comment_payloads": [{"data": {"has_more": False}}],
+        }
+        # max_comments=2 仅控制停止继续下拉，已从接口拉回的 5 条评论绝不截断
+        got, has_more = client._collect_comments_with_meta(_FakePage(), tracker, note_id="nid1", max_comments=2)
+        self.assertEqual(len(got), 5)
+        self.assertFalse(has_more)
+
+        # HarvestedPostManager.upsert_posts 合并评论上限提升至 500，且 35 条新增评论不会丢失
+        env = _TempMongoEnv()
+        try:
+            mgr = HarvestedPostManager(_FakeDbWrapper(env.db), collection_name="harvested_social_posts")
+            nid = "675a112233445566778899cc"
+            first = normalize_and_enrich_post_schema(
+                to_standard_post(
+                    {
+                        "note_id": nid,
+                        "title": "大帖",
+                        "desc": "正文",
+                        "publish_time": 1733200000,
+                        "comments": [{"reply_id": f"old_{i}", "parent_id": nid, "content": f"老评{i}", "likes": 100 - i, "create_time": 1000 + i} for i in range(25)],
+                    }
+                )
+            )
+            mgr.upsert_posts([first])
+
+            second = normalize_and_enrich_post_schema(
+                to_standard_post(
+                    {
+                        "note_id": nid,
+                        "title": "大帖",
+                        "desc": "正文",
+                        "publish_time": 1733200000,
+                        "comments": [{"reply_id": f"new_{i}", "parent_id": nid, "content": f"新评{i}", "likes": 0, "create_time": 2000 + i} for i in range(15)],
+                    }
+                )
+            )
+            mgr.upsert_posts([second])
+            saved = mgr.find_posts_by_ids([nid], source="xiaohongshu")[0]
+            self.assertEqual(len(saved["comments"]), 40)
+            saved_ids = {c["reply_id"] for c in saved["comments"]}
+            self.assertIn("new_14", saved_ids)
+        finally:
+            env.close()
 
 
 class _FakeXhsClient:
@@ -421,13 +493,15 @@ class TestPromotionDecoupledModules(unittest.TestCase):
         self.assertTrue(c_res["ok"])
         self.assertEqual(captured["kws"], ["维达抽纸好价", "家用抽纸囤货"])
 
-    def test_external_abstract_prompt_one_call_per_post_and_llm_resilience(self) -> None:
-        # 外部提示词必须存在且保持纯抽象原则，不夹带具体示例词锚定大模型
-        tpl_path = Path(__file__).resolve().parent.parent / "prompt" / "promotion" / "reply_generation.md"
-        self.assertTrue(tpl_path.is_file())
-        tpl_text = tpl_path.read_text(encoding="utf-8")
-        for forbidden_anchor in ("十九块九", "维达", "拼团月卡"):
-            self.assertNotIn(forbidden_anchor, tpl_text)
+    def test_two_stage_branch_a_incremental_and_all_decision_reasons(self) -> None:
+        # 3 份独立外置提示词均存在且保持纯抽象原则（零具体案例词锚定）
+        prompt_dir = Path(__file__).resolve().parent.parent / "prompt" / "promotion"
+        for fname in ("batch_screen.md", "reply_post_and_comments.md", "reply_followup.md"):
+            tpl_path = prompt_dir / fname
+            self.assertTrue(tpl_path.is_file(), f"缺少提示词文件: {fname}")
+            tpl_text = tpl_path.read_text(encoding="utf-8")
+            for forbidden_anchor in ("十九块九", "维达", "拼团月卡"):
+                self.assertNotIn(forbidden_anchor, tpl_text)
 
         now = 1_765_000_000
         long_detail = "步骤1到N详细操作说明-" + ("无截断保留细节-" * 25) + "【末尾关键注意点】"
@@ -444,15 +518,15 @@ class TestPromotionDecoupledModules(unittest.TestCase):
         )
 
         hmgr = HarvestedPostManager(_FakeDbWrapper(self.env.db), collection_name="harvested_social_posts")
-        ad_post = normalize_and_enrich_post_schema(
+        reject_post = normalize_and_enrich_post_schema(
             to_standard_post(
                 {
                     "note_id": "675a00000000000000000001",
-                    "title": "AI会员品牌合作",
-                    "desc": "#广告 AI会员推荐",
-                    "is_commercial": True,
+                    "title": "AI会员太贵吐槽一下",
+                    "desc": "随便发发牢骚而已",
                     "publish_time": now - 3600,
-                }
+                },
+                search_keywords=["AI会员太贵"],
             )
         )
         user_post = normalize_and_enrich_post_schema(
@@ -472,7 +546,6 @@ class TestPromotionDecoupledModules(unittest.TestCase):
                             "likes": 12,
                         },
                         {
-                            # 刻意不带问号、不带"怎么买"，验证已移除 28 词关键词门槛，直接交由大模型语义识别
                             "reply_id": "c_ask_1",
                             "parent_id": "675a00000000000000000002",
                             "author_name": "小王",
@@ -484,28 +557,56 @@ class TestPromotionDecoupledModules(unittest.TestCase):
                 search_keywords=["AI会员太贵"],
             )
         )
-        hmgr.upsert_posts([ad_post, user_post])
+        hmgr.upsert_posts([reject_post, user_post])
 
-        cands = match_candidate_items(user_post, [], self.store.list_items(enabled_only=True))
-        self.assertEqual([c["item_id"] for c in cands], ["ai_vip"])
+        screen_calls = []
+        reply_calls = []
 
-        seen_calls = []
+        def _screen_llm(prompt: str, prompt_meta: dict):
+            screen_calls.append((prompt, prompt_meta))
+            if "c_inc_1" in prompt:
+                return {
+                    "results": [
+                        {
+                            "post_key": "xiaohongshu:675a00000000000000000002",
+                            "worth_deep_gen": True,
+                            "reason": "新增评论里出现真实选购提问",
+                        }
+                    ]
+                }
+            return {
+                "results": [
+                    {
+                        "post_key": "xiaohongshu:675a00000000000000000001",
+                        "worth_deep_gen": False,
+                        "reason": "纯情绪吐槽且无评论求助",
+                    },
+                    {
+                        "post_key": "xiaohongshu:675a00000000000000000002",
+                        "worth_deep_gen": True,
+                        "reason": "主帖与评论区均体现成本替换需求",
+                    },
+                ]
+            }
 
-        def _llm(prompt: str, prompt_meta: dict):
-            seen_calls.append((prompt, prompt_meta))
-            if "c_ask_2" in prompt:
+        def _reply_llm(prompt: str, prompt_meta: dict):
+            reply_calls.append((prompt, prompt_meta))
+            if "c_inc_1" in prompt:
                 return {
                     "replies": [
                         {
                             "target_type": "comment",
-                            "target_comment_id": "c_ask_2",
+                            "target_comment_id": "c_inc_1",
                             "item_id": "ai_vip",
-                            "text": "可以和同事四人凑单均摊，每月成本大概十九块九。",
+                            "text": "可以和同事四人凑单分摊，成本低且会话独立。",
                             "use_images": False,
-                            "reason": "回答新评论",
+                            "reason": "回复增量新评提问",
                         }
                     ],
-                    "skip_reason": "",
+                    "skipped_targets": [
+                        {"target_type": "comment", "target_comment_id": "c_inc_2", "reason": "纯点赞表情无需回复"}
+                    ],
+                    "post_decision_reason": "增量重审 5 条新评，回应其中 1 条实问",
                 }
             return {
                 "replies": [
@@ -526,166 +627,198 @@ class TestPromotionDecoupledModules(unittest.TestCase):
                         "reason": "匹配主帖诉求",
                     },
                 ],
-                "skip_reason": "",
+                "skipped_targets": [
+                    {"target_type": "comment", "target_comment_id": "c_skip_1", "reason": "非商品需求求表情包"}
+                ],
+                "post_decision_reason": "主帖及 1 条高意向评论已回复，跳过 1 条无关评论",
             }
 
-        out = generate_replies(self.store, platform="xiaohongshu", limit=10, now_ts=now, llm_fn=_llm)
-        self.assertEqual(out["posts_processed"], 2)
-        self.assertEqual(out["posts_skipped"], 1)
+        out = generate_post_replies(
+            self.store,
+            platform="xiaohongshu",
+            batch_size=15,
+            incremental_min_delta=5,
+            now_ts=now,
+            screen_llm_fn=_screen_llm,
+            reply_llm_fn=_reply_llm,
+        )
+        # 2 篇打包仅 1 次批量初筛 + 仅 1 篇过筛帖子进单帖精写
+        self.assertEqual(out["posts_scanned"], 2)
+        self.assertEqual(out["screen_batches"], 1)
+        self.assertEqual(out["screen_passed"], 1)
+        self.assertEqual(out["screen_rejected"], 1)
         self.assertEqual(out["actions_ready"], 2)
-        # 一帖仅 1 次大模型调用（主帖+2条评论统判），且完整加载了外部模板、不截断 detail
-        self.assertEqual(len(seen_calls), 1)
-        self.assertEqual(seen_calls[0][1]["prompt_file"], "reply_generation.md")
-        self.assertIn("【末尾关键注意点】", seen_calls[0][0])
-        self.assertIn("官网月付确实肉疼，一直在找稳定不掉线的替代方案", seen_calls[0][0])
+        self.assertEqual(len(screen_calls), 1)
+        self.assertEqual(screen_calls[0][1]["prompt_file"], "batch_screen.md")
+        self.assertEqual(len(reply_calls), 1)
+        self.assertEqual(reply_calls[0][1]["prompt_file"], "reply_post_and_comments.md")
+        self.assertIn("【末尾关键注意点】", reply_calls[0][0])
 
-        # 公共原帖库绝不被污染
+        # 验证过与不过的原因全部留档，且公共原帖库无推广字段污染
+        p_rej = self.store.get_promo_post("xiaohongshu:675a00000000000000000001")
+        p_usr = self.store.get_promo_post("xiaohongshu:675a00000000000000000002")
+        assert p_rej and p_usr
+        self.assertFalse(p_rej["screen_passed"])
+        self.assertEqual(p_rej["screen_reason"], "纯情绪吐槽且无评论求助")
+        self.assertTrue(p_usr["screen_passed"])
+        self.assertEqual(p_usr["screen_reason"], "主帖与评论区均体现成本替换需求")
+        self.assertEqual(len(p_rej["decision_logs"]), 1)
+        self.assertGreaterEqual(len(p_usr["decision_logs"]), 4)
+        self.assertEqual(p_usr["actions"][0]["designated_account"], "")
+
         raw_user = self.env.db["harvested_social_posts"].find_one({"post_id": "675a00000000000000000002"}, {"_id": 0})
         self.assertNotIn("actions", raw_user)
-        self.assertNotIn("scan_status", raw_user)
+        self.assertNotIn("decision_logs", raw_user)
 
-        p_ad = self.store.get_promo_post("xiaohongshu:675a00000000000000000001")
-        p_usr = self.store.get_promo_post("xiaohongshu:675a00000000000000000002")
-        assert p_ad and p_usr
-        self.assertEqual(p_ad["scan_status"], "skipped")
-        self.assertEqual(p_usr["scan_status"], "matched")
-        self.assertIn("c_skip_1", p_usr["skipped_target_ids"])
-        self.assertEqual(
-            [(a["target_type"], a["target_comment_id"]) for a in p_usr["actions"]],
-            [("comment", "c_ask_1"), ("post", "")],
-        )
-
-        # 大模型接口失败时 Fail-Closed：不标跳过、不消掉未处理队列
-        user_post["comments"].append(
-            {
-                "reply_id": "c_ask_2",
-                "parent_id": "675a00000000000000000002",
-                "author_name": "小张",
-                "content": "四人合租需要自己找人吗？",
-                "likes": 5,
-            }
-        )
+        # 新增 3 条评论 (< 5)：不触发重审
+        for i in range(1, 4):
+            user_post["comments"].append({"reply_id": f"c_small_{i}", "parent_id": "675a00000000000000000002", "author_name": "甲", "content": f"围观{i}", "likes": 1})
         hmgr.upsert_posts([user_post])
-        err_out = generate_replies(self.store, platform="xiaohongshu", limit=10, now_ts=now + 30, llm_fn=lambda _p: None)
-        self.assertEqual(err_out["llm_errors"], 1)
-        p_after_err = self.store.get_promo_post("xiaohongshu:675a00000000000000000002")
-        assert p_after_err
-        self.assertNotIn("c_ask_2", p_after_err["skipped_target_ids"])
+        screen_calls.clear()
+        out_small = generate_post_replies(self.store, platform="xiaohongshu", incremental_min_delta=5, now_ts=now + 20, screen_llm_fn=_screen_llm, reply_llm_fn=_reply_llm)
+        self.assertEqual(out_small["posts_scanned"], 0)
+        self.assertEqual(len(screen_calls), 0)
 
-        # 恢复正常后增量重扫：只判断新增 c_ask_2，已跳过的 c_skip_1 与已处理的 c_ask_1/post 不重调 AI
-        seen_calls.clear()
-        out2 = generate_replies(self.store, platform="xiaohongshu", limit=10, now_ts=now + 60, llm_fn=_llm)
-        self.assertEqual(out2["actions_created"], 1)
-        self.assertEqual(len(seen_calls), 1)
-        self.assertIn("c_ask_2", seen_calls[0][0])
-        self.assertNotIn("c_skip_1", seen_calls[0][0])
+        # 再新增 2 条（累计增量 >= 5）：触发增量重新初筛 + 精写（附带原始帖子与新增评论）
+        user_post["comments"].append({"reply_id": "c_inc_1", "parent_id": "675a00000000000000000002", "author_name": "小张", "content": "怎么拼比较靠谱？", "likes": 3})
+        user_post["comments"].append({"reply_id": "c_inc_2", "parent_id": "675a00000000000000000002", "author_name": "路人乙", "content": "哈哈", "likes": 1})
+        hmgr.upsert_posts([user_post])
 
-    def test_atomic_updates_and_stale_sending_reclaim(self) -> None:
+        screen_calls.clear()
+        reply_calls.clear()
+        out_inc = generate_post_replies(self.store, platform="xiaohongshu", incremental_min_delta=5, now_ts=now + 60, screen_llm_fn=_screen_llm, reply_llm_fn=_reply_llm)
+        self.assertEqual(out_inc["screen_passed"], 1)
+        self.assertEqual(out_inc["actions_created"], 1)
+        self.assertIn("c_inc_1", reply_calls[0][0])
+        self.assertNotIn("c_skip_1", reply_calls[0][0])
+
+    def test_patrol_syncs_raw_keeps_objective_threads_and_dispatch_irreversible(self) -> None:
         self.assertTrue(check_comment_safety("很划算啊")["passed"])
         self.assertFalse(check_comment_safety("")["passed"])
         self.assertFalse(check_comment_safety("私 信 看 主 页 加vx领返现")["passed"])
 
-        # 两条 sending：一条是 20 分钟前崩溃遗留的，一条是 5 秒前正在并发发送中的
-        self.store.save_generation_result(
-            {"source": "xiaohongshu", "post_id": "n_reclaim", "post_url": "https://www.xiaohongshu.com/explore/n_reclaim"},
-            scan_status="matched",
-            scan_note="测试锁",
-            comments_count=1,
-            new_actions=[
-                make_action(action_id="act_old", target_type="post", text="测试超时锁", status="sending", sent_by_account="acc_1", created_at=1000),
-                make_action(action_id="act_live", target_type="comment", target_comment_id="c_other", text="测试活跃锁", status="sending", sent_by_account="acc_2", created_at=2995),
-            ],
-            now_ts=1000,
-        )
-        self.store.posts.update_one(
-            {"post_key": "xiaohongshu:n_reclaim", "actions.action_id": "act_live"},
-            {"$set": {"actions.$.updated_at": 2995}},
+        hmgr = HarvestedPostManager(_FakeDbWrapper(self.env.db), collection_name="harvested_social_posts")
+        hmgr.upsert_posts(
+            [
+                normalize_and_enrich_post_schema(
+                    to_standard_post(
+                        {
+                            "note_id": "n1",
+                            "title": "抽纸测评",
+                            "desc": "对比几款抽纸",
+                            "xsec_token": "t1",
+                            "publish_time": 1_765_000_000,
+                        }
+                    )
+                )
+            ]
         )
 
-        reclaimed = self.store.reclaim_stale_sending(stale_seconds=600, now_ts=3000)
-        self.assertEqual(reclaimed, 1)
-        post = self.store.get_promo_post("xiaohongshu:n_reclaim")
-        assert post
-        by_id = {a["action_id"]: a for a in post["actions"]}
-        self.assertEqual(by_id["act_old"]["status"], "ready")
-        self.assertEqual(by_id["act_live"]["status"], "sending")
-
-        # 测试原子巡逻不覆盖既有动作、原子生成不丢失并发巡逻字段
-        self.store.mark_action_sent("xiaohongshu:n_reclaim", "act_old", account_id="acc_1", comment_id="cm_99", sent_at=3010)
-        self.store.save_patrol_result(
-            "xiaohongshu:n_reclaim",
-            "act_old",
-            verdict="visible",
-            likes=4,
-            raw_sub_replies=[{"reply_id": "cm_in_1", "author_name": "网友", "content": "怎么拍啊？"}],
-            now_ts=3020,
-        )
-        self.store.save_generation_result(
-            {"source": "xiaohongshu", "post_id": "n_reclaim"},
-            scan_status="matched",
-            scan_note="追加",
-            comments_count=2,
-            new_actions=[make_action(action_id="act_new", target_type="comment", target_comment_id="cm_in_1", text="加购两件拍", status="ready")],
-            processed_incoming_ids=["cm_in_1"],
-            now_ts=3030,
-        )
-        final_post = self.store.get_promo_post("xiaohongshu:n_reclaim")
-        assert final_post
-        final_by_id = {a["action_id"]: a for a in final_post["actions"]}
-        self.assertEqual(final_by_id["act_old"]["visibility"], "visible")
-        self.assertEqual(final_by_id["act_old"]["likes"], 4)
-        self.assertEqual(final_post["incoming_comments"], [])
-        self.assertIn("act_new", final_by_id)
-
-    def test_multi_account_failover_folded_pause_and_manual_resume(self) -> None:
-        self.store.save_generation_result(
+        # 构造两条已生成动作：一条专用给 acc_2（追问），一条通用（acc_1/acc_2 都可领）
+        self.store.save_deep_gen_result(
             {"source": "xiaohongshu", "post_id": "n1", "post_url": "https://www.xiaohongshu.com/explore/n1?xsec_token=t1"},
             scan_status="matched",
-            scan_note="n1",
+            scan_note="测试发送",
             comments_count=0,
-            new_actions=[make_action(action_id="a1", text="可以凑满减拍两件，折下来每包一块二。", status="ready")],
-            now_ts=1000,
-        )
-        self.store.save_generation_result(
-            {"source": "xiaohongshu", "post_id": "n2", "post_url": "https://www.xiaohongshu.com/explore/n2?xsec_token=t2"},
-            scan_status="matched",
-            scan_note="n2",
-            comments_count=0,
-            new_actions=[make_action(action_id="a2", text="先领首页隐藏券再结算会便宜不少。", status="ready")],
-            now_ts=1000,
+            new_actions=[
+                make_action(action_id="a_gen", text="通用评论：先领首页隐藏券拍两件更划算。", designated_account="", status="ready", created_at=1000),
+                make_action(action_id="a_ded", text="专用追问：是三层加厚那款。", designated_account="acc_2", target_type="comment", target_comment_id="c_u1", status="ready", created_at=2000),
+            ],
+            now_ts=2000,
         )
 
         acc1 = {"account_id": "acc_1", "platform": "xiaohongshu", "user_data_dir": str(Path(self.tmp_dir.name) / "post_1"), "enabled": True, "resume_after": ""}
         acc2 = {"account_id": "acc_2", "platform": "xiaohongshu", "user_data_dir": str(Path(self.tmp_dir.name) / "post_2"), "enabled": True, "resume_after": ""}
         viewer_dir = str(Path(self.tmp_dir.name) / "xhs_pull")
 
-        client = _FakeXhsClient(fail_dir_token="post_1")
-        res = dispatch_replies(self.store, platform="xiaohongshu", poster_accounts=[acc1, acc2], limit=2, now_ts=5000, xhs_client=client)
-        self.assertEqual(res["sent"], 2)
+        # acc_1 触发风控失败：最高安全铁律下该条评论直接标 failed，绝不退回 ready 让其他账号重发
+        client_fail = _FakeXhsClient(fail_dir_token="post_1")
+        res_disp = dispatch_replies(self.store, platform="xiaohongshu", poster_accounts=[acc1, acc2], limit=0, now_ts=5000, xhs_client=client_fail)
+        self.assertEqual(res_disp["sent"], 1)
+        self.assertEqual(res_disp["failed"], 1)
+        post_after_disp = self.store.get_promo_post("xiaohongshu:n1")
+        assert post_after_disp
+        by_id = {a["action_id"]: a for a in post_after_disp["actions"]}
+        self.assertEqual(by_id["a_gen"]["status"], "failed")
+        self.assertEqual(by_id["a_ded"]["status"], "sent")
+        self.assertEqual(by_id["a_ded"]["sent_by_account"], "acc_2")
 
-        client.verify_script["cm_1"] = {"ok": True, "verdict": "not_visible", "likes": 0, "sub_replies": [], "message": "未找到"}
-        client.verify_script["cm_2"] = {"ok": True, "verdict": "not_visible", "likes": 0, "sub_replies": [], "message": "未找到"}
+        # 测试先专用后通用：同一账号有专有与通用两条 ready 时，必先领专有
+        self.store.save_deep_gen_result(
+            {"source": "xiaohongshu", "post_id": "n2", "post_url": "https://www.xiaohongshu.com/explore/n2?xsec_token=t2"},
+            scan_status="matched",
+            scan_note="测试顺序",
+            comments_count=0,
+            new_actions=[
+                make_action(action_id="b_gen", text="后领通用", designated_account="", status="ready", created_at=100),
+                make_action(action_id="b_ded", text="先领专用", designated_account="acc_2", target_type="comment", target_comment_id="c_b_ded", status="ready", created_at=999),
+            ],
+            now_ts=1000,
+        )
+        claimed1 = self.store.claim_next_ready_action("xiaohongshu", "acc_2", now_ts=5050)
+        claimed2 = self.store.claim_next_ready_action("xiaohongshu", "acc_2", now_ts=5051)
+        assert claimed1 and claimed2
+        self.assertEqual(claimed1[1]["action_id"], "b_ded")
+        self.assertEqual(claimed1[1]["status"], "claimed")
+        self.assertEqual(claimed2[1]["action_id"], "b_gen")
 
-        self_blk = patrol_comments(self.store, platform="xiaohongshu", observer_user_data_dir=acc2["user_data_dir"], poster_accounts=[acc2], now_ts=5100, xhs_client=client)
-        self.assertEqual(self_blk["checked"], 0)
+        # 巡逻任务：全量巡逻近 24h（按时间顺序），原样客观保留 thread_replies（含我方自己的回复）并回写公共原帖库
+        client_patrol = _FakeXhsClient()
+        self_blk = patrol_comments(self.store, platform="xiaohongshu", observer_user_data_dir=acc2["user_data_dir"], poster_accounts=[acc2], now_ts=5100, xhs_client=client_patrol)
         self.assertEqual(self_blk["details"][0]["error_code"], "SELF_VERIFY_FORBIDDEN")
 
-        p_res = patrol_comments(self.store, platform="xiaohongshu", observer_user_data_dir=viewer_dir, poster_accounts=[acc2], now_ts=5200, xhs_client=client)
-        self.assertEqual(p_res["folded"], 2)
+        client_patrol.verify_script["cm_1"] = {
+            "ok": True,
+            "verdict": "visible",
+            "likes": 9,
+            "sub_replies": [
+                {"reply_id": "cm_1", "author_name": "我自己", "content": "专用追问：是三层加厚那款。", "create_time": 5000},
+                {"reply_id": "cm_new_sub", "author_name": "路人", "content": "谢谢解答，准备下单试试", "create_time": 5050},
+            ],
+            "all_comments": [
+                {"reply_id": "cm_1", "parent_id": "n1", "author_name": "我自己", "content": "专用追问：是三层加厚那款。", "likes": 9, "create_time": 5000},
+                {"reply_id": "cm_new_sub", "parent_id": "cm_1", "author_name": "路人", "content": "谢谢解答，准备下单试试", "likes": 0, "create_time": 5050},
+            ],
+            "note_detail": {
+                "note_id": "n1",
+                "title": "抽纸测评",
+                "desc": "对比几款抽纸",
+                "liked_count": 88,
+                "comment_count": 2,
+                "publish_time": 1_765_000_000,
+            },
+        }
+        p_res = patrol_comments(self.store, platform="xiaohongshu", observer_user_data_dir=viewer_dir, poster_accounts=[acc2], window_hours=24, now_ts=5200, xhs_client=client_patrol)
+        self.assertEqual(p_res["visible"], 1)
+        self.assertEqual(p_res["synced_raw_posts"], 1)
 
-        st2 = self.store.check_account_available(acc2, consecutive_folded_limit=2, now_ts=5300)
-        st1 = self.store.check_account_available(acc1, consecutive_folded_limit=2, now_ts=5300)
-        self.assertFalse(st2["allowed"])
-        self.assertEqual(st2["state"], "folded_paused")
-        self.assertTrue(st1["allowed"])
+        # 验证 thread_replies 原样保留了包括我方自身发言 cm_1 在内的全部对话，且公共原帖库已拿到新评论与 88 赞
+        p_after_patrol = self.store.get_promo_post("xiaohongshu:n1")
+        assert p_after_patrol
+        ded_act = next(a for a in p_after_patrol["actions"] if a["action_id"] == "a_ded")
+        self.assertEqual([r["comment_id"] for r in ded_act["thread_replies"]], ["cm_1", "cm_new_sub"])
+        raw_synced = self.env.db["harvested_social_posts"].find_one({"post_id": "n1"}, {"_id": 0})
+        self.assertEqual(raw_synced["engagement"]["like_count"], 88)
+        self.assertEqual(len(raw_synced["comments"]), 2)
+        self.assertNotIn("actions", raw_synced)
 
-        # 填写 resume_after（晚于 5000）人工解冻后，不改历史数据即可恢复发送
-        acc2_resumed = dict(acc2, resume_after=5100)
-        st2_resumed = self.store.check_account_available(acc2_resumed, consecutive_folded_limit=2, now_ts=5300)
-        self.assertTrue(st2_resumed["allowed"])
-        self.assertEqual(st2_resumed["recent_folded_streak"], 0)
+        # 验证连续 2 条折叠暂停与人工解冻恢复
+        self.store.save_deep_gen_result(
+            {"source": "xiaohongshu", "post_id": "n3"},
+            scan_status="matched",
+            scan_note="fold",
+            comments_count=0,
+            new_actions=[
+                make_action(action_id="f1", status="sent", sent_by_account="acc_fold", sent_at=4000, visibility="folded"),
+                make_action(action_id="f2", target_type="comment", target_comment_id="c_f2", status="sent", sent_by_account="acc_fold", sent_at=4500, visibility="folded"),
+            ],
+            now_ts=4500,
+        )
+        acc_fold = {"account_id": "acc_fold", "platform": "xiaohongshu", "user_data_dir": str(Path(self.tmp_dir.name) / "pf"), "enabled": True, "resume_after": ""}
+        self.assertEqual(self.store.check_account_available(acc_fold, consecutive_folded_limit=2, now_ts=5300)["state"], "folded_paused")
+        self.assertTrue(self.store.check_account_available(dict(acc_fold, resume_after=4600), consecutive_folded_limit=2, now_ts=5300)["allowed"])
 
-    def test_parallel_workers_and_unified_comment_reply_closed_loop(self) -> None:
+    def test_parallel_workers_and_independent_branch_b_followup_closed_loop(self) -> None:
         self.store.save_item(
             {
                 "item_id": "tissue_24",
@@ -698,7 +831,7 @@ class TestPromotionDecoupledModules(unittest.TestCase):
                 "enabled": True,
             }
         )
-        self.store.save_generation_result(
+        self.store.save_deep_gen_result(
             {
                 "source": "xiaohongshu",
                 "post_id": "n_follow",
@@ -731,7 +864,7 @@ class TestPromotionDecoupledModules(unittest.TestCase):
             "verdict": "visible",
             "likes": 6,
             "sub_replies": [
-                {"reply_id": "cm_ours_1", "author_name": "我自己", "content": "自己重复的"},
+                {"reply_id": "cm_ours_1", "author_name": "我自己", "content": "领首页隐藏券拍两件24包实付29.9。", "create_time": 2000},
                 {"reply_id": "cm_buyer_1", "author_name": "路人甲", "content": "真的只要29.9吗？会不会很薄？", "create_time": 4200},
             ],
         }
@@ -757,21 +890,20 @@ class TestPromotionDecoupledModules(unittest.TestCase):
             hmgr.upsert_posts([new_post])
             return {"platform_errors": {}, "platform_health": {}, "total_posts": 1}
 
-        def _fake_llm(prompt: str):
-            if "cm_buyer_1" in prompt:
-                return {
-                    "replies": [
-                        {
-                            "target_type": "comment",
-                            "target_comment_id": "cm_buyer_1",
-                            "item_id": "tissue_24",
-                            "text": "是三层加厚100抽那款，不薄也不怎么掉屑。",
-                            "use_images": False,
-                            "reason": "回应网友追问",
-                        }
-                    ],
-                    "skip_reason": "",
-                }
+        def _screen_llm(_prompt: str, prompt_meta: dict):
+            self.assertEqual(prompt_meta["prompt_file"], "batch_screen.md")
+            return {
+                "results": [
+                    {
+                        "post_key": "xiaohongshu:675a00000000000000000099",
+                        "worth_deep_gen": True,
+                        "reason": "抽纸囤货需求匹配",
+                    }
+                ]
+            }
+
+        def _reply_llm(_prompt: str, prompt_meta: dict):
+            self.assertEqual(prompt_meta["prompt_file"], "reply_post_and_comments.md")
             return {
                 "replies": [
                     {
@@ -783,7 +915,19 @@ class TestPromotionDecoupledModules(unittest.TestCase):
                         "reason": "匹配抽纸需求",
                     }
                 ],
-                "skip_reason": "",
+                "skipped_targets": [],
+                "post_decision_reason": "主帖需求明确已回",
+            }
+
+        def _followup_llm(prompt: str, prompt_meta: dict):
+            self.assertEqual(prompt_meta["prompt_file"], "reply_followup.md")
+            # 分支 B 提示词收到包含我方自己发言与新追问在内的完整客观对话历史
+            self.assertIn("cm_ours_1", prompt)
+            self.assertIn("cm_buyer_1", prompt)
+            return {
+                "should_reply": True,
+                "text": "是三层加厚100抽那款，不薄也不怎么掉屑。",
+                "reason": "解答纸质厚度顾虑",
             }
 
         out = run_once(
@@ -792,25 +936,28 @@ class TestPromotionDecoupledModules(unittest.TestCase):
             platform="xiaohongshu",
             poster_accounts=[acc2, acc1],
             observer_user_data_dir=viewer_dir,
-            dispatch_limit=5,
+            patrol_window_hours=48,
             now_ts=5000,
             harvest_fn=_fake_harvest,
-            llm_fn=_fake_llm,
+            screen_llm_fn=_screen_llm,
+            reply_llm_fn=_reply_llm,
+            followup_llm_fn=_followup_llm,
             xhs_client=client,
         )
 
-        self.assertEqual(out["patrol"]["new_incoming_comments"], 1)
+        self.assertEqual(out["patrol"]["visible"], 1)
         self.assertEqual(out["generate"]["actions_ready"], 2)
         self.assertEqual(out["dispatch"]["sent"], 2)
 
         post_follow = self.store.get_promo_post("xiaohongshu:n_follow")
         assert post_follow
         self.assertEqual(len(post_follow["actions"]), 2)
-        self.assertEqual(post_follow["incoming_comments"], [])
+        self.assertEqual([r["comment_id"] for r in post_follow["actions"][0]["thread_replies"]], ["cm_ours_1", "cm_buyer_1"])
         reply_act = post_follow["actions"][1]
         self.assertEqual(reply_act["target_type"], "comment")
         self.assertEqual(reply_act["target_comment_id"], "cm_buyer_1")
         self.assertEqual(reply_act["parent_action_id"], "act_init_1")
+        self.assertEqual(reply_act["designated_account"], "acc_1")
         self.assertEqual(reply_act["sent_by_account"], "acc_1")
         self.assertEqual(reply_act["status"], "sent")
 
@@ -824,7 +971,9 @@ class TestPromotionDecoupledModules(unittest.TestCase):
                 intervals={"collect": 60, "patrol": 60, "generate": 60, "dispatch": 60},
                 max_rounds_per_task=1,
                 harvest_fn=lambda *_a, **_k: {"platform_errors": {}, "platform_health": {}, "total_posts": 0},
-                llm_fn=lambda _p: {"replies": [], "skip_reason": "跳过"},
+                screen_llm_fn=lambda _p: {"results": []},
+                reply_llm_fn=lambda _p: {"replies": []},
+                followup_llm_fn=lambda _p: {"should_reply": False, "text": "", "reason": "跳过"},
                 xhs_client=client,
             )
         self.assertEqual(rounds, {"collect": 1, "patrol": 1, "generate": 1, "dispatch": 1})

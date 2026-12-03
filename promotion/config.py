@@ -2,7 +2,7 @@
 """
 独立推广工作台配置 (`promotion/config.py`)
 =========================================
-全部运行参数、默认阈值与账号配置均在此显式声明，无任何隐藏启发式参数。
+全部运行参数、默认阈值与账号配置均在此显式声明，无任何隐藏参数。
 """
 from typing import Any, Dict, List
 
@@ -15,7 +15,7 @@ OBSERVER_USER_DATA_DIR = resolve_session_dir("xhs_pull_browser_session_dir", "xh
 
 # 发评账号配置：
 # - resume_after 可选人工解冻时间（格式 "YYYY-MM-DD HH:MM:SS"，北京时间），留空表示统计全部历史记录；
-#   填了时间后仅统计该时间之后发出的已裁决评论是否连续折叠，不篡改历史台账。
+#   填写后仅从该时间点之后重新统计连续折叠次数，不篡改历史台账。
 POSTER_ACCOUNTS: List[Dict[str, Any]] = [
     {
         "account_id": "xhs_post_1",
@@ -24,7 +24,7 @@ POSTER_ACCOUNTS: List[Dict[str, Any]] = [
         "enabled": True,
         "resume_after": "",
     },
-    # 第二个发送号示例（扫码登录后取消注释即可轮流发送）：
+    # 第二个发送号示例（扫码登录后取消注释即可加入发评池）：
     # {
     #     "account_id": "xhs_post_2",
     #     "platform": "xiaohongshu",
@@ -37,27 +37,29 @@ POSTER_ACCOUNTS: List[Dict[str, Any]] = [
 # 观察号发现同一账号最近已裁决评论连续 N 条被折叠不可见，自动暂停跳过该账号
 CONSECUTIVE_FOLDED_LIMIT = 2
 
-# 1. 搜帖配置
+# 1. 搜帖配置（COLLECT_TARGET_COMMENTS 仅控制停止继续下拉翻页的阈值，不截断已从接口拉回的评论）
 SEARCH_SORT = "latest"
 COLLECT_LIMIT = 5
-COLLECT_MAX_COMMENTS = 20
+COLLECT_TARGET_COMMENTS = 100
 COLLECT_DOWNLOAD_MEDIA = False
 COLLECT_HEADLESS = True
 COLLECT_INTERVAL_SEC = 1800
 
-# 2. 观察号巡逻配置
-PATROL_LIMIT = 10
-VERIFY_MAX_COMMENTS = 80
+# 2. 观察号巡逻配置（全量巡逻近 N 小时内发出及尚未首查的已发评论，按时间排序，不截断条数）
+PATROL_WINDOW_HOURS = 24
+PATROL_TARGET_COMMENTS = 100
 PATROL_HEADLESS = True
 PATROL_INTERVAL_SEC = 1800
 
-# 3. 离线 AI 生成配置
-GENERATE_LIMIT = 10
+# 3. 离线 AI 生成配置（全量处理待处理帖子，不设单轮上限；两阶段初筛降低调用成本）
+BATCH_SCREEN_SIZE = 15
+INCREMENTAL_COMMENT_MIN_DELTA = 5
 POST_BODY_MAX_CHARS = 2000
+SCREEN_MODEL_GROUP = "low"
+REPLY_MODEL_GROUP = "medium"
 GENERATE_INTERVAL_SEC = 1800
 
-# 4. 发评配置
-DISPATCH_LIMIT = 5
+# 4. 发评配置（0 表示每轮消耗完所有有资格账号可发的队列；领取即不可逆锁定，绝不退回重发）
+DISPATCH_LIMIT = 0
 DISPATCH_HEADLESS = False
-STALE_SENDING_TIMEOUT_SEC = 600
 DISPATCH_INTERVAL_SEC = 300

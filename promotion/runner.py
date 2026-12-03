@@ -2,13 +2,14 @@
 """
 独立推广工作台调度入口 (`promotion/runner.py`)
 ==============================================
-直接驱动 4 个并行独立任务 (`collect` / `patrol` / `generate` / `dispatch`) 及扫码登录检查：
-  python promotion/runner.py                         # 查看中文运行总览（默认安全只读）
-  python promotion/runner.py --daemon                # 启动 4 个独立并行线程各自按周期运行
-  python promotion/runner.py --once --dry-run        # 单次全链路试跑（发评仅预演）
-  python promotion/runner.py --once --tasks generate # 单次运行指定任务
-  python promotion/runner.py --login xhs_post_1      # 打开有头浏览器扫码登录指定账号目录
-  python promotion/runner.py --check-account         # 检测观察号登录态与风控态
+驱动 4 个并行独立任务 (`collect` / `patrol` / `generate` / `dispatch`) 及单独分支调试：
+  python promotion/runner.py                                    # 查看中文运行总览（默认只读）
+  python promotion/runner.py --daemon                           # 启动 4 个独立并行线程各自按周期运行
+  python promotion/runner.py --once --dry-run                   # 单次全链路试跑（发评仅预演）
+  python promotion/runner.py --once --tasks generate_posts      # 仅跑分支 A（批量初筛→单帖精写）
+  python promotion/runner.py --once --tasks generate_followups  # 仅跑分支 B（追问独立生成）
+  python promotion/runner.py --login xhs_post_1                 # 打开有头浏览器扫码登录
+  python promotion/runner.py --check-account                    # 检查观察号登录态与风控态
 """
 import argparse
 import json
@@ -29,6 +30,7 @@ from common.common_utils import DEFAULT_SESSION_ROOT
 from common.daemon import run_daemon_loop
 from platforms.xhs_actions import XhsClient
 from promotion.config import (
+    BATCH_SCREEN_SIZE,
     COLLECT_HEADLESS,
     COLLECT_INTERVAL_SEC,
     COLLECT_LIMIT,
@@ -37,11 +39,11 @@ from promotion.config import (
     DISPATCH_INTERVAL_SEC,
     DISPATCH_LIMIT,
     GENERATE_INTERVAL_SEC,
-    GENERATE_LIMIT,
+    INCREMENTAL_COMMENT_MIN_DELTA,
     OBSERVER_USER_DATA_DIR,
     PATROL_HEADLESS,
     PATROL_INTERVAL_SEC,
-    PATROL_LIMIT,
+    PATROL_WINDOW_HOURS,
     PLATFORM,
     POSTER_ACCOUNTS,
 )
@@ -50,11 +52,14 @@ from promotion.workers import (
     _get_logger,
     collect_posts,
     dispatch_replies,
+    generate_followup_replies,
+    generate_post_replies,
     generate_replies,
     patrol_comments,
 )
 
 ALL_PROMO_TASKS: Tuple[str, ...] = ("collect", "patrol", "generate", "dispatch")
+VALID_TASK_NAMES: Tuple[str, ...] = ("collect", "patrol", "generate", "generate_posts", "generate_followups", "dispatch")
 
 
 def _normalize_tasks(tasks: Optional[Sequence[str]]) -> List[str]:
@@ -65,8 +70,8 @@ def _normalize_tasks(tasks: Optional[Sequence[str]]) -> List[str]:
         name = str(t or "").strip().lower()
         if not name:
             continue
-        if name not in ALL_PROMO_TASKS:
-            raise ValueError(f"未知推广任务 `{name}`，可选: {', '.join(ALL_PROMO_TASKS)}")
+        if name not in VALID_TASK_NAMES:
+            raise ValueError(f"未知推广任务 `{name}`，可选: {', '.join(VALID_TASK_NAMES)}")
         if name not in out:
             out.append(name)
     return out or list(ALL_PROMO_TASKS)
@@ -82,15 +87,18 @@ def run_once(
     consecutive_folded_limit: int = CONSECUTIVE_FOLDED_LIMIT,
     dry_run: bool = False,
     collect_limit: int = COLLECT_LIMIT,
-    patrol_limit: int = PATROL_LIMIT,
-    generate_limit: int = GENERATE_LIMIT,
+    patrol_window_hours: int = PATROL_WINDOW_HOURS,
+    batch_size: int = BATCH_SCREEN_SIZE,
+    incremental_min_delta: int = INCREMENTAL_COMMENT_MIN_DELTA,
     dispatch_limit: int = DISPATCH_LIMIT,
     collect_headless: bool = COLLECT_HEADLESS,
     patrol_headless: bool = PATROL_HEADLESS,
     dispatch_headless: bool = DISPATCH_HEADLESS,
     now_ts: Optional[int] = None,
     harvest_fn: Optional[Callable[..., Dict[str, Any]]] = None,
-    llm_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
+    screen_llm_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
+    reply_llm_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
+    followup_llm_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
     xhs_client: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """按选定模块列表单次执行各独立任务。"""
@@ -113,7 +121,7 @@ def run_once(
             platform=plat,
             observer_user_data_dir=observer_user_data_dir,
             poster_accounts=poster_accounts,
-            limit=patrol_limit,
+            window_hours=patrol_window_hours,
             headless=patrol_headless,
             now_ts=now_ts,
             xhs_client=xhs_client,
@@ -122,10 +130,31 @@ def run_once(
         result["generate"] = generate_replies(
             store,
             platform=plat,
-            limit=generate_limit,
+            batch_size=batch_size,
+            incremental_min_delta=incremental_min_delta,
             now_ts=now_ts,
-            llm_fn=llm_fn,
+            screen_llm_fn=screen_llm_fn,
+            reply_llm_fn=reply_llm_fn,
+            followup_llm_fn=followup_llm_fn,
         )
+    else:
+        if "generate_posts" in eff_tasks:
+            result["generate_posts"] = generate_post_replies(
+                store,
+                platform=plat,
+                batch_size=batch_size,
+                incremental_min_delta=incremental_min_delta,
+                now_ts=now_ts,
+                screen_llm_fn=screen_llm_fn,
+                reply_llm_fn=reply_llm_fn,
+            )
+        if "generate_followups" in eff_tasks:
+            result["generate_followups"] = generate_followup_replies(
+                store,
+                platform=plat,
+                now_ts=now_ts,
+                followup_llm_fn=followup_llm_fn or reply_llm_fn,
+            )
     if "dispatch" in eff_tasks:
         result["dispatch"] = dispatch_replies(
             store,
@@ -152,7 +181,9 @@ def run_parallel_workers(
     max_rounds_per_task: int = 0,
     stop_event: Optional[threading.Event] = None,
     harvest_fn: Optional[Callable[..., Dict[str, Any]]] = None,
-    llm_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
+    screen_llm_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
+    reply_llm_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
+    followup_llm_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
     xhs_client: Optional[Any] = None,
 ) -> Dict[str, int]:
     """为各选定任务启动独立并行守护线程，各自按周期独立运行。"""
@@ -165,6 +196,8 @@ def run_parallel_workers(
         "collect": COLLECT_INTERVAL_SEC,
         "patrol": PATROL_INTERVAL_SEC,
         "generate": GENERATE_INTERVAL_SEC,
+        "generate_posts": GENERATE_INTERVAL_SEC,
+        "generate_followups": GENERATE_INTERVAL_SEC,
         "dispatch": DISPATCH_INTERVAL_SEC,
     }
     if intervals:
@@ -186,7 +219,9 @@ def run_parallel_workers(
                     consecutive_folded_limit=consecutive_folded_limit,
                     now_ts=int(time.time()),
                     harvest_fn=harvest_fn,
-                    llm_fn=llm_fn,
+                    screen_llm_fn=screen_llm_fn,
+                    reply_llm_fn=reply_llm_fn,
+                    followup_llm_fn=followup_llm_fn,
                     xhs_client=xhs_client,
                 )
             logger.info(f"[parallel:{task_name} round={round_idx}] {json.dumps(out, ensure_ascii=False)}")
@@ -227,18 +262,34 @@ def format_status_report(report: Dict[str, Any]) -> str:
     act_st = report.get("actions_by_status") or {}
     vis = report.get("sent_visibility") or {}
     accounts = report.get("accounts") or []
-    incoming = report.get("incoming_comments") or []
+    followups = report.get("pending_followups") or []
 
     lines: List[str] = [
         f"=== 推广工作台总览 ({report.get('source', 'all')}) @ {report.get('checked_at', '')} ===",
         f"1. 选品库 (promo_items): 共 {items.get('total', 0)} 个标的，启用中 {items.get('enabled', 0)} 个",
-        f"2. 推广帖子台账 (promo_posts): 已扫描 {posts.get('total', 0)} 篇（命中可推 {posts.get('matched', 0)} / 跳过 {posts.get('skipped', 0)}）",
-        f"3. 评论队列: 待发送={act_st.get('ready', 0)} | 发送中={act_st.get('sending', 0)} | 已发送={act_st.get('sent', 0)} | 失败={act_st.get('failed', 0)}",
-        f"4. 观察号巡逻结果: 待查={vis.get('unchecked', 0)} | 公开可见={vis.get('visible', 0)} | 已折叠={vis.get('folded', 0)} | 暂未决={vis.get('inconclusive', 0)}",
-        f"5. 巡逻新发现待判断回复我方评论的网友: {report.get('incoming_comments_count', 0)} 条",
+        (
+            f"2. 推广帖子台账 (promo_posts): 已建档 {posts.get('total', 0)} 篇"
+            f"（初筛过={posts.get('screen_passed', 0)} / 初筛未过={posts.get('screen_rejected', 0)}"
+            f" | 命中可推={posts.get('matched', 0)} / 跳过={posts.get('skipped', 0)}）"
+        ),
+        (
+            "3. 评论队列: "
+            f"待发送={act_st.get('ready', 0)} | "
+            f"已领用锁定={act_st.get('claimed', 0)} | "
+            f"已发送={act_st.get('sent', 0)} | "
+            f"已失败停发={act_st.get('failed', 0)}"
+        ),
+        (
+            "4. 观察号全量巡逻结果: "
+            f"待查={vis.get('unchecked', 0)} | "
+            f"公开可见={vis.get('visible', 0)} | "
+            f"已折叠={vis.get('folded', 0)} | "
+            f"暂未决={vis.get('inconclusive', 0)}"
+        ),
+        f"5. 待分支 B 独立判断的追问回复: {report.get('pending_followups_count', 0)} 条",
     ]
-    for inc in incoming[:5]:
-        lines.append(f"   - [{inc.get('post_title') or inc.get('post_key')}] {inc.get('author_name') or '网友'}: {inc.get('content')}")
+    for fw in followups[:5]:
+        lines.append(f"   - [{fw.get('post_title') or fw.get('post_key')}] {fw.get('author_name') or '网友'}: {fw.get('content')}")
 
     lines.append("6. 发评账号状态:")
     if not accounts:
@@ -275,7 +326,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     mode.add_argument("--login", metavar="ACCOUNT_OR_DIR", help="打开浏览器扫码登录（可填账号ID或目录名，如 xhs_post_1）")
     mode.add_argument("--check-account", nargs="?", const="", metavar="ACCOUNT_OR_DIR", help="检查账号登录态（默认观察号）")
 
-    parser.add_argument("--tasks", default=",".join(ALL_PROMO_TASKS), help="任务列表: collect,patrol,generate,dispatch")
+    parser.add_argument("--tasks", default=",".join(ALL_PROMO_TASKS), help="任务列表: collect,patrol,generate,generate_posts,generate_followups,dispatch")
     parser.add_argument("--platform", default=PLATFORM, help="指定平台（默认 xiaohongshu）")
     parser.add_argument("--dry-run", action="store_true", help="与 --once 联用：发评仅预演不真实点击发送")
     parser.add_argument("--headless", action="store_true", help="发评与检查也采用无头模式")
