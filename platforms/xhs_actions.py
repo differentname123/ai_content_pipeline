@@ -825,6 +825,7 @@ class XhsClient:
         tracker: Dict[str, Any] = {
             "user_me": None,
             "search_payloads": [],
+            "search_filter_ready": False,
             "feed_payloads": [],
             "comment_payloads": [],
             "top_comment_payloads": [],
@@ -871,6 +872,8 @@ class XhsClient:
                 tracker["user_me"] = body
             elif "/search/notes" in endpoint:
                 tracker["search_payloads"].append(body)
+            elif "/search/filter" in endpoint and status == 200:
+                tracker["search_filter_ready"] = True
             elif "/feed" in endpoint:
                 tracker["feed_payloads"].append(body)
             elif "/comment/page" in endpoint:
@@ -1231,7 +1234,7 @@ class XhsClient:
         except Exception as exc:
             return {"ok": False, "platform": self.platform_code, "items": [], "error_code": "BROWSER_ERROR", "message": str(exc)}
 
-    def _apply_search_filters(self, page: Any, tracker: Dict[str, Any], sort: str, note_type: str) -> None:
+    def _apply_search_filters(self, page: Any, tracker: Dict[str, Any], sort: str, note_type: str) -> bool:
         sort_map = {
             "latest": "最新",
             "time_descending": "最新",
@@ -1245,34 +1248,167 @@ class XhsClient:
         if note_type in type_map:
             target_labels.append(type_map[note_type])
         if not target_labels:
-            return
+            return False
 
-        filter_btn = page.locator("div.filter, button:has-text('筛选'), span:has-text('筛选')").first
-        try:
-            if filter_btn.count() > 0 and filter_btn.is_visible():
-                filter_btn.hover()
-                page.wait_for_timeout(300)
-        except Exception:
-            pass
+        def _ensure_filter_panel_open() -> bool:
+            panel = page.locator("div.filter-panel").first
+            try:
+                if panel.count() > 0 and panel.is_visible():
+                    return True
+            except Exception:
+                pass
 
-        for label in target_labels:
-            candidates = [label, "最热", "热度"] if label == "最多点赞" else [label]
-            clicked = False
-            for cand in candidates:
-                loc = page.locator(f"text={cand}").first
+            try:
+                if hasattr(page, "wait_for_load_state"):
+                    page.wait_for_load_state("domcontentloaded", timeout=3000)
+            except Exception:
+                pass
+
+            filter_btn = page.locator("div.filter, button:has-text('筛选'), span:has-text('筛选')").first
+            try:
+                if hasattr(filter_btn, "wait_for"):
+                    filter_btn.wait_for(state="visible", timeout=3000)
+                if filter_btn.count() == 0:
+                    return False
+                page.wait_for_timeout(250)
+            except Exception:
+                pass
+
+            for attempt in range(3):
                 try:
-                    if loc.count() > 0 and loc.is_visible():
+                    if hasattr(page, "mouse"):
+                        page.mouse.move(10, 10)
+                        page.wait_for_timeout(150)
+                    filter_btn.hover()
+                    if hasattr(panel, "wait_for"):
+                        panel.wait_for(state="visible", timeout=1500)
+                    else:
+                        page.wait_for_timeout(300)
+                    if panel.count() > 0 and panel.is_visible():
+                        return True
+                except Exception:
+                    pass
+                if attempt < 2:
+                    try:
+                        page.wait_for_timeout(350)
+                    except Exception:
+                        pass
+
+            for fallback_kind in ("mouseenter", "click"):
+                try:
+                    if fallback_kind == "mouseenter":
+                        if not hasattr(filter_btn, "dispatch_event"):
+                            continue
+                        filter_btn.dispatch_event("mouseenter")
+                    else:
+                        filter_btn.click()
+                    if hasattr(panel, "wait_for"):
+                        panel.wait_for(state="visible", timeout=1000)
+                    else:
+                        page.wait_for_timeout(300)
+                    if panel.count() > 0 and panel.is_visible():
+                        return True
+                except Exception:
+                    continue
+            try:
+                return bool(panel.count() > 0 and panel.is_visible())
+            except Exception:
+                return False
+
+        def _is_not_honeypot(opt: Any) -> bool:
+            try:
+                if hasattr(opt, "evaluate"):
+                    blocked = opt.evaluate(
+                        """el => {
+                            let cur = el;
+                            while (cur && cur.nodeType === 1) {
+                                if (
+                                    cur.getAttribute('aria-hidden') === 'true'
+                                    || cur.hasAttribute('button-hp-installed')
+                                    || cur.hasAttribute('data-hp-kind')
+                                ) {
+                                    return true;
+                                }
+                                cur = cur.parentElement;
+                            }
+                            return false;
+                        }"""
+                    )
+                    return not bool(blocked)
+            except Exception:
+                pass
+            return True
+
+        def _find_real_filter_option(cand: str) -> Any:
+            panel_tags = page.locator(
+                "div.filter-panel div.tags:not([aria-hidden='true']):not([button-hp-installed]):not([data-hp-kind])"
+            )
+            locators = [
+                panel_tags.filter(has=page.locator(f"span:text-is('{cand}')")),
+                page.locator(
+                    f"div.filter-panel :not([aria-hidden='true']):not([button-hp-installed]):not([data-hp-kind]):text-is('{cand}')"
+                ),
+            ]
+            has_filter_dropdown = False
+            try:
+                has_filter_dropdown = page.locator("div.filter").count() > 0
+            except Exception:
+                has_filter_dropdown = False
+            if not has_filter_dropdown:
+                locators.append(
+                    page.locator(
+                        f":not([aria-hidden='true']):not([button-hp-installed]):not([data-hp-kind]):text-is('{cand}')"
+                    )
+                )
+            for loc in locators:
+                try:
+                    cnt = loc.count()
+                    for idx in range(cnt):
+                        opt = loc.nth(idx)
+                        if opt.is_visible() and _is_not_honeypot(opt):
+                            return opt
+                except Exception:
+                    continue
+            return None
+
+        def _click_option_safe(opt: Any) -> None:
+            try:
+                opt.click(timeout=5000)
+            except TypeError:
+                opt.click()
+
+        applied_any = False
+        for label in target_labels:
+            _ensure_filter_panel_open()
+            candidates = [label, "最热", "热度"] if label == "最多点赞" else [label]
+            switched = False
+            for cand in candidates:
+                for click_try in range(2):
+                    if click_try > 0:
+                        _ensure_filter_panel_open()
+                    opt = _find_real_filter_option(cand)
+                    if opt is None:
+                        continue
+                    try:
                         before_count = len(tracker["search_payloads"])
-                        loc.click()
-                        clicked = True
+                        _click_option_safe(opt)
                         deadline = time.monotonic() + 6.0
                         while time.monotonic() < deadline and len(tracker["search_payloads"]) == before_count:
                             page.wait_for_timeout(200)
-                        break
-                except Exception:
-                    continue
-            if clicked:
-                human_pause(0.4, 0.8)
+                        if len(tracker["search_payloads"]) > before_count:
+                            tracker["search_payloads"] = tracker["search_payloads"][before_count:]
+                            switched = True
+                            applied_any = True
+                            logger.info(f"[小红书动作] 已切换搜索筛选「{cand}」(收到新搜索响应)")
+                            human_pause(0.4, 0.8)
+                            break
+                    except Exception:
+                        continue
+                if switched:
+                    break
+            if not switched:
+                logger.warning(f"[小红书动作] 搜索筛选「{label}」未触发新搜索请求，可能仍停留在默认排序")
+        return applied_any
 
     def search_notes(
         self,
@@ -1324,10 +1460,32 @@ class XhsClient:
                     }
 
                 if sort not in ("", "general") or note_type not in ("", "all"):
-                    prev_len = len(tracker["search_payloads"])
-                    self._apply_search_filters(page, tracker, sort=sort, note_type=note_type)
-                    if len(tracker["search_payloads"]) > prev_len:
-                        tracker["search_payloads"] = tracker["search_payloads"][prev_len:]
+                    filter_dl = time.monotonic() + 3.0
+                    while time.monotonic() < filter_dl and not tracker.get("search_filter_ready"):
+                        page.wait_for_timeout(200)
+                    applied = self._apply_search_filters(page, tracker, sort=sort, note_type=note_type)
+                    if not applied:
+                        logger.info(f"[小红书动作] 搜索筛选菜单未就绪（疑似筛选接口偶发超时），刷新搜索页重试一次「{kw}」...")
+                        reload_mark = len(tracker["search_payloads"])
+                        tracker["search_filter_ready"] = False
+                        try:
+                            self._goto_resilient(page, target_url, timeout=30000)
+                            dl_reload = time.monotonic() + 12.0
+                            while time.monotonic() < dl_reload:
+                                if len(tracker["search_payloads"]) > reload_mark:
+                                    break
+                                r_err, _ = self._check_risk_or_offline(page, tracker)
+                                if r_err:
+                                    break
+                                page.wait_for_timeout(250)
+                            filter_dl2 = time.monotonic() + 3.0
+                            while time.monotonic() < filter_dl2 and not tracker.get("search_filter_ready"):
+                                page.wait_for_timeout(200)
+                            r_err2, _ = self._check_risk_or_offline(page, tracker)
+                            if not r_err2:
+                                self._apply_search_filters(page, tracker, sort=sort, note_type=note_type)
+                        except Exception as exc:
+                            logger.warning(f"[小红书动作] 刷新搜索页重试筛选失败「{kw}」: {exc}")
 
                 collected: List[Dict[str, Any]] = []
                 seen_ids: set[str] = set()

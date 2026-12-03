@@ -403,6 +403,111 @@ class TestXiaohongshuMigrationAndUnifiedSchema(unittest.TestCase):
         finally:
             env.close()
 
+    def test_apply_search_filters_skips_honeypot_and_slices_preclick_payloads(self) -> None:
+        clicks: list[str] = []
+        tracker = {
+            "search_payloads": [
+                {"source": "init_general_p1"},
+            ]
+        }
+
+        class _FakeNode:
+            def __init__(self, *, visible=True, honeypot=False, on_click=None, on_hover=None) -> None:
+                self._visible = visible
+                self._honeypot = honeypot
+                self._on_click = on_click
+                self._on_hover = on_hover
+
+            @property
+            def first(self):
+                return self
+
+            def count(self) -> int:
+                return 1
+
+            def nth(self, _idx: int):
+                return self
+
+            def is_visible(self) -> bool:
+                return self._visible
+
+            def wait_for(self, **_kwargs) -> None:
+                return None
+
+            def hover(self) -> None:
+                if self._on_hover:
+                    self._on_hover()
+
+            def click(self) -> None:
+                if self._on_click:
+                    self._on_click()
+
+            def evaluate(self, _script: str):
+                return self._honeypot
+
+            def filter(self, **_kwargs):
+                return self
+
+        class _FakeLocatorList:
+            def __init__(self, nodes) -> None:
+                self._nodes = nodes
+
+            @property
+            def first(self):
+                return self._nodes[0] if self._nodes else _FakeNode(visible=False)
+
+            def count(self) -> int:
+                return len(self._nodes)
+
+            def nth(self, idx: int):
+                return self._nodes[idx]
+
+            def filter(self, **_kwargs):
+                return self
+
+        state = {"panel_open": False}
+
+        def _hover_open() -> None:
+            state["panel_open"] = True
+            # Simulate auto-loaded page=2 general payload arriving during hover before click!
+            tracker["search_payloads"].append({"source": "late_general_p2"})
+
+        decoy_node = _FakeNode(
+            visible=True,
+            honeypot=True,
+            on_click=lambda: clicks.append("decoy"),
+        )
+        real_node = _FakeNode(
+            visible=True,
+            honeypot=False,
+            on_click=lambda: (
+                clicks.append("real"),
+                tracker["search_payloads"].append({"source": "latest_filtered_p1"}),
+            ),
+        )
+        filter_btn = _FakeNode(visible=True, on_hover=_hover_open)
+
+        class _FakePage:
+            def wait_for_timeout(self, _ms: int) -> None:
+                return None
+
+            def locator(self, selector: str):
+                if selector == "div.filter-panel":
+                    return _FakeNode(visible=state["panel_open"])
+                if selector.startswith("div.filter,"):
+                    return filter_btn
+                if "div.filter-panel div.tags:not(" in selector:
+                    return _FakeLocatorList([decoy_node, real_node])
+                if ":text-is(" in selector:
+                    return _FakeLocatorList([real_node] if "latest" in selector or "最新" in selector else [])
+                return _FakeLocatorList([])
+
+        client = XhsClient()
+        applied = client._apply_search_filters(_FakePage(), tracker, sort="latest", note_type="all")
+        self.assertTrue(applied)
+        self.assertEqual(clicks, ["real"])
+        self.assertEqual(tracker["search_payloads"], [{"source": "latest_filtered_p1"}])
+
 
 class _FakeXhsClient:
     def __init__(self, *, fail_dir_token: str = "") -> None:
@@ -980,6 +1085,11 @@ class TestPromotionDecoupledModules(unittest.TestCase):
         summary_text = format_status_report(report)
         self.assertIn("推广工作台总览", summary_text)
         self.assertIn("acc_1", summary_text)
+
+        import promotion.runner as runner_mod
+        self.assertEqual(runner_mod.RUN_MODE, "daemon")
+        self.assertEqual(runner_mod.RUN_TASKS, ["collect", "patrol", "generate"])
+        self.assertNotIn("dispatch", runner_mod.RUN_TASKS)
 
 
 if __name__ == "__main__":

@@ -62,12 +62,12 @@ VALID_TASK_NAMES: Tuple[str, ...] = ("collect", "patrol", "generate", "generate_
 # ==============================================================================
 
 # 运行模式：
-# - "once"          : 单次跑完下面 RUN_TASKS 勾选的任务（当前默认，跑完顺带打印中文总览）
-# - "daemon"        : 启动独立并行守护线程，按各自周期持续自动循环运行
+# - "daemon"        : 启动独立并行守护线程，按各自周期持续自动循环运行（默认）
+# - "once"          : 只单次跑完下面 RUN_TASKS 勾选的任务后退出（跑完顺带打印中文总览）
 # - "status"        : 只看中文运行总览（只读不运行任务）
 # - "check_account" : 检查账号登录态与风控状态
 # - "login"         : 打开有头浏览器扫码登录账号
-RUN_MODE = "once"
+RUN_MODE = "daemon"
 
 # 当前要启动的任务列表（已去掉 "dispatch" 发评任务，只跑搜帖、巡逻、生成三个任务）：
 # 可选: "collect" (搜帖), "patrol" (巡逻), "generate" (生成全部分支),
@@ -211,6 +211,10 @@ def run_parallel_workers(
     poster_accounts: Sequence[Dict[str, Any]] = tuple(POSTER_ACCOUNTS),
     observer_user_data_dir: str = OBSERVER_USER_DATA_DIR,
     consecutive_folded_limit: int = CONSECUTIVE_FOLDED_LIMIT,
+    dry_run: bool = False,
+    collect_headless: bool = COLLECT_HEADLESS,
+    patrol_headless: bool = PATROL_HEADLESS,
+    dispatch_headless: bool = DISPATCH_HEADLESS,
     intervals: Optional[Dict[str, int]] = None,
     max_rounds_per_task: int = 0,
     stop_event: Optional[threading.Event] = None,
@@ -255,6 +259,10 @@ def run_parallel_workers(
                     poster_accounts=poster_accounts,
                     observer_user_data_dir=observer_user_data_dir,
                     consecutive_folded_limit=consecutive_folded_limit,
+                    dry_run=dry_run,
+                    collect_headless=collect_headless,
+                    patrol_headless=patrol_headless,
+                    dispatch_headless=dispatch_headless,
                     now_ts=int(time.time()),
                     harvest_fn=harvest_fn,
                     screen_llm_fn=screen_llm_fn,
@@ -263,6 +271,11 @@ def run_parallel_workers(
                     xhs_client=xhs_client,
                 )
             logger.info(f"[parallel:{task_name} round={round_idx}] {json.dumps(out, ensure_ascii=False)}")
+            if max_rounds_per_task == 0 or round_idx < max_rounds_per_task:
+                wait_min = round(default_intervals[task_name] / 60.0, 1)
+                logger.info(
+                    f"[推广守护:{task_name}] 第 {round_idx} 轮已完成 | 休眠约 {wait_min} 分钟（±10% 抖动）后自动开始下一轮..."
+                )
             return out
 
         def _thread_target() -> None:
@@ -411,7 +424,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0 if res.get("online") else 1
 
     if eff_mode == "daemon":
-        run_parallel_workers(tasks=selected_tasks, platform=args.platform)
+        run_parallel_workers(
+            tasks=selected_tasks,
+            platform=args.platform,
+            dry_run=eff_dry_run,
+            collect_headless=True if eff_headless else COLLECT_HEADLESS,
+            patrol_headless=True if eff_headless else PATROL_HEADLESS,
+            dispatch_headless=True if eff_headless else DISPATCH_HEADLESS,
+        )
         return 0
 
     with PromoStore() as store:
