@@ -2,17 +2,11 @@
 """
 独立推广工作台调度入口 (`promotion/runner.py`)
 ==============================================
-驱动 4 个并行独立任务 (`collect` / `patrol` / `generate` / `dispatch`) 及单独分支调试：
-  python promotion/runner.py                                    # 查看中文运行总览（默认只读）
-  python promotion/runner.py --daemon                           # 启动 4 个独立并行线程各自按周期运行
-  python promotion/runner.py --once --dry-run                   # 单次全链路试跑（发评仅预演）
-  python promotion/runner.py --once --tasks generate_posts      # 仅跑分支 A（批量初筛→单帖精写）
-  python promotion/runner.py --once --tasks generate_followups  # 仅跑分支 B（追问独立生成）
-  python promotion/runner.py --login xhs_post_1                 # 打开有头浏览器扫码登录
-  python promotion/runner.py --check-account                    # 检查观察号登录态与风控态
+无需命令行参数：直接修改下方【运行配置区】后点击运行本文件，即可按所选任务启动。
 """
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 import threading
@@ -21,6 +15,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8")
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
@@ -60,6 +56,30 @@ from promotion.workers import (
 
 ALL_PROMO_TASKS: Tuple[str, ...] = ("collect", "patrol", "generate", "dispatch")
 VALID_TASK_NAMES: Tuple[str, ...] = ("collect", "patrol", "generate", "generate_posts", "generate_followups", "dispatch")
+
+# ==============================================================================
+# 【运行配置区】直接修改下方变量后运行本文件即可，无需任何命令行参数
+# ==============================================================================
+
+# 运行模式：
+# - "once"          : 单次跑完下面 RUN_TASKS 勾选的任务（当前默认，跑完顺带打印中文总览）
+# - "daemon"        : 启动独立并行守护线程，按各自周期持续自动循环运行
+# - "status"        : 只看中文运行总览（只读不运行任务）
+# - "check_account" : 检查账号登录态与风控状态
+# - "login"         : 打开有头浏览器扫码登录账号
+RUN_MODE = "once"
+
+# 当前要启动的任务列表（已去掉 "dispatch" 发评任务，只跑搜帖、巡逻、生成三个任务）：
+# 可选: "collect" (搜帖), "patrol" (巡逻), "generate" (生成全部分支),
+#       "generate_posts" (仅分支A), "generate_followups" (仅分支B), "dispatch" (发评)
+RUN_TASKS: List[str] = ["collect", "patrol", "generate"]
+
+# 额外开关：
+DRY_RUN = False             # 仅当包含 "dispatch" 时生效：True=预演不真实点击发送
+FORCE_HEADLESS = False      # 是否强制全部采用无头隐身浏览器
+LOGIN_OR_CHECK_TARGET = ""  # "login" / "check_account" 的目标账号（留空=默认观察号，可填 "xhs_post_1" 等）
+
+# ==============================================================================
 
 
 def _normalize_tasks(tasks: Optional[Sequence[str]]) -> List[str]:
@@ -104,41 +124,53 @@ def run_once(
     """按选定模块列表单次执行各独立任务。"""
     eff_tasks = _normalize_tasks(tasks)
     plat = str(platform or PLATFORM).strip().lower()
+    logger = _get_logger()
     result: Dict[str, Any] = {"ok": True, "tasks": eff_tasks, "platform": plat, "dry_run": bool(dry_run)}
+    task_labels = {
+        "collect": "搜帖 (collect)",
+        "patrol": "观察号巡逻 (patrol)",
+        "generate": "离线生成全分支 (generate)",
+        "generate_posts": "离线生成分支A (generate_posts)",
+        "generate_followups": "离线生成分支B (generate_followups)",
+        "dispatch": "发评队列消耗 (dispatch)",
+    }
 
-    if "collect" in eff_tasks:
-        result["collect"] = collect_posts(
-            store,
-            platform=plat,
-            limit=collect_limit,
-            headless=collect_headless,
-            observer_user_data_dir=observer_user_data_dir,
-            harvest_fn=harvest_fn,
-        )
-    if "patrol" in eff_tasks:
-        result["patrol"] = patrol_comments(
-            store,
-            platform=plat,
-            observer_user_data_dir=observer_user_data_dir,
-            poster_accounts=poster_accounts,
-            window_hours=patrol_window_hours,
-            headless=patrol_headless,
-            now_ts=now_ts,
-            xhs_client=xhs_client,
-        )
-    if "generate" in eff_tasks:
-        result["generate"] = generate_replies(
-            store,
-            platform=plat,
-            batch_size=batch_size,
-            incremental_min_delta=incremental_min_delta,
-            now_ts=now_ts,
-            screen_llm_fn=screen_llm_fn,
-            reply_llm_fn=reply_llm_fn,
-            followup_llm_fn=followup_llm_fn,
-        )
-    else:
-        if "generate_posts" in eff_tasks:
+    for step_idx, task_name in enumerate(eff_tasks, start=1):
+        label = task_labels.get(task_name, task_name)
+        logger.info(f"[推广调度] [{step_idx}/{len(eff_tasks)}] >>> 开始执行: {label}")
+        t0 = time.monotonic()
+        if task_name == "collect":
+            result["collect"] = collect_posts(
+                store,
+                platform=plat,
+                limit=collect_limit,
+                headless=collect_headless,
+                observer_user_data_dir=observer_user_data_dir,
+                harvest_fn=harvest_fn,
+            )
+        elif task_name == "patrol":
+            result["patrol"] = patrol_comments(
+                store,
+                platform=plat,
+                observer_user_data_dir=observer_user_data_dir,
+                poster_accounts=poster_accounts,
+                window_hours=patrol_window_hours,
+                headless=patrol_headless,
+                now_ts=now_ts,
+                xhs_client=xhs_client,
+            )
+        elif task_name == "generate":
+            result["generate"] = generate_replies(
+                store,
+                platform=plat,
+                batch_size=batch_size,
+                incremental_min_delta=incremental_min_delta,
+                now_ts=now_ts,
+                screen_llm_fn=screen_llm_fn,
+                reply_llm_fn=reply_llm_fn,
+                followup_llm_fn=followup_llm_fn,
+            )
+        elif task_name == "generate_posts":
             result["generate_posts"] = generate_post_replies(
                 store,
                 platform=plat,
@@ -148,25 +180,27 @@ def run_once(
                 screen_llm_fn=screen_llm_fn,
                 reply_llm_fn=reply_llm_fn,
             )
-        if "generate_followups" in eff_tasks:
+        elif task_name == "generate_followups":
             result["generate_followups"] = generate_followup_replies(
                 store,
                 platform=plat,
                 now_ts=now_ts,
                 followup_llm_fn=followup_llm_fn or reply_llm_fn,
             )
-    if "dispatch" in eff_tasks:
-        result["dispatch"] = dispatch_replies(
-            store,
-            platform=plat,
-            poster_accounts=poster_accounts,
-            limit=dispatch_limit,
-            consecutive_folded_limit=consecutive_folded_limit,
-            dry_run=dry_run,
-            headless=dispatch_headless,
-            now_ts=now_ts,
-            xhs_client=xhs_client,
-        )
+        elif task_name == "dispatch":
+            result["dispatch"] = dispatch_replies(
+                store,
+                platform=plat,
+                poster_accounts=poster_accounts,
+                limit=dispatch_limit,
+                consecutive_folded_limit=consecutive_folded_limit,
+                dry_run=dry_run,
+                headless=dispatch_headless,
+                now_ts=now_ts,
+                xhs_client=xhs_client,
+            )
+        logger.info(f"[推广调度] [{step_idx}/{len(eff_tasks)}] <<< 执行结束: {label} | 耗时: {round(time.monotonic() - t0, 1)}s")
+
     return result
 
 
@@ -206,6 +240,10 @@ def run_parallel_workers(
                 default_intervals[k] = max(1, int(v))
 
     rounds_done: Dict[str, int] = {t: 0 for t in eff_tasks}
+    logger.info(
+        "[推广守护] 启动并行线程 | "
+        + " | ".join(f"{t}(周期={default_intervals[t]}s)" for t in eff_tasks)
+    )
 
     def _make_worker(task_name: str):
         def _step(round_idx: int) -> Dict[str, Any]:
@@ -318,51 +356,84 @@ def _resolve_account_dir(arg_val: str) -> str:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="独立推广工作台并行调度入口 (极简 2 表架构)")
+    parser = argparse.ArgumentParser(description="独立推广工作台调度入口（直接修改顶部配置区即可运行）")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--status", action="store_true", help="查看推广总览（默认）")
+    mode.add_argument("--status", action="store_true", help="查看推广总览")
     mode.add_argument("--once", action="store_true", help="单次运行选定任务")
     mode.add_argument("--daemon", action="store_true", help="并行启动各独立守护线程各自按周期运行")
-    mode.add_argument("--login", metavar="ACCOUNT_OR_DIR", help="打开浏览器扫码登录（可填账号ID或目录名，如 xhs_post_1）")
+    mode.add_argument("--login", nargs="?", const="", metavar="ACCOUNT_OR_DIR", help="打开浏览器扫码登录")
     mode.add_argument("--check-account", nargs="?", const="", metavar="ACCOUNT_OR_DIR", help="检查账号登录态（默认观察号）")
 
-    parser.add_argument("--tasks", default=",".join(ALL_PROMO_TASKS), help="任务列表: collect,patrol,generate,generate_posts,generate_followups,dispatch")
+    parser.add_argument("--tasks", default=",".join(RUN_TASKS), help="任务列表（默认读取顶部 RUN_TASKS）")
     parser.add_argument("--platform", default=PLATFORM, help="指定平台（默认 xiaohongshu）")
-    parser.add_argument("--dry-run", action="store_true", help="与 --once 联用：发评仅预演不真实点击发送")
+    parser.add_argument("--dry-run", action="store_true", help="发评仅预演不真实点击发送")
     parser.add_argument("--headless", action="store_true", help="发评与检查也采用无头模式")
     parser.add_argument("--json", action="store_true", help="输出原始 JSON")
     args = parser.parse_args(argv)
 
-    if args.login:
-        res = XhsClient().open_for_login(_resolve_account_dir(args.login), timeout_sec=180.0)
+    if args.login is not None:
+        eff_mode = "login"
+        eff_target = args.login or LOGIN_OR_CHECK_TARGET
+    elif args.check_account is not None:
+        eff_mode = "check_account"
+        eff_target = args.check_account or LOGIN_OR_CHECK_TARGET
+    elif args.daemon:
+        eff_mode = "daemon"
+        eff_target = ""
+    elif args.once:
+        eff_mode = "once"
+        eff_target = ""
+    elif args.status:
+        eff_mode = "status"
+        eff_target = ""
+    else:
+        eff_mode = str(RUN_MODE or "once").strip().lower()
+        eff_target = LOGIN_OR_CHECK_TARGET
+
+    eff_headless = bool(args.headless or FORCE_HEADLESS)
+    eff_dry_run = bool(args.dry_run or DRY_RUN)
+    selected_tasks = [t.strip() for t in str(args.tasks or "").split(",") if t.strip()]
+    logger = _get_logger()
+    if not (eff_mode == "status" and args.json):
+        logger.info(
+            f"[推广工作台] 已启动 | 模式: {eff_mode} | 任务: {selected_tasks} | 平台: {args.platform} "
+            f"| 无头覆盖: {eff_headless} | 预演: {eff_dry_run}"
+        )
+
+    if eff_mode == "login":
+        res = XhsClient().open_for_login(_resolve_account_dir(eff_target), timeout_sec=180.0)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
 
-    if args.check_account is not None:
-        res = XhsClient().check_account_status(_resolve_account_dir(args.check_account), headless=bool(args.headless))
+    if eff_mode == "check_account":
+        res = XhsClient().check_account_status(_resolve_account_dir(eff_target), headless=eff_headless)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("online") else 1
 
-    selected_tasks = [t.strip() for t in str(args.tasks or "").split(",") if t.strip()]
-    if args.daemon:
+    if eff_mode == "daemon":
         run_parallel_workers(tasks=selected_tasks, platform=args.platform)
         return 0
 
     with PromoStore() as store:
-        if args.once:
+        if eff_mode == "once":
             res = run_once(
                 store,
                 tasks=selected_tasks,
                 platform=args.platform,
-                dry_run=args.dry_run,
-                dispatch_headless=True if args.headless else DISPATCH_HEADLESS,
+                dry_run=eff_dry_run,
+                dispatch_headless=True if eff_headless else DISPATCH_HEADLESS,
             )
             print(json.dumps(res, ensure_ascii=False, indent=2))
+            report = store.build_status_report(POSTER_ACCOUNTS, source=args.platform)
+            print("\n" + format_status_report(report))
             return 0 if res.get("ok") else 1
 
-        report = store.build_status_report(POSTER_ACCOUNTS, source=args.platform)
-        print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else format_status_report(report))
-        return 0
+        if eff_mode == "status":
+            report = store.build_status_report(POSTER_ACCOUNTS, source=args.platform)
+            print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else format_status_report(report))
+            return 0
+
+        raise ValueError(f"未知 RUN_MODE={eff_mode!r}")
 
 
 if __name__ == "__main__":

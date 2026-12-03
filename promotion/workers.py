@@ -16,7 +16,7 @@ from pathlib import Path
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from common.common_utils import DEFAULT_LOG_DIR
+from common.common_utils import setup_logger
 from common.llm_gateway import call_llm_json, render_prompt_template
 from common.post_utils import get_unified_post_text
 from platforms.harvester_runner import PLATFORM_HARVEST_CONFIGS, harvest_by_keywords
@@ -52,22 +52,7 @@ _ACCOUNT_ISSUE_CODES = frozenset({"ACCOUNT_OFFLINE", "LOCK_TIMEOUT", "RISK_CONTR
 
 
 def _get_logger() -> logging.Logger:
-    logger = logging.getLogger("promotion")
-    if not logger.handlers:
-        logger.setLevel(logging.INFO)
-        try:
-            DEFAULT_LOG_DIR.mkdir(parents=True, exist_ok=True)
-            fh = RotatingFileHandler(
-                DEFAULT_LOG_DIR / "promotion.log",
-                maxBytes=1024 * 1024,
-                backupCount=3,
-                encoding="utf-8",
-            )
-            fh.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(message)s"))
-            logger.addHandler(fh)
-        except Exception:
-            pass
-    return logger
+    return setup_logger(app_name="promotion")
 
 
 def _norm_dir(path_str: str) -> str:
@@ -153,16 +138,24 @@ def collect_posts(
     harvest_fn: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """直接读取上游在 `promo_items.keywords` 中填入的搜索词拉帖入公共原帖库（不对已拉回评论截断）。"""
+    logger = _get_logger()
+    t0 = time.monotonic()
     target_kws = (
         [str(k).strip() for k in keywords if str(k).strip()]
         if keywords
         else store.get_active_keywords(item_ids=item_ids)
     )
     if not target_kws:
+        logger.warning("[搜帖任务] 选品库 (promo_items) 中没有启用商品的搜索关键词，本轮退出")
         return {
             "ok": False,
             "message": "选品库 (promo_items) 中没有启用商品的搜索关键词 (keywords)，请先由上游填入后再拉取",
         }
+
+    logger.info(
+        f"[搜帖任务] 启动 | 平台: {platform} | 关键词({len(target_kws)}个): {target_kws} "
+        f"| 每词抓帖上限: {limit} | 评论停滚目标: {max_comments} | 无头模式: {headless} | 观察号: {observer_user_data_dir}"
+    )
 
     p_cfgs = {k: dict(v) for k, v in PLATFORM_HARVEST_CONFIGS.items()}
     xhs_cfg = dict(p_cfgs.get("xiaohongshu") or {})
@@ -193,9 +186,17 @@ def collect_posts(
         for h in p_health.values()
     )
     res["ok"] = not bool(res.get("platform_errors")) and not has_critical
+    elapsed = round(time.monotonic() - t0, 1)
     if not res["ok"] and not res.get("message"):
         alerts = res.get("ops_alerts") or []
         res["message"] = "; ".join(str(a) for a in alerts[:3]) or "平台拉取异常或观察账号处于冷却/风控状态"
+    if res["ok"]:
+        logger.info(
+            f"[搜帖任务] 完成 | 抓回总帖数: {res.get('total_posts', 0)} | 新增: {res.get('new_count', 0)} "
+            f"| 复抓更新: {res.get('updated_count', 0)} | 耗时: {elapsed}s"
+        )
+    else:
+        logger.warning(f"[搜帖任务] 异常或受限 | 原因: {res.get('message')} | 耗时: {elapsed}s")
     return {k: v for k, v in res.items() if k != "posts"}
 
 
@@ -242,12 +243,20 @@ def patrol_comments(
         "errors": [],
         "details": [],
     }
+    t0 = time.monotonic()
     synced_post_keys: set[str] = set()
+    to_patrol = store.find_actions_to_patrol(plat, window_hours=window_hours, now_ts=now)
+    logger.info(f"[巡逻任务] 启动 | 待全量巡逻评论: {len(to_patrol)} 条（近 {window_hours} 小时内及未首查）")
 
-    for post, action in store.find_actions_to_patrol(plat, window_hours=window_hours, now_ts=now):
+    for idx, (post, action) in enumerate(to_patrol, start=1):
         aid = str(action.get("sent_by_account") or "")
+        logger.info(
+            f"[巡逻任务] [{idx}/{len(to_patrol)}] 正在查岗 | 帖子: {post.get('post_title') or post['post_key']} "
+            f"| 发送号: {aid or '-'} | 动作: {action['action_id']}"
+        )
         if observer_norm and poster_dirs.get(aid) and observer_norm == poster_dirs[aid]:
             msg = f"严禁使用发评账号 ({aid}) 同目录自我巡逻，请改用独立观察号"
+            logger.warning(f"[巡逻任务] [{idx}/{len(to_patrol)}] 已拦截 | {msg}")
             summary["errors"].append(msg)
             summary["inconclusive"] += 1
             summary["details"].append(
@@ -304,11 +313,15 @@ def patrol_comments(
 
         if vis == "visible":
             summary["visible"] += 1
+            logger.info(
+                f"[巡逻任务] [{idx}/{len(to_patrol)}] 公开可见 | 点赞: {likes} | 客观楼层子回复: {rec.get('thread_replies_count', 0)} 条"
+            )
         elif vis == "folded":
             summary["folded"] += 1
-            logger.warning(f"[{plat}:{aid}] 巡逻发现评论被折叠 post={post['post_key']}: {err_msg}")
+            logger.warning(f"[巡逻任务] [{idx}/{len(to_patrol)}] 发现评论被折叠 ({aid}) post={post['post_key']}: {err_msg}")
         else:
             summary["inconclusive"] += 1
+            logger.warning(f"[巡逻任务] [{idx}/{len(to_patrol)}] 暂未决 [{err_code}] post={post['post_key']}: {err_msg}")
 
         summary["details"].append(
             {
@@ -323,6 +336,11 @@ def patrol_comments(
             }
         )
 
+    logger.info(
+        f"[巡逻任务] 完成 | 已查: {summary['checked']} | 可见: {summary['visible']} "
+        f"| 折叠: {summary['folded']} | 未决: {summary['inconclusive']} | 回写公共帖: {summary['synced_raw_posts']} "
+        f"| 耗时: {round(time.monotonic() - t0, 1)}s"
+    )
     return summary
 
 
@@ -347,10 +365,17 @@ def generate_post_replies(
     """
     plat = str(platform or PLATFORM).strip().lower()
     now = int(now_ts if now_ts is not None else time.time())
+    t0 = time.monotonic()
+    logger = _get_logger()
     enabled_items = store.list_items(enabled_only=True, limit=200)
     items_catalog_json = json.dumps(_build_item_cards_view(enabled_items), ensure_ascii=False, indent=2)
 
     work_list = store.find_posts_for_branch_a(source=plat, incremental_min_delta=incremental_min_delta)
+    new_cnt = sum(1 for w in work_list if not w.get("is_incremental"))
+    inc_cnt = len(work_list) - new_cnt
+    logger.info(
+        f"[生成任务-分支A] 启动 | 启用选品: {len(enabled_items)} 个 | 待处理原帖: {len(work_list)} 篇（新帖 {new_cnt} / 增量>= {incremental_min_delta}条评 {inc_cnt}）"
+    )
     summary: Dict[str, Any] = {
         "ok": True,
         "platform": plat,
@@ -475,8 +500,11 @@ def generate_post_replies(
     deep_queue: List[Dict[str, Any]] = []
     eff_batch = max(1, int(batch_size))
     plat_name = _PLATFORM_LABELS.get(plat, plat or "社区平台")
+    total_batches = (len(screen_queue) + eff_batch - 1) // eff_batch if screen_queue else 0
+    if screen_queue:
+        logger.info(f"[生成任务-分支A] 阶段1 批量初筛开始 | 共 {len(screen_queue)} 篇，每批 {eff_batch} 篇，分 {total_batches} 批送审大模型")
 
-    for start_idx in range(0, len(screen_queue), eff_batch):
+    for batch_idx, start_idx in enumerate(range(0, len(screen_queue), eff_batch), start=1):
         batch = screen_queue[start_idx : start_idx + eff_batch]
         batch_view = [
             {
@@ -499,6 +527,7 @@ def generate_post_replies(
             },
         )
         summary["screen_batches"] += 1
+        logger.info(f"[生成任务-分支A] [初筛批 {batch_idx}/{total_batches}] 正在调用大模型批量筛选 {len(batch)} 篇帖子...")
         parsed = _invoke_llm(
             screen_llm_fn,
             prompt,
@@ -508,6 +537,7 @@ def generate_post_replies(
         )
         if not isinstance(parsed, dict) or not isinstance(parsed.get("results"), list):
             summary["llm_errors"] += 1
+            logger.warning(f"[生成任务-分支A] [初筛批 {batch_idx}/{total_batches}] 大模型返回异常（已保留原状，下轮自动重试）")
             continue
 
         result_by_key = {
@@ -516,6 +546,8 @@ def generate_post_replies(
             if isinstance(r, dict) and r.get("post_key")
         }
 
+        batch_pass = 0
+        batch_rej = 0
         for ctx in batch:
             pk = ctx["post_meta"]["post_key"]
             res_entry = result_by_key.get(pk)
@@ -536,15 +568,22 @@ def generate_post_replies(
                 now_ts=now,
             )
             if worth:
+                batch_pass += 1
                 summary["screen_passed"] += 1
                 deep_queue.append(ctx)
             else:
+                batch_rej += 1
                 summary["screen_rejected"] += 1
                 if not ctx["has_prior_valid"]:
                     summary["posts_skipped"] += 1
+        logger.info(
+            f"[生成任务-分支A] [初筛批 {batch_idx}/{total_batches}] 完成 | 通过: {batch_pass} 篇 | 跳过: {batch_rej} 篇（原因均已入库）"
+        )
 
     # 阶段 2：单帖精写（仅初筛通过的帖子进入）
-    for ctx in deep_queue:
+    if deep_queue:
+        logger.info(f"[生成任务-分支A] 阶段2 单帖精写开始 | 共 {len(deep_queue)} 篇进入精写")
+    for deep_idx, ctx in enumerate(deep_queue, start=1):
         existing_actions = ctx["existing_actions"]
         our_comment_ids = ctx["our_comment_ids"]
         judge_cids = ctx["judge_cids"]
@@ -570,6 +609,10 @@ def generate_post_replies(
                 "ITEMS_CATALOG_JSON": items_catalog_json,
             },
         )
+        logger.info(
+            f"[生成任务-分支A] [精写 {deep_idx}/{len(deep_queue)}] 正在处理《{ctx['post_title'] or ctx['post_meta']['post_key']}》"
+            f"（待审评论 {len(ctx['targets_to_judge'])} 条）..."
+        )
         parsed = _invoke_llm(
             reply_llm_fn,
             prompt,
@@ -579,6 +622,7 @@ def generate_post_replies(
         )
         if not isinstance(parsed, dict) or not isinstance(parsed.get("replies"), list):
             summary["llm_errors"] += 1
+            logger.warning(f"[生成任务-分支A] [精写 {deep_idx}/{len(deep_queue)}] 大模型返回异常，已留待下轮重试")
             continue
 
         generated_actions: List[Dict[str, Any]] = []
@@ -706,7 +750,15 @@ def generate_post_replies(
         summary["actions_created"] += max(0, len(saved.get("actions") or []) - before_cnt)
         if ready_cnt == 0 and not ctx["has_prior_valid"]:
             summary["posts_skipped"] += 1
+        logger.info(
+            f"[生成任务-分支A] [精写 {deep_idx}/{len(deep_queue)}] 完成 | 生成待发: {ready_cnt} 条 | 跳过目标: {len(new_skipped_ids)} 个 | 总结: {scan_note}"
+        )
 
+    logger.info(
+        f"[生成任务-分支A] 完成 | 扫描: {summary['posts_scanned']} 篇 | 初筛过: {summary['screen_passed']} "
+        f"| 初筛未过: {summary['screen_rejected']} | 新生成待发: {summary['actions_ready']} 条 "
+        f"| 模型异常: {summary['llm_errors']} | 耗时: {round(time.monotonic() - t0, 1)}s"
+    )
     return summary
 
 
@@ -727,10 +779,13 @@ def generate_followup_replies(
     """
     plat = str(platform or PLATFORM).strip().lower()
     now = int(now_ts if now_ts is not None else time.time())
+    t0 = time.monotonic()
+    logger = _get_logger()
     enabled_items = store.list_items(enabled_only=True, limit=200)
     items_catalog_json = json.dumps(_build_item_cards_view(enabled_items), ensure_ascii=False, indent=2)
     work_list = store.find_followups_for_branch_b(source=plat)
     plat_name = _PLATFORM_LABELS.get(plat, plat or "社区平台")
+    logger.info(f"[生成任务-分支B] 启动 | 待判断新追问: {len(work_list)} 条")
 
     summary: Dict[str, Any] = {
         "ok": True,
@@ -741,7 +796,7 @@ def generate_followup_replies(
         "llm_errors": 0,
     }
 
-    for fw in work_list:
+    for idx, fw in enumerate(work_list, start=1):
         pk = fw["post_key"]
         promo_post = fw["promo_post"]
         raw_post = fw.get("raw_post")
@@ -749,6 +804,11 @@ def generate_followup_replies(
         new_reply = fw["new_reply"]
         full_thread = fw["full_thread"]
         cid = str(new_reply.get("comment_id") or "").strip()
+
+        logger.info(
+            f"[生成任务-分支B] [{idx}/{len(work_list)}] 正在评估「{new_reply.get('author_name') or '网友'}」追问: "
+            f"{str(new_reply.get('content') or '')[:40]}"
+        )
 
         orig_item_id = str(parent_action.get("item_id") or "").strip()
         orig_item = store.get_item(orig_item_id) if orig_item_id else None
@@ -809,6 +869,7 @@ def generate_followup_replies(
         )
         if not isinstance(parsed, dict) or "should_reply" not in parsed:
             summary["llm_errors"] += 1
+            logger.warning(f"[生成任务-分支B] [{idx}/{len(work_list)}] 大模型返回异常，已保留待下轮重试")
             continue
 
         should_reply = bool(parsed.get("should_reply"))
@@ -845,6 +906,9 @@ def generate_followup_replies(
                 now_ts=now,
             )
             summary["actions_ready"] += 1
+            logger.info(
+                f"[生成任务-分支B] [{idx}/{len(work_list)}] 决定回复（指定账号={act['designated_account'] or '通用'}）| 理由: {reason}"
+            )
         else:
             summary["followups_skipped"] += 1
             store.save_followup_result(
@@ -861,7 +925,12 @@ def generate_followup_replies(
                 },
                 now_ts=now,
             )
+            logger.info(f"[生成任务-分支B] [{idx}/{len(work_list)}] 决定跳过 | 理由: {reason or '无需继续回复'}")
 
+    logger.info(
+        f"[生成任务-分支B] 完成 | 评估追问: {summary['followups_scanned']} | 生成回复: {summary['actions_ready']} "
+        f"| 跳过: {summary['followups_skipped']} | 模型异常: {summary['llm_errors']} | 耗时: {round(time.monotonic() - t0, 1)}s"
+    )
     return summary
 
 
@@ -927,6 +996,7 @@ def dispatch_replies(
     plat = str(platform or PLATFORM).strip().lower()
     client = xhs_client or XhsClient()
     logger = _get_logger()
+    t0 = time.monotonic()
 
     def _now() -> int:
         return int(now_ts if now_ts is not None else time.time())
@@ -934,6 +1004,7 @@ def dispatch_replies(
     enabled_accounts = [
         acc for acc in poster_accounts if str(acc.get("platform") or "").strip().lower() == plat and bool(acc.get("enabled", True))
     ]
+    logger.info(f"[发评任务] 启动 | 平台: {plat} | 配置启用账号: {[a.get('account_id') for a in enabled_accounts]} | 预演: {dry_run}")
     summary: Dict[str, Any] = {
         "ok": True,
         "platform": plat,
@@ -948,6 +1019,7 @@ def dispatch_replies(
     if not enabled_accounts:
         summary["ok"] = False
         summary["message"] = f"平台 `{plat}` 没有已启用的发评账号"
+        logger.warning(f"[发评任务] 结束 | {summary['message']} | 耗时: {round(time.monotonic() - t0, 1)}s")
         return summary
 
     healthy_pool: List[Dict[str, Any]] = []
@@ -956,11 +1028,13 @@ def dispatch_replies(
         summary["account_statuses"][acc["account_id"]] = st
         if st["allowed"]:
             healthy_pool.append(acc)
+            logger.info(f"[发评任务] 账号资格通过: {acc['account_id']}（近24h已发={st['posts_24h']}，连续折叠={st['recent_folded_streak']}）")
         else:
-            logger.warning(f"[{plat}:{acc['account_id']}] 无发评资格，已跳过 ({st['state']}): {st['reason']}")
+            logger.warning(f"[发评任务] 账号无资格已跳过: {acc['account_id']} ({st['state']}) - {st['reason']}")
 
     if not healthy_pool:
         summary["message"] = "当前所有发评账号均无发评资格（已暂停或停用）"
+        logger.warning(f"[发评任务] 结束 | {summary['message']} | 耗时: {round(time.monotonic() - t0, 1)}s")
         return summary
 
     budget = max(0, int(limit or 0))
@@ -1013,6 +1087,10 @@ def dispatch_replies(
                     "text": text,
                 }
             )
+        logger.info(
+            f"[发评任务-预演] 完成 | 尝试: {summary['attempted']} | 模拟成功: {summary['sent']} | 模拟失败: {summary['failed']} "
+            f"| 耗时: {round(time.monotonic() - t0, 1)}s"
+        )
         return summary
 
     idx = 0
@@ -1116,4 +1194,8 @@ def dispatch_replies(
                 }
             )
 
+    logger.info(
+        f"[发评任务] 完成 | 尝试: {summary['attempted']} | 成功: {summary['sent']} | 失败停发: {summary['failed']} "
+        f"| 耗时: {round(time.monotonic() - t0, 1)}s"
+    )
     return summary

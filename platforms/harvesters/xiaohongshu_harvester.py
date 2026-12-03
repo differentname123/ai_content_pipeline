@@ -64,17 +64,20 @@ class XiaohongshuHarvester(BasePlatformHarvester):
                 channel=channel,
             )
             self.burner_account_summary = "未配置拉取账号目录"
+            logger.warning(f"[小红书采集/{channel}] ❌ 未配置拉取账号目录 (xhs_pull_browser_session_dir)")
             return False
 
         in_cooldown, left_sec, reason = self.health_guard.check_cooldown(self.account_key)
         if in_cooldown:
+            msg = f"小红书拉取小号处于冷却保护期（剩余 {left_sec // 60 + 1} 分钟）: {reason}"
             self.record_health_issue(
                 code="XHS_BURNER_COOLDOWN",
-                message=f"小红书拉取小号处于冷却保护期（剩余 {left_sec // 60 + 1} 分钟）: {reason}",
+                message=msg,
                 level="warning",
                 channel=channel,
             )
             self.burner_account_summary = f"冷却中({left_sec // 60 + 1}m): {reason}"
+            logger.warning(f"[小红书采集/{channel}] ⏸ {msg}")
             return False
         return True
 
@@ -94,6 +97,7 @@ class XiaohongshuHarvester(BasePlatformHarvester):
             )
             self.burner_account_summary = f"已冷却({err_code})"
 
+        logger.warning(f"[小红书采集/{channel}] ⚠️ 请求失败 [{err_code}]: {msg}")
         self.record_health_issue(
             code=err_code,
             message=msg,
@@ -257,8 +261,13 @@ class XiaohongshuHarvester(BasePlatformHarvester):
         per_kw_limit = max(1, int(count or 10))
         by_note_id: Dict[str, Dict[str, Any]] = {}
         kw_by_note_id: Dict[str, List[str]] = {}
+        logger.info(
+            f"[小红书采集] 开始关键词搜索 | 共 {len(raw_queries)} 个词: {raw_queries} "
+            f"| 每词条数: {per_kw_limit} | 排序: {sort} | 无头: {headless}"
+        )
 
-        for kw in raw_queries:
+        for kw_idx, kw in enumerate(raw_queries, start=1):
+            logger.info(f"[小红书采集] [关键词 {kw_idx}/{len(raw_queries)}] 正在搜索: 「{kw}」...")
             res = self.client.search_notes(
                 kw,
                 self.burner_user_data_dir,
@@ -274,6 +283,7 @@ class XiaohongshuHarvester(BasePlatformHarvester):
                 if res.get("is_risk_blocked") or res.get("is_offline"):
                     break
                 continue
+            logger.info(f"[小红书采集] [关键词 {kw_idx}/{len(raw_queries)}] 「{kw}」命中 {len(hits)} 条卡片")
             for item in hits:
                 nid = str(item.get("note_id") or "")
                 if not nid:
@@ -285,9 +295,14 @@ class XiaohongshuHarvester(BasePlatformHarvester):
                     kw_by_note_id[nid].append(kw)
 
         if not by_note_id:
+            logger.warning("[小红书采集] 本轮关键词搜索未命中任何有效笔记")
             return []
 
         merged_cards = list(by_note_id.values())
+        logger.info(
+            f"[小红书采集] 搜索去重完成 | 共 {len(merged_cards)} 篇待抓详情与评论 "
+            f"(评论停滚目标={max_comments})"
+        )
         posts = self._enrich_cards_to_standard_posts(
             merged_cards,
             fetch_details=True,
@@ -309,6 +324,7 @@ class XiaohongshuHarvester(BasePlatformHarvester):
             expect_comments=fetch_comments,
             expect_media_download=download_media,
         )
+        logger.info(f"[小红书采集] 本轮关键词搜索结束 | 成功规范化入库候选: {len(posts)}/{len(merged_cards)} 篇")
         return posts
 
     def fetch_post_comments(

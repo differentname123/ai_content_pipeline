@@ -17,6 +17,7 @@
 """
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import logging
 import os
 from pathlib import Path
 import random
@@ -43,6 +44,8 @@ from common.common_utils import (
     create_standard_post_schema,
     safe_int,
 )
+
+logger = logging.getLogger(__name__)
 from common.post_utils import assert_not_x_myself_dir
 from platforms.playwright_base import UserDataDirLockTimeoutError, _user_data_dir_lock
 
@@ -1183,6 +1186,7 @@ class XhsClient:
             return {"ok": False, "platform": self.platform_code, "items": [], "error_code": "INVALID_ARGUMENT", "message": str(exc)}
 
         try:
+            logger.info(f"[小红书动作] 打开浏览器拉取发现页推荐流 (limit={max_limit}, headless={headless})...")
             with open_xhs_persistent_page(resolved_dir, headless=headless) as (_ctx, page):
                 tracker = self._attach_network_tracker(page)
                 self._goto_resilient(page, XHS_EXPLORE_URL, timeout=20000)
@@ -1291,6 +1295,7 @@ class XhsClient:
             return {"ok": False, "platform": self.platform_code, "keyword": kw, "items": [], "error_code": "INVALID_ARGUMENT", "message": str(exc)}
 
         try:
+            logger.info(f"[小红书动作] 打开浏览器搜索关键词「{kw}」(目标={max_limit}条, 排序={sort}, 无头={headless})...")
             with open_xhs_persistent_page(resolved_dir, headless=headless) as (_ctx, page):
                 tracker = self._attach_network_tracker(page)
                 target_url = f"{XHS_SEARCH_URL}?keyword={quote(kw)}&source=web_search_result_notes"
@@ -1725,6 +1730,8 @@ class XhsClient:
             ]
 
         results: List[Dict[str, Any]] = []
+        total = len(note_urls_or_items)
+        logger.info(f"[小红书动作] 打开浏览器开始批量抓取 {total} 篇笔记详情与评论（headless={headless}）...")
         try:
             with open_xhs_persistent_page(resolved_dir, headless=headless) as (_ctx, page):
                 for idx, entry in enumerate(note_urls_or_items):
@@ -1740,6 +1747,7 @@ class XhsClient:
                     target_url = raw_url if raw_url.startswith("http") else build_xhs_note_url(note_id, xsec_token=xsec_token)
                     if idx > 0:
                         human_pause(1.2, 2.2)
+                    t_item = time.monotonic()
                     try:
                         res = self._fetch_detail_on_page(
                             page,
@@ -1751,6 +1759,18 @@ class XhsClient:
                     except Exception as exc:
                         res = {"ok": False, "platform": self.platform_code, "note_url": target_url, "detail": None, "error_code": "BROWSER_ERROR", "message": str(exc)}
                     results.append(res)
+                    cost_s = round(time.monotonic() - t_item, 1)
+                    if res.get("ok") and isinstance(res.get("detail"), dict):
+                        det = res["detail"]
+                        logger.info(
+                            f"[小红书动作] [详情 {idx + 1}/{total}] 成功《{det.get('title') or note_id}》"
+                            f"| 拉回评论: {len(det.get('comments') or [])} 条 | 耗时: {cost_s}s"
+                        )
+                    else:
+                        logger.warning(
+                            f"[小红书动作] [详情 {idx + 1}/{total}] 失败 [{res.get('error_code', '')}] "
+                            f"note={note_id} | 耗时: {cost_s}s | {res.get('message', '')}"
+                        )
                     if res.get("is_risk_blocked") or res.get("is_offline"):
                         break
             return results

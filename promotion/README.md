@@ -10,25 +10,10 @@
 
 ---
 
-## 常用操作速查
+## 直接在代码里点击运行（无需命令行）
 
-```bash
-# 1. 查看中文运行总览（默认只读）
-python promotion/runner.py
-
-# 2. 录入或启停商品（在 select_items.py 填好含 keywords 的选品表单）
-python promotion/select_items.py --action save
-python promotion/select_items.py --action list
-
-# 3. 扫码登录观察号或发评号
-python promotion/runner.py --login xhs_post_1
-python promotion/runner.py --check-account
-
-# 4. 并行启动全部 4 个独立任务
-python promotion/runner.py --daemon
-
-# 5. 单次调试某一个或全部模块（含单独调试分支 A / 分支 B）
-python promotion/runner.py --once --dry-run
-python promotion/runner.py --once --tasks generate_posts
-python promotion/runner.py --once --tasks generate_followups
-```
+1. **录入选品**：修改 `promotion/select_items.py` 顶部 `ACTION = "save"` 与 `ITEM_FORM`，直接运行文件；
+2. **启动推广任务**：直接运行 `promotion/runner.py`——顶部【运行配置区】默认已设为 `RUN_MODE = "once"`、`RUN_TASKS = ["collect", "patrol", "generate"]`（自动运行搜帖、巡逻、生成三个任务，不发评）。
+   - 需要后台持续循环跑：把顶部 `RUN_MODE` 改成 `"daemon"`；
+   - 需要开放自动发评：把 `"dispatch"` 加进 `RUN_TASKS`；
+   - 需要检查或扫码登录账号：把 `RUN_MODE` 改成 `"check_account"` 或 `"login"`。
