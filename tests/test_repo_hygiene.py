@@ -6,7 +6,7 @@ import re
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-ACTIVE_CODE_DIRS = ("app", "common", "content_pipeline", "parser", "platforms", "x_growth", "tests")
+ACTIVE_CODE_DIRS = ("app", "common", "content_pipeline", "parser", "platforms", "promotion", "x_growth", "tests")
 
 RETIRED_IMPORTS = ()
 
@@ -29,6 +29,7 @@ EXPECTED_ACTIVE_PROMPTS = {
     "prompt/pipeline_v2/step4_creation_zh_viral.md",
     "prompt/pipeline_v2/step4_material_curation.md",
     "prompt/pipeline_v2/step5_cold_reader_review.md",
+    "prompt/promotion/reply_generation.md",
     "prompt/x_growth/auto_reply_comment.md",
     "prompt/x_growth/batch_comment_and_classify.md",
     "prompt/x_growth/batch_score_comments.md",
@@ -81,7 +82,7 @@ class TestRepoHygiene(unittest.TestCase):
             "E:\\chrome\\",
             "C:\\Users\\zxh\\",
         )
-        for folder in ("app", "common", "content_pipeline", "parser", "platforms", "x_growth"):
+        for folder in ("app", "common", "content_pipeline", "parser", "platforms", "promotion", "x_growth"):
             for p in sorted((ROOT / folder).rglob("*.py")):
                 if "__pycache__" in p.parts:
                     continue
@@ -96,7 +97,7 @@ class TestRepoHygiene(unittest.TestCase):
 
         active_corpus = "\n".join(
             p.read_text(encoding="utf-8")
-            for folder in ("content_pipeline", "parser", "platforms", "x_growth")
+            for folder in ("content_pipeline", "parser", "platforms", "promotion", "x_growth")
             for p in sorted((ROOT / folder).rglob("*.py"))
         )
         for rel_prompt in EXPECTED_ACTIVE_PROMPTS:

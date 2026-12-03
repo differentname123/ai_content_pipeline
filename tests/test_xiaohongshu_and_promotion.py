@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
-"""小红书适配器迁移与独立推广工作台全链路测试。"""
+"""小红书适配器与极简并行 2 表独立推广工作台全链路测试。"""
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-import shutil
 import tempfile
 import unittest
+from unittest import mock
 import uuid
 
 from common.common_utils import (
@@ -19,6 +20,7 @@ from platforms.harvester_runner import (
     PLATFORM_SWITCHES,
     SOURCE_PROFILES,
     build_schedule_plan,
+    harvest_by_keywords,
 )
 from platforms.harvesters import HARVESTER_REGISTRY, XiaohongshuHarvester
 from platforms.harvesters.runtime_guards import BurnerHealthGuard
@@ -31,19 +33,13 @@ from platforms.xhs_actions import (
     parse_xhs_comments,
     parse_xhs_count,
     parse_xhs_date_text,
-    parse_xhs_note_detail,
     parse_xhs_note_url,
-    parse_xhs_search_items,
     to_standard_post,
 )
-from promotion.dispatch_and_verify import MultiAccountDispatcher, ReplyVerifier
-from promotion.generate_replies import ReplyGenerator
-from promotion.item_manager import ItemManager
-from promotion.observer import HealthObserver, ObserverPolicy
-from promotion.platform_actions import PromoPlatformAdapter, PromoPlatformCapabilities
+from promotion.runner import format_status_report, run_once, run_parallel_workers
 from promotion.safety_gate import check_comment_safety
-from promotion.schemas import PromoAccountConfig, PromoItem, PromoReply
-from promotion.store import PromoStore
+from promotion.store import PromoStore, make_action
+from promotion.workers import collect_posts, dispatch_replies, generate_replies, match_candidate_items, patrol_comments
 
 
 class _TempMongoEnv:
@@ -207,7 +203,6 @@ class TestXiaohongshuMigrationAndUnifiedSchema(unittest.TestCase):
             )
             mgr.upsert_posts([first])
 
-            # 复抓时若未传 xsec_token 且带新关键词2，不能抹掉旧 token 且必须合并 keywords
             second = normalize_and_enrich_post_schema(
                 to_standard_post(
                     {
@@ -259,29 +254,125 @@ class TestXiaohongshuMigrationAndUnifiedSchema(unittest.TestCase):
             self.assertEqual(harv.fetch_hot_or_recommended(count=5), [])
             self.assertTrue(any(x["code"] == "XHS_BURNER_COOLDOWN" for x in harv.health_issues))
 
+    def test_harvest_by_keywords_forwards_xhs_config_kwargs(self) -> None:
+        captured = {}
 
-class _FakePromoAdapter(PromoPlatformAdapter):
-    platform_code = "xiaohongshu"
-    capabilities = PromoPlatformCapabilities(supports_image_reply=False)
+        class _StubHarvester:
+            def search_or_topic_posts(self, query, count=20, **kwargs):
+                captured["query"] = query
+                captured["count"] = count
+                captured["kwargs"] = dict(kwargs)
+                return []
 
+            def is_valuable_post(self, post, cfg):
+                return True
+
+            def get_health_summary(self):
+                return {"health_status": "healthy", "issues": []}
+
+        with mock.patch("platforms.harvester_runner.create_harvester_instance", return_value=_StubHarvester()):
+            harvest_by_keywords(
+                ["维达抽纸"],
+                platforms=["xiaohongshu"],
+                per_platform_limit=3,
+                save_to_mongo=False,
+                platform_configs={
+                    "xiaohongshu": {
+                        "max_comments": 35,
+                        "headless": False,
+                        "sort": "latest",
+                        "note_type": "image",
+                    }
+                },
+            )
+        self.assertEqual(captured["kwargs"].get("max_comments"), 35)
+        self.assertEqual(captured["kwargs"].get("headless"), False)
+        self.assertEqual(captured["kwargs"].get("sort"), "latest")
+        self.assertEqual(captured["kwargs"].get("note_type"), "image")
+
+    def test_verify_comment_visible_truncated_returns_inconclusive(self) -> None:
+        client = XhsClient()
+
+        @contextmanager
+        def _fake_ephemeral(*_args, **_kwargs):
+            yield object(), object()
+
+        with (
+            mock.patch("platforms.xhs_actions.open_xhs_ephemeral_page", side_effect=_fake_ephemeral),
+            mock.patch.object(client, "_attach_network_tracker", return_value={"comment_payloads": [{"data": {}}], "api_events": []}),
+            mock.patch.object(client, "_goto_resilient"),
+            mock.patch.object(client, "_check_risk_or_offline", return_value=("", "")),
+            mock.patch.object(
+                client,
+                "_collect_comments_with_meta",
+                return_value=([{"reply_id": "other_c", "content": "路人评论"}], True),
+            ),
+        ):
+            res_trunc = client.verify_comment_visible(
+                "https://www.xiaohongshu.com/explore/675a112233445566778899aa",
+                expected_text="我发的测试评论",
+            )
+        self.assertEqual(res_trunc["verdict"], "inconclusive")
+        self.assertEqual(res_trunc["error_code"], "SCAN_TRUNCATED")
+        self.assertTrue(res_trunc.get("scan_truncated"))
+
+        with (
+            mock.patch("platforms.xhs_actions.open_xhs_ephemeral_page", side_effect=_fake_ephemeral),
+            mock.patch.object(client, "_attach_network_tracker", return_value={"comment_payloads": [{"data": {}}], "api_events": []}),
+            mock.patch.object(client, "_goto_resilient"),
+            mock.patch.object(client, "_check_risk_or_offline", return_value=("", "")),
+            mock.patch.object(
+                client,
+                "_collect_comments_with_meta",
+                return_value=([{"reply_id": "other_c", "content": "路人评论"}], False),
+            ),
+        ):
+            res_folded = client.verify_comment_visible(
+                "https://www.xiaohongshu.com/explore/675a112233445566778899aa",
+                expected_text="我发的测试评论",
+            )
+        self.assertEqual(res_folded["verdict"], "not_visible")
+
+
+class _FakeXhsClient:
     def __init__(self, *, fail_dir_token: str = "") -> None:
         self.fail_dir_token = fail_dir_token
-        self.sent: list[tuple[str, str, str]] = []
+        self.sent: list[tuple[str, str, str, str]] = []
+        self.verify_script: dict[str, dict] = {}
+        self.default_verdict = {"ok": True, "verdict": "visible", "likes": 1, "sub_replies": []}
 
-    def open_for_login(self, user_data_dir: str, timeout_sec: float = 180.0):
-        raise NotImplementedError
-
-    def check_account_status(self, user_data_dir: str, headless: bool = True):
-        raise NotImplementedError
-
-    def send_reply(self, post_url, text, user_data_dir, *, post_id="", platform_extra=None, reply_to_comment_id="", image_paths=None, dry_run=False, headless=False):
-        if self.fail_dir_token and self.fail_dir_token in str(user_data_dir):
+    def post_comment(
+        self,
+        note_url,
+        text,
+        user_data_dir,
+        *,
+        reply_to_comment_id="",
+        image_paths=None,
+        dry_run=False,
+        headless=False,
+    ):
+        s_dir = str(user_data_dir)
+        if self.fail_dir_token and self.fail_dir_token in s_dir:
             return {"ok": False, "error_code": "RISK_CONTROL_BLOCKED", "message": "验证码拦截", "is_risk_blocked": True}
-        self.sent.append((str(user_data_dir), post_url, text))
-        return {"ok": True, "comment_id": f"cm_{len(self.sent)}", "sent_with_images": False, "dry_run": dry_run}
+        cid = f"cm_{len(self.sent) + 1}"
+        self.sent.append((s_dir, note_url, text, reply_to_comment_id))
+        return {"ok": True, "comment_id": cid, "sent_with_images": False, "dry_run": dry_run}
 
-    def verify_reply_visible(self, post_url, *, post_id="", platform_extra=None, comment_id="", expected_text="", viewer_user_data_dir="", max_comments=30, headless=True):
-        return {"ok": True, "verdict": "not_visible", "likes": 0, "sub_replies": [], "message": "公开视角未找到"}
+    def verify_comment_visible(
+        self,
+        note_url,
+        *,
+        comment_id="",
+        expected_text="",
+        reply_to_comment_id="",
+        viewer_user_data_dir="",
+        max_comments=80,
+        headless=True,
+    ):
+        if comment_id and comment_id in self.verify_script:
+            return dict(self.verify_script[comment_id])
+        return dict(self.default_verdict)
 
 
 class TestPromotionDecoupledModules(unittest.TestCase):
@@ -289,43 +380,69 @@ class TestPromotionDecoupledModules(unittest.TestCase):
         self.env = _TempMongoEnv()
         self.tmp_dir = tempfile.TemporaryDirectory()
         self.store = PromoStore(db=self.env.db)
-        self.policy = ObserverPolicy(
-            respect_quiet_hours=False,
-            max_posts_per_hour=2,
-            max_posts_per_day=8,
-            min_post_interval_sec=300,
-            max_unverified_backlog=1,
-            shadowban_trip_threshold=2,
-            alert_log_path=Path(self.tmp_dir.name) / "alerts.log",
-        )
-        self.observer = HealthObserver(self.store, policy=self.policy)
 
     def tearDown(self) -> None:
         self.env.close()
         self.tmp_dir.cleanup()
 
-    def test_safety_gate_and_item_manager(self) -> None:
-        self.assertTrue(check_comment_safety("拍两件叠加隐藏满减券实付29.9元共24包，折合一块二毛多一包。").passed)
-        self.assertFalse(check_comment_safety("私 信 看 主 页 加vx领返现").passed)
-        self.assertFalse(check_comment_safety("闭眼入神车上车只需要5亓！！！").passed)
+    def test_two_collections_only_and_upstream_keywords_required(self) -> None:
+        cols = sorted(c for c in self.env.db.list_collection_names() if c.startswith("promo_"))
+        self.assertEqual(cols, ["promo_items", "promo_posts"])
+
+        # 上游未提供关键词时直接报错提示，绝不调大模型瞎编搜索词
+        self.store.save_item({"item_id": "it_empty", "title": "未填词商品", "keywords": []})
+        empty_res = collect_posts(self.store)
+        self.assertFalse(empty_res["ok"])
+        self.assertIn("keywords", empty_res["message"])
 
         img = Path(self.tmp_dir.name) / "pic.png"
         img.write_bytes(b"img")
-        mgr = ItemManager(self.store, image_store_dir=Path(self.tmp_dir.name) / "archived")
-        saved = mgr.save_item(
-            PromoItem(item_id="it_1", title="AI 会员拼团", price=19.9, keywords=["AI会员"], images=[str(img)]),
+        saved = self.store.save_item(
+            {
+                "item_id": "it_manual",
+                "title": "维达抽纸 24包",
+                "price": 29.9,
+                "keywords": ["维达抽纸好价", "家用抽纸囤货"],
+                "images": [str(img)],
+            },
             validate_local_images=True,
             copy_local_images=True,
+            image_store_dir=Path(self.tmp_dir.name) / "archived",
         )
-        self.assertIn("archived", saved.images[0])
-        self.assertEqual(mgr.collect_search_keywords(), [("AI会员", ["it_1"])])
+        self.assertIn("archived", saved["images"][0])
 
-    def test_generator_reads_harvested_social_posts_readonly_and_skips_commercial(self) -> None:
-        ItemManager(self.store).save_item(
-            PromoItem(item_id="ai_vip", title="AI 会员四人拼团月卡", price=19.9, price_desc="19.9元/月", keywords=["AI会员", "GPT"], tags=["AI工具"])
+        captured = {}
+
+        def _fake_harvest(kws, **_kwargs):
+            captured["kws"] = list(kws)
+            return {"platform_errors": {}, "platform_health": {}, "total_posts": 0}
+
+        c_res = collect_posts(self.store, harvest_fn=_fake_harvest)
+        self.assertTrue(c_res["ok"])
+        self.assertEqual(captured["kws"], ["维达抽纸好价", "家用抽纸囤货"])
+
+    def test_external_abstract_prompt_one_call_per_post_and_llm_resilience(self) -> None:
+        # 外部提示词必须存在且保持纯抽象原则，不夹带具体示例词锚定大模型
+        tpl_path = Path(__file__).resolve().parent.parent / "prompt" / "promotion" / "reply_generation.md"
+        self.assertTrue(tpl_path.is_file())
+        tpl_text = tpl_path.read_text(encoding="utf-8")
+        for forbidden_anchor in ("十九块九", "维达", "拼团月卡"):
+            self.assertNotIn(forbidden_anchor, tpl_text)
+
+        now = 1_765_000_000
+        long_detail = "步骤1到N详细操作说明-" + ("无截断保留细节-" * 25) + "【末尾关键注意点】"
+        self.store.save_item(
+            {
+                "item_id": "ai_vip",
+                "title": "AI 会员四人拼团月卡",
+                "price": 19.9,
+                "price_desc": "19.9元/月",
+                "summary": "独立会话记录不串号",
+                "detail": long_detail,
+                "keywords": ["AI会员太贵", "GPT怎么买划算"],
+            }
         )
 
-        # 存入统一公共表 harvested_social_posts（一条商业主帖应跳过 + 一条小红书正常求购贴）
         hmgr = HarvestedPostManager(_FakeDbWrapper(self.env.db), collection_name="harvested_social_posts")
         ad_post = normalize_and_enrich_post_schema(
             to_standard_post(
@@ -334,7 +451,7 @@ class TestPromotionDecoupledModules(unittest.TestCase):
                     "title": "AI会员品牌合作",
                     "desc": "#广告 AI会员推荐",
                     "is_commercial": True,
-                    "publish_time": 1733200000,
+                    "publish_time": now - 3600,
                 }
             )
         )
@@ -342,91 +459,380 @@ class TestPromotionDecoupledModules(unittest.TestCase):
             to_standard_post(
                 {
                     "note_id": "675a00000000000000000002",
-                    "title": "GPT官方一个月太贵了怎么买划算",
-                    "desc": "日常办公整理周报要用",
+                    "title": "日常写周报，GPT官网好贵",
+                    "desc": "只想找个稳定一点的办公工具",
                     "xsec_token": "tok_read_only",
-                    "publish_time": 1733200000,
+                    "publish_time": now - 30 * 86400,
                     "comments": [
                         {
+                            "reply_id": "c_skip_1",
+                            "parent_id": "675a00000000000000000002",
+                            "author_name": "路人",
+                            "content": "求个搞笑表情包",
+                            "likes": 12,
+                        },
+                        {
+                            # 刻意不带问号、不带"怎么买"，验证已移除 28 词关键词门槛，直接交由大模型语义识别
                             "reply_id": "c_ask_1",
                             "parent_id": "675a00000000000000000002",
-                            "content": "同蹲，请问怎么买便宜？",
+                            "author_name": "小王",
+                            "content": "官网月付确实肉疼，一直在找稳定不掉线的替代方案",
                             "likes": 8,
-                        }
+                        },
                     ],
                 },
-                search_keywords=["AI会员"],
+                search_keywords=["AI会员太贵"],
             )
         )
         hmgr.upsert_posts([ad_post, user_post])
 
-        gen = ReplyGenerator(
-            self.store,
-            llm_fn=lambda _p: {
-                "should_reply": True,
-                "item_id": "ai_vip",
-                "match_score": 90,
-                "text": "可以找认识的人四人拼团分摊，折下来每月也就十九块九左右，还能保留自己的独立会话记录。",
-                "use_images": False,
-                "reason": "精准解答",
-            },
-        )
-        out = gen.generate_for_pending_posts(source="xiaohongshu", limit=10, max_replies_per_post=1, auto_approve=True)
+        cands = match_candidate_items(user_post, [], self.store.list_items(enabled_only=True))
+        self.assertEqual([c["item_id"] for c in cands], ["ai_vip"])
+
+        seen_calls = []
+
+        def _llm(prompt: str, prompt_meta: dict):
+            seen_calls.append((prompt, prompt_meta))
+            if "c_ask_2" in prompt:
+                return {
+                    "replies": [
+                        {
+                            "target_type": "comment",
+                            "target_comment_id": "c_ask_2",
+                            "item_id": "ai_vip",
+                            "text": "可以和同事四人凑单均摊，每月成本大概十九块九。",
+                            "use_images": False,
+                            "reason": "回答新评论",
+                        }
+                    ],
+                    "skip_reason": "",
+                }
+            return {
+                "replies": [
+                    {
+                        "target_type": "comment",
+                        "target_comment_id": "c_ask_1",
+                        "item_id": "ai_vip",
+                        "text": "可以试试和认识的人四人拼团分摊，独立会话记录也比较稳。",
+                        "use_images": False,
+                        "reason": "直接契合需求",
+                    },
+                    {
+                        "target_type": "post",
+                        "target_comment_id": "",
+                        "item_id": "ai_vip",
+                        "text": "如果写周报用量稳定，找靠谱朋友四人合租人均十九块九够用了。",
+                        "use_images": False,
+                        "reason": "匹配主帖诉求",
+                    },
+                ],
+                "skip_reason": "",
+            }
+
+        out = generate_replies(self.store, platform="xiaohongshu", limit=10, now_ts=now, llm_fn=_llm)
         self.assertEqual(out["posts_processed"], 2)
-        self.assertEqual(out["replies_ready"], 1)
+        self.assertEqual(out["posts_skipped"], 1)
+        self.assertEqual(out["actions_ready"], 2)
+        # 一帖仅 1 次大模型调用（主帖+2条评论统判），且完整加载了外部模板、不截断 detail
+        self.assertEqual(len(seen_calls), 1)
+        self.assertEqual(seen_calls[0][1]["prompt_file"], "reply_generation.md")
+        self.assertIn("【末尾关键注意点】", seen_calls[0][0])
+        self.assertIn("官网月付确实肉疼，一直在找稳定不掉线的替代方案", seen_calls[0][0])
 
-        # 确保公共原帖集合没有被推广字段污染
-        raw_user_post = self.env.db["harvested_social_posts"].find_one({"post_id": "675a00000000000000000002"}, {"_id": 0})
-        self.assertNotIn("replies", raw_user_post)
-        self.assertNotIn("gen_status", raw_user_post)
+        # 公共原帖库绝不被污染
+        raw_user = self.env.db["harvested_social_posts"].find_one({"post_id": "675a00000000000000000002"}, {"_id": 0})
+        self.assertNotIn("actions", raw_user)
+        self.assertNotIn("scan_status", raw_user)
 
-        # 回复完整保存在独立台账并带回 xsec_token
-        replies = self.store.list_replies(source="xiaohongshu", status="ready")
-        self.assertEqual(len(replies), 1)
-        self.assertEqual(replies[0].target_type, "comment")
-        self.assertEqual(replies[0].target_comment_id, "c_ask_1")
-        self.assertEqual(replies[0].platform_extra["xsec_token"], "tok_read_only")
+        p_ad = self.store.get_promo_post("xiaohongshu:675a00000000000000000001")
+        p_usr = self.store.get_promo_post("xiaohongshu:675a00000000000000000002")
+        assert p_ad and p_usr
+        self.assertEqual(p_ad["scan_status"], "skipped")
+        self.assertEqual(p_usr["scan_status"], "matched")
+        self.assertIn("c_skip_1", p_usr["skipped_target_ids"])
+        self.assertEqual(
+            [(a["target_type"], a["target_comment_id"]) for a in p_usr["actions"]],
+            [("comment", "c_ask_1"), ("post", "")],
+        )
 
-    def test_multi_account_failover_and_verifier_trips_single_account(self) -> None:
-        self.store.save_replies_for_post(
-            [
-                PromoReply(source="xiaohongshu", post_id="n1", reply_id="r1", post_url="https://www.xiaohongshu.com/explore/n1?xsec_token=t1", text="可以凑满减拍两件，算下来每包差不多一块二", safety_passed=True, status="ready"),
-                PromoReply(source="xiaohongshu", post_id="n2", reply_id="r2", post_url="https://www.xiaohongshu.com/explore/n2?xsec_token=t2", text="记得先在首页领隐藏券再结算，能便宜不少", safety_passed=True, status="ready"),
+        # 大模型接口失败时 Fail-Closed：不标跳过、不消掉未处理队列
+        user_post["comments"].append(
+            {
+                "reply_id": "c_ask_2",
+                "parent_id": "675a00000000000000000002",
+                "author_name": "小张",
+                "content": "四人合租需要自己找人吗？",
+                "likes": 5,
+            }
+        )
+        hmgr.upsert_posts([user_post])
+        err_out = generate_replies(self.store, platform="xiaohongshu", limit=10, now_ts=now + 30, llm_fn=lambda _p: None)
+        self.assertEqual(err_out["llm_errors"], 1)
+        p_after_err = self.store.get_promo_post("xiaohongshu:675a00000000000000000002")
+        assert p_after_err
+        self.assertNotIn("c_ask_2", p_after_err["skipped_target_ids"])
+
+        # 恢复正常后增量重扫：只判断新增 c_ask_2，已跳过的 c_skip_1 与已处理的 c_ask_1/post 不重调 AI
+        seen_calls.clear()
+        out2 = generate_replies(self.store, platform="xiaohongshu", limit=10, now_ts=now + 60, llm_fn=_llm)
+        self.assertEqual(out2["actions_created"], 1)
+        self.assertEqual(len(seen_calls), 1)
+        self.assertIn("c_ask_2", seen_calls[0][0])
+        self.assertNotIn("c_skip_1", seen_calls[0][0])
+
+    def test_atomic_updates_and_stale_sending_reclaim(self) -> None:
+        self.assertTrue(check_comment_safety("很划算啊")["passed"])
+        self.assertFalse(check_comment_safety("")["passed"])
+        self.assertFalse(check_comment_safety("私 信 看 主 页 加vx领返现")["passed"])
+
+        # 两条 sending：一条是 20 分钟前崩溃遗留的，一条是 5 秒前正在并发发送中的
+        self.store.save_generation_result(
+            {"source": "xiaohongshu", "post_id": "n_reclaim", "post_url": "https://www.xiaohongshu.com/explore/n_reclaim"},
+            scan_status="matched",
+            scan_note="测试锁",
+            comments_count=1,
+            new_actions=[
+                make_action(action_id="act_old", target_type="post", text="测试超时锁", status="sending", sent_by_account="acc_1", created_at=1000),
+                make_action(action_id="act_live", target_type="comment", target_comment_id="c_other", text="测试活跃锁", status="sending", sent_by_account="acc_2", created_at=2995),
             ],
             now_ts=1000,
         )
-
-        adapter = _FakePromoAdapter(fail_dir_token="post_1")
-        dispatcher = MultiAccountDispatcher(self.store, self.observer, adapter_resolver=lambda _p: adapter)
-        accounts = [
-            PromoAccountConfig(platform="xiaohongshu", account_id="acc_1", user_data_dir=str(Path(self.tmp_dir.name) / "post_1")),
-            PromoAccountConfig(platform="xiaohongshu", account_id="acc_2", user_data_dir=str(Path(self.tmp_dir.name) / "post_2")),
-        ]
-        res = dispatcher.dispatch_platform("xiaohongshu", accounts, max_total_posts=2, now_ts=5000)
-        acc1 = self.store.get_account("acc_1")
-        acc2 = self.store.get_account("acc_2")
-        assert acc1 and acc2
-        self.assertEqual(acc1.health_state, "tripped")
-        self.assertEqual(acc2.health_state, "healthy")
-        self.assertEqual(res["sent"], 1)
-        self.assertEqual(len(self.store.list_replies(source="xiaohongshu", status="ready")), 1)
-
-        # 再造 1 条 acc_2 已发待验存，测试同号禁止自查 + 连续 2 次暗吞只熔断 acc_2 不影响其他号
-        self.store.save_replies_for_post(
-            [
-                PromoReply(source="xiaohongshu", post_id="n3", reply_id="r3", post_url="https://www.xiaohongshu.com/explore/n3?xsec_token=t3", text="测试另一条待验存评论内容", safety_passed=True, status="sent", sent_by_account="acc_2", sent_comment_id="cm_extra", sent_at=5010)
-            ]
+        self.store.posts.update_one(
+            {"post_key": "xiaohongshu:n_reclaim", "actions.action_id": "act_live"},
+            {"$set": {"actions.$.updated_at": 2995}},
         )
-        verifier = ReplyVerifier(self.store, self.observer, adapter_resolver=lambda _p: adapter)
-        self_blk = verifier.verify_platform("xiaohongshu", viewer_user_data_dir=acc2.user_data_dir, min_age_sec=60, now_ts=6000)
+
+        reclaimed = self.store.reclaim_stale_sending(stale_seconds=600, now_ts=3000)
+        self.assertEqual(reclaimed, 1)
+        post = self.store.get_promo_post("xiaohongshu:n_reclaim")
+        assert post
+        by_id = {a["action_id"]: a for a in post["actions"]}
+        self.assertEqual(by_id["act_old"]["status"], "ready")
+        self.assertEqual(by_id["act_live"]["status"], "sending")
+
+        # 测试原子巡逻不覆盖既有动作、原子生成不丢失并发巡逻字段
+        self.store.mark_action_sent("xiaohongshu:n_reclaim", "act_old", account_id="acc_1", comment_id="cm_99", sent_at=3010)
+        self.store.save_patrol_result(
+            "xiaohongshu:n_reclaim",
+            "act_old",
+            verdict="visible",
+            likes=4,
+            raw_sub_replies=[{"reply_id": "cm_in_1", "author_name": "网友", "content": "怎么拍啊？"}],
+            now_ts=3020,
+        )
+        self.store.save_generation_result(
+            {"source": "xiaohongshu", "post_id": "n_reclaim"},
+            scan_status="matched",
+            scan_note="追加",
+            comments_count=2,
+            new_actions=[make_action(action_id="act_new", target_type="comment", target_comment_id="cm_in_1", text="加购两件拍", status="ready")],
+            processed_incoming_ids=["cm_in_1"],
+            now_ts=3030,
+        )
+        final_post = self.store.get_promo_post("xiaohongshu:n_reclaim")
+        assert final_post
+        final_by_id = {a["action_id"]: a for a in final_post["actions"]}
+        self.assertEqual(final_by_id["act_old"]["visibility"], "visible")
+        self.assertEqual(final_by_id["act_old"]["likes"], 4)
+        self.assertEqual(final_post["incoming_comments"], [])
+        self.assertIn("act_new", final_by_id)
+
+    def test_multi_account_failover_folded_pause_and_manual_resume(self) -> None:
+        self.store.save_generation_result(
+            {"source": "xiaohongshu", "post_id": "n1", "post_url": "https://www.xiaohongshu.com/explore/n1?xsec_token=t1"},
+            scan_status="matched",
+            scan_note="n1",
+            comments_count=0,
+            new_actions=[make_action(action_id="a1", text="可以凑满减拍两件，折下来每包一块二。", status="ready")],
+            now_ts=1000,
+        )
+        self.store.save_generation_result(
+            {"source": "xiaohongshu", "post_id": "n2", "post_url": "https://www.xiaohongshu.com/explore/n2?xsec_token=t2"},
+            scan_status="matched",
+            scan_note="n2",
+            comments_count=0,
+            new_actions=[make_action(action_id="a2", text="先领首页隐藏券再结算会便宜不少。", status="ready")],
+            now_ts=1000,
+        )
+
+        acc1 = {"account_id": "acc_1", "platform": "xiaohongshu", "user_data_dir": str(Path(self.tmp_dir.name) / "post_1"), "enabled": True, "resume_after": ""}
+        acc2 = {"account_id": "acc_2", "platform": "xiaohongshu", "user_data_dir": str(Path(self.tmp_dir.name) / "post_2"), "enabled": True, "resume_after": ""}
+        viewer_dir = str(Path(self.tmp_dir.name) / "xhs_pull")
+
+        client = _FakeXhsClient(fail_dir_token="post_1")
+        res = dispatch_replies(self.store, platform="xiaohongshu", poster_accounts=[acc1, acc2], limit=2, now_ts=5000, xhs_client=client)
+        self.assertEqual(res["sent"], 2)
+
+        client.verify_script["cm_1"] = {"ok": True, "verdict": "not_visible", "likes": 0, "sub_replies": [], "message": "未找到"}
+        client.verify_script["cm_2"] = {"ok": True, "verdict": "not_visible", "likes": 0, "sub_replies": [], "message": "未找到"}
+
+        self_blk = patrol_comments(self.store, platform="xiaohongshu", observer_user_data_dir=acc2["user_data_dir"], poster_accounts=[acc2], now_ts=5100, xhs_client=client)
         self.assertEqual(self_blk["checked"], 0)
         self.assertEqual(self_blk["details"][0]["error_code"], "SELF_VERIFY_FORBIDDEN")
 
-        pub_res = verifier.verify_platform("xiaohongshu", viewer_user_data_dir="", min_age_sec=60, now_ts=6000)
-        self.assertEqual(pub_res["not_visible"], 2)
-        acc2_after = self.store.get_account("acc_2")
-        assert acc2_after is not None
-        self.assertEqual(acc2_after.health_state, "tripped")
+        p_res = patrol_comments(self.store, platform="xiaohongshu", observer_user_data_dir=viewer_dir, poster_accounts=[acc2], now_ts=5200, xhs_client=client)
+        self.assertEqual(p_res["folded"], 2)
+
+        st2 = self.store.check_account_available(acc2, consecutive_folded_limit=2, now_ts=5300)
+        st1 = self.store.check_account_available(acc1, consecutive_folded_limit=2, now_ts=5300)
+        self.assertFalse(st2["allowed"])
+        self.assertEqual(st2["state"], "folded_paused")
+        self.assertTrue(st1["allowed"])
+
+        # 填写 resume_after（晚于 5000）人工解冻后，不改历史数据即可恢复发送
+        acc2_resumed = dict(acc2, resume_after=5100)
+        st2_resumed = self.store.check_account_available(acc2_resumed, consecutive_folded_limit=2, now_ts=5300)
+        self.assertTrue(st2_resumed["allowed"])
+        self.assertEqual(st2_resumed["recent_folded_streak"], 0)
+
+    def test_parallel_workers_and_unified_comment_reply_closed_loop(self) -> None:
+        self.store.save_item(
+            {
+                "item_id": "tissue_24",
+                "title": "维达抽纸 24包",
+                "price": 29.9,
+                "price_desc": "领首页满减券拍2件实付29.9元共24包",
+                "summary": "三层加厚不掉屑",
+                "detail": "先领首页隐藏券，加购2件一起拍",
+                "keywords": ["维达抽纸"],
+                "enabled": True,
+            }
+        )
+        self.store.save_generation_result(
+            {
+                "source": "xiaohongshu",
+                "post_id": "n_follow",
+                "post_url": "https://www.xiaohongshu.com/explore/n_follow?xsec_token=tk",
+                "post_title": "家里抽纸快用完了有推荐吗",
+            },
+            scan_status="matched",
+            scan_note="历史已发",
+            comments_count=0,
+            new_actions=[
+                make_action(
+                    action_id="act_init_1",
+                    item_id="tissue_24",
+                    target_type="post",
+                    text="领首页隐藏券拍两件24包实付29.9。",
+                    status="sent",
+                    sent_by_account="acc_1",
+                    sent_comment_id="cm_ours_1",
+                    sent_at=2000,
+                    visibility="visible",
+                    checked_at=2500,
+                )
+            ],
+            now_ts=2000,
+        )
+
+        client = _FakeXhsClient()
+        client.verify_script["cm_ours_1"] = {
+            "ok": True,
+            "verdict": "visible",
+            "likes": 6,
+            "sub_replies": [
+                {"reply_id": "cm_ours_1", "author_name": "我自己", "content": "自己重复的"},
+                {"reply_id": "cm_buyer_1", "author_name": "路人甲", "content": "真的只要29.9吗？会不会很薄？", "create_time": 4200},
+            ],
+        }
+
+        acc1 = {"account_id": "acc_1", "platform": "xiaohongshu", "user_data_dir": str(Path(self.tmp_dir.name) / "p1"), "enabled": True}
+        acc2 = {"account_id": "acc_2", "platform": "xiaohongshu", "user_data_dir": str(Path(self.tmp_dir.name) / "p2"), "enabled": True}
+        viewer_dir = str(Path(self.tmp_dir.name) / "xhs_pull")
+
+        def _fake_harvest(kws, **_kwargs):
+            hmgr = HarvestedPostManager(_FakeDbWrapper(self.env.db), collection_name="harvested_social_posts")
+            new_post = normalize_and_enrich_post_schema(
+                to_standard_post(
+                    {
+                        "note_id": "675a00000000000000000099",
+                        "title": "维达抽纸怎么买划算",
+                        "desc": "家里快用完了想囤点维达抽纸",
+                        "xsec_token": "tk_new",
+                        "publish_time": 4500,
+                    },
+                    search_keywords=list(kws),
+                )
+            )
+            hmgr.upsert_posts([new_post])
+            return {"platform_errors": {}, "platform_health": {}, "total_posts": 1}
+
+        def _fake_llm(prompt: str):
+            if "cm_buyer_1" in prompt:
+                return {
+                    "replies": [
+                        {
+                            "target_type": "comment",
+                            "target_comment_id": "cm_buyer_1",
+                            "item_id": "tissue_24",
+                            "text": "是三层加厚100抽那款，不薄也不怎么掉屑。",
+                            "use_images": False,
+                            "reason": "回应网友追问",
+                        }
+                    ],
+                    "skip_reason": "",
+                }
+            return {
+                "replies": [
+                    {
+                        "target_type": "post",
+                        "target_comment_id": "",
+                        "item_id": "tissue_24",
+                        "text": "可以领首页隐藏券加购两件一起结算，24包实付29.9。",
+                        "use_images": False,
+                        "reason": "匹配抽纸需求",
+                    }
+                ],
+                "skip_reason": "",
+            }
+
+        out = run_once(
+            self.store,
+            tasks=("collect", "patrol", "generate", "dispatch"),
+            platform="xiaohongshu",
+            poster_accounts=[acc2, acc1],
+            observer_user_data_dir=viewer_dir,
+            dispatch_limit=5,
+            now_ts=5000,
+            harvest_fn=_fake_harvest,
+            llm_fn=_fake_llm,
+            xhs_client=client,
+        )
+
+        self.assertEqual(out["patrol"]["new_incoming_comments"], 1)
+        self.assertEqual(out["generate"]["actions_ready"], 2)
+        self.assertEqual(out["dispatch"]["sent"], 2)
+
+        post_follow = self.store.get_promo_post("xiaohongshu:n_follow")
+        assert post_follow
+        self.assertEqual(len(post_follow["actions"]), 2)
+        self.assertEqual(post_follow["incoming_comments"], [])
+        reply_act = post_follow["actions"][1]
+        self.assertEqual(reply_act["target_type"], "comment")
+        self.assertEqual(reply_act["target_comment_id"], "cm_buyer_1")
+        self.assertEqual(reply_act["parent_action_id"], "act_init_1")
+        self.assertEqual(reply_act["sent_by_account"], "acc_1")
+        self.assertEqual(reply_act["status"], "sent")
+
+        # 测试 4 个并行独立线程启动与退出
+        with mock.patch("promotion.runner.PromoStore", return_value=self.store):
+            rounds = run_parallel_workers(
+                tasks=("collect", "patrol", "generate", "dispatch"),
+                platform="xiaohongshu",
+                poster_accounts=[acc1, acc2],
+                observer_user_data_dir=viewer_dir,
+                intervals={"collect": 60, "patrol": 60, "generate": 60, "dispatch": 60},
+                max_rounds_per_task=1,
+                harvest_fn=lambda *_a, **_k: {"platform_errors": {}, "platform_health": {}, "total_posts": 0},
+                llm_fn=lambda _p: {"replies": [], "skip_reason": "跳过"},
+                xhs_client=client,
+            )
+        self.assertEqual(rounds, {"collect": 1, "patrol": 1, "generate": 1, "dispatch": 1})
+
+        report = self.store.build_status_report([acc1, acc2], source="xiaohongshu", now_ts=5100)
+        summary_text = format_status_report(report)
+        self.assertIn("推广工作台总览", summary_text)
+        self.assertIn("acc_1", summary_text)
 
 
 if __name__ == "__main__":

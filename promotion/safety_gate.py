@@ -1,13 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-公域推广出站硬规则安全门禁 (`promotion/safety_gate.py`, Fail-Closed)。
-=====================================================================
-在「生成入库」与「真实发评前」双重拦截：
-1. 公域防吞评引流词与变形拆分（私信/主页/公众号/vx/加群/链接/口令）
-2. 零资金交易合规词与黑话红线（返现/返利/提现/佣金/神车/上车/亓）
-3. 空洞营销腔、连发感叹号与长度边界
+公域推广确定性安全门禁 (`promotion/safety_gate.py`)
+===================================================
+只守住两条核心硬底线，不对评论长短做任何字数上限或下限限制：
+1. 正文非空；
+2. 剥离空白、标点与零宽字符后，拦截公域必吞的站外引流词/网址/口令，以及违规返利/黑话词。
 """
-from dataclasses import asdict, dataclass, field
 import re
 from typing import Any, Dict, List, Tuple
 
@@ -71,47 +69,19 @@ _RAW_COMPLIANCE_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
     ("禁止使用黑话字符「亓」", re.compile(r"亓")),
 )
 
-_HYPE_WORDS: Tuple[str, ...] = (
-    "闭眼入",
-    "全网最低",
-    "抄底福利",
-    "超值严选",
-    "底价雷达",
-    "精选好价",
-)
-
-
-@dataclass
-class SafetyCheckResult:
-    passed: bool
-    violations: List[str] = field(default_factory=list)
-    normalized_text: str = ""
-
-    def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
-
 
 def normalize_for_safety_scan(text: str) -> str:
     return _ZERO_WIDTH_AND_SEP_RE.sub("", str(text or "")).lower()
 
 
-def check_comment_safety(
-    text: str,
-    min_len: int = 10,
-    max_len: int = 180,
-) -> SafetyCheckResult:
+def check_comment_safety(text: str) -> Dict[str, Any]:
     raw = str(text or "").strip()
     compact = normalize_for_safety_scan(raw)
     violations: List[str] = []
 
     if not raw:
         violations.append("评论正文为空")
-        return SafetyCheckResult(passed=False, violations=violations, normalized_text=compact)
-
-    if len(raw) < int(min_len):
-        violations.append(f"字数过短（{len(raw)} < {min_len}），信息量不足易被判水评")
-    if len(raw) > int(max_len):
-        violations.append(f"字数过长（{len(raw)} > {max_len}），在评论区易显广告/机器腔")
+        return {"passed": False, "violations": violations, "normalized_text": compact}
 
     for label, pat in _RAW_DIVERSION_PATTERNS:
         if pat.search(raw):
@@ -129,15 +99,8 @@ def check_comment_safety(
         if w in compact:
             violations.append(f"命中合规/黑话红线词: {w}")
 
-    for w in _HYPE_WORDS:
-        if w in compact:
-            violations.append(f"命中空洞营销禁用词: {w}")
-
-    if re.search(r"[!！]{3,}", raw):
-        violations.append("连续感叹号过多（>=3），存在廉价营销腔风险")
-
-    return SafetyCheckResult(
-        passed=(len(violations) == 0),
-        violations=violations,
-        normalized_text=compact,
-    )
+    return {
+        "passed": len(violations) == 0,
+        "violations": violations,
+        "normalized_text": compact,
+    }

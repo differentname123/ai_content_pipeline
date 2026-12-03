@@ -1,54 +1,42 @@
 # -*- coding: utf-8 -*-
 """
-`promotion` — 与 `content_pipeline`、`x_growth` 完全正交的独立多平台推广工作台。
-===============================================================================
-四大彻底解耦的独立模块：
-1. `select_items.py`       : 待推广商品/虚拟服务选品台 (`promo_items`)
-2. `collect_posts.py`      : 按关键词调用主仓 `harvest_by_keywords` 统一拉取帖子入 `harvested_social_posts`
-3. `generate_replies.py`   : 纯离线只读原帖库并生成合规回复存入 `promo_replies`
-4. `dispatch_and_verify.py`: 多平台多账号独立消费发送 + 第三方公开验存与早停熔断
+`promotion` — 极简并行 2 表独立推广工作台
+===========================================
+仅维护 2 张推广专属集合（对公共原帖库 `harvested_social_posts` 严格只读）：
+1. `promo_items` : 待推广商品/服务选品库（`keywords` 由上游直接提供）
+2. `promo_posts` : 一帖一行推广总台账（扫描状态、2 类评论动作 `actions[]`、新网友追问 `incoming_comments[]`）
 """
 
-from promotion.collect_posts import collect_posts_for_items
-from promotion.dispatch_and_verify import MultiAccountDispatcher, ReplyVerifier
-from promotion.generate_replies import ReplyGenerator, is_high_intent_comment, prefilter_items_for_target
-from promotion.item_manager import DEFAULT_IMAGE_STORE_DIR, ItemManager
-from promotion.observer import GateDecision, HealthObserver, ObserverPolicy
-from promotion.platform_actions import (
-    PromoPlatformAdapter,
-    PromoPlatformCapabilities,
-    XhsPromoAdapter,
-    get_promo_platform,
-    list_promo_platforms,
-    register_promo_platform,
+from promotion.config import CONSECUTIVE_FOLDED_LIMIT, OBSERVER_USER_DATA_DIR, PLATFORM, POSTER_ACCOUNTS
+from promotion.runner import format_status_report, run_once, run_parallel_workers
+from promotion.safety_gate import check_comment_safety
+from promotion.store import DEFAULT_IMAGE_STORE_DIR, PromoStore, make_action, normalize_item
+from promotion.workers import (
+    collect_posts,
+    dispatch_replies,
+    generate_replies,
+    match_candidate_items,
+    patrol_comments,
+    resolve_xhs_note_url,
 )
-from promotion.safety_gate import SafetyCheckResult, check_comment_safety
-from promotion.schemas import PromoAccountConfig, PromoAccountRecord, PromoItem, PromoReply
-from promotion.store import PromoStore
 
 __all__ = [
+    "CONSECUTIVE_FOLDED_LIMIT",
     "DEFAULT_IMAGE_STORE_DIR",
-    "GateDecision",
-    "HealthObserver",
-    "ItemManager",
-    "MultiAccountDispatcher",
-    "ObserverPolicy",
-    "PromoAccountConfig",
-    "PromoAccountRecord",
-    "PromoItem",
-    "PromoPlatformAdapter",
-    "PromoPlatformCapabilities",
-    "PromoReply",
+    "OBSERVER_USER_DATA_DIR",
+    "PLATFORM",
+    "POSTER_ACCOUNTS",
     "PromoStore",
-    "ReplyGenerator",
-    "ReplyVerifier",
-    "SafetyCheckResult",
-    "XhsPromoAdapter",
     "check_comment_safety",
-    "collect_posts_for_items",
-    "get_promo_platform",
-    "is_high_intent_comment",
-    "list_promo_platforms",
-    "prefilter_items_for_target",
-    "register_promo_platform",
+    "collect_posts",
+    "dispatch_replies",
+    "format_status_report",
+    "generate_replies",
+    "make_action",
+    "match_candidate_items",
+    "normalize_item",
+    "patrol_comments",
+    "resolve_xhs_note_url",
+    "run_once",
+    "run_parallel_workers",
 ]

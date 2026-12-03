@@ -1136,6 +1136,10 @@ def harvest_by_keywords(
     def _search_one_platform(plat_name: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         p_cfg = dict(effective_p_cfgs.get(plat_name) or {})
         harvester = create_harvester_instance(plat_name, p_cfg)
+        extra_kwargs: Dict[str, Any] = {}
+        for key in ("max_comments", "headless", "sort", "note_type"):
+            if key in p_cfg and p_cfg[key] is not None:
+                extra_kwargs[key] = p_cfg[key]
         raw_hits = harvester.search_or_topic_posts(
             query=query_str,
             count=per_platform_limit,
@@ -1143,6 +1147,7 @@ def harvest_by_keywords(
             fetch_comments=fetch_comments,
             fetch_external_links=fetch_external_links,
             download_media=download_media,
+            **extra_kwargs,
         ) or []
         valid_hits = [p for p in raw_hits if harvester.is_valuable_post(p, p_cfg)]
         h_summary = harvester.get_health_summary() if hasattr(harvester, "get_health_summary") else {}

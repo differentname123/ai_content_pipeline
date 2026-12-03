@@ -824,6 +824,7 @@ class XhsClient:
             "search_payloads": [],
             "feed_payloads": [],
             "comment_payloads": [],
+            "top_comment_payloads": [],
             "post_comment_payloads": [],
             "api_events": [],
         }
@@ -869,7 +870,10 @@ class XhsClient:
                 tracker["search_payloads"].append(body)
             elif "/feed" in endpoint:
                 tracker["feed_payloads"].append(body)
-            elif "/comment/page" in endpoint or "/comment/sub/page" in endpoint:
+            elif "/comment/page" in endpoint:
+                tracker["comment_payloads"].append(body)
+                tracker["top_comment_payloads"].append(body)
+            elif "/comment/sub/page" in endpoint:
                 tracker["comment_payloads"].append(body)
             elif "/comment/post" in endpoint:
                 tracker["post_comment_payloads"].append(body)
@@ -1468,33 +1472,96 @@ class XhsClient:
             "comments": [],
         }
 
-    def _collect_comments_on_page(
+    def _try_expand_sub_comments(self, page: Any, comment_id: str) -> bool:
+        cid = str(comment_id or "").strip()
+        if not cid:
+            return False
+        target = page.locator(f"#comment-{cid}, [data-id='{cid}']").first
+        try:
+            if target.count() == 0:
+                return False
+            expand_selectors = (
+                ".show-more",
+                "[class*='show-more']",
+                "span:has-text('展开')",
+                "div:has-text('展开')",
+                "button:has-text('展开')",
+            )
+            for sel in expand_selectors:
+                btn = target.locator(sel).first
+                try:
+                    if btn.count() > 0 and btn.is_visible():
+                        btn.scroll_into_view_if_needed()
+                        btn.click(timeout=2000)
+                        page.wait_for_timeout(450)
+                        return True
+                except Exception:
+                    continue
+        except Exception:
+            return False
+        return False
+
+    def _collect_comments_with_meta(
         self,
         page: Any,
         tracker: Dict[str, Any],
         note_id: str,
         max_comments: int,
-    ) -> List[Dict[str, Any]]:
+        *,
+        stop_comment_id: str = "",
+        stop_expected_text: str = "",
+        expand_parent_comment_id: str = "",
+    ) -> Tuple[List[Dict[str, Any]], bool]:
         comments: List[Dict[str, Any]] = []
         deadline = time.monotonic() + 8.0
         while time.monotonic() < deadline and not tracker["comment_payloads"]:
             page.wait_for_timeout(250)
 
+        expanded_parent = False
+
         def _drain() -> bool:
             nonlocal comments
-            has_more = True
-            for pl in tracker["comment_payloads"]:
+            top_pls = tracker.get("top_comment_payloads")
+            pls_for_has_more = top_pls if top_pls else tracker.get("comment_payloads") or []
+            has_more = True if pls_for_has_more else False
+            for pl in pls_for_has_more:
                 data = pl.get("data") if isinstance(pl.get("data"), dict) else {}
                 if data.get("has_more") is False:
                     has_more = False
+            for pl in tracker.get("comment_payloads") or []:
                 comments = _merge_xhs_comments(comments, parse_xhs_comments(pl, note_id=note_id))
             return has_more
 
+        def _maybe_expand_parent() -> None:
+            nonlocal expanded_parent
+            if expanded_parent or not expand_parent_comment_id:
+                return
+            before_pl = len(tracker.get("comment_payloads") or [])
+            if self._try_expand_sub_comments(page, expand_parent_comment_id):
+                expanded_parent = True
+                wait_end = time.monotonic() + 2.5
+                while time.monotonic() < wait_end and len(tracker.get("comment_payloads") or []) == before_pl:
+                    page.wait_for_timeout(200)
+                _drain()
+
+        def _hit_target() -> bool:
+            if not stop_comment_id and not stop_expected_text:
+                return False
+            return (
+                match_verified_comment(
+                    comments,
+                    comment_id=stop_comment_id,
+                    expected_text=stop_expected_text,
+                )
+                is not None
+            )
+
         has_more = _drain()
+        _maybe_expand_parent()
         no_new_rounds = 0
         # 【保留过滤原因说明】单帖评论滚动至多 10 轮且按 max_comments 截断，防止爆窗与高频接口触发风控。
         for _ in range(10):
-            if len(comments) >= max_comments or not has_more:
+            if _hit_target() or len(comments) >= max_comments or not has_more:
                 break
             before = len(comments)
             before_pl = len(tracker["comment_payloads"])
@@ -1512,6 +1579,7 @@ class XhsClient:
             while time.monotonic() < wait_end and len(tracker["comment_payloads"]) == before_pl:
                 page.wait_for_timeout(200)
             has_more = _drain()
+            _maybe_expand_parent()
             if len(comments) == before:
                 no_new_rounds += 1
                 if no_new_rounds >= 2:
@@ -1519,7 +1587,22 @@ class XhsClient:
             else:
                 no_new_rounds = 0
 
-        return comments[:max_comments]
+        return comments[:max_comments], has_more
+
+    def _collect_comments_on_page(
+        self,
+        page: Any,
+        tracker: Dict[str, Any],
+        note_id: str,
+        max_comments: int,
+    ) -> List[Dict[str, Any]]:
+        comments, _has_more = self._collect_comments_with_meta(
+            page,
+            tracker,
+            note_id=note_id,
+            max_comments=max_comments,
+        )
+        return comments
 
     def _fetch_detail_on_page(
         self,
@@ -1895,8 +1978,9 @@ class XhsClient:
         *,
         comment_id: str = "",
         expected_text: str = "",
+        reply_to_comment_id: str = "",
         viewer_user_data_dir: Union[str, Path] = "",
-        max_comments: int = 30,
+        max_comments: int = 80,
         headless: bool = True,
     ) -> Dict[str, Any]:
         raw_url = str(note_url or "").strip()
@@ -1919,11 +2003,19 @@ class XhsClient:
                 tracker = self._attach_network_tracker(page)
                 self._goto_resilient(page, target_url, timeout=25000)
 
-                comments = self._collect_comments_on_page(page, tracker, note_id=note_id, max_comments=max(1, int(max_comments)))
+                comments, has_more = self._collect_comments_with_meta(
+                    page,
+                    tracker,
+                    note_id=note_id,
+                    max_comments=max(1, int(max_comments)),
+                    stop_comment_id=comment_id,
+                    stop_expected_text=expected_text,
+                    expand_parent_comment_id=reply_to_comment_id,
+                )
                 err_code, reason = self._check_risk_or_offline(page, tracker)
 
                 if not comments and err_code:
-                    return {"ok": False, "platform": self.platform_code, "url": target_url, "verdict": "inconclusive", "scanned_comments": 0, "error_code": err_code, "message": f"验存受阻（无法确定是否被吞评）: {reason}", "is_offline": (err_code == "ACCOUNT_OFFLINE"), "is_risk_blocked": (err_code == "RISK_CONTROL_BLOCKED")}
+                    return {"ok": False, "platform": self.platform_code, "url": target_url, "verdict": "inconclusive", "scanned_comments": 0, "error_code": err_code, "message": f"验存受阻（无法确定是否被折叠）: {reason}", "is_offline": (err_code == "ACCOUNT_OFFLINE"), "is_risk_blocked": (err_code == "RISK_CONTROL_BLOCKED")}
 
                 if not tracker["comment_payloads"] and not comments:
                     return {"ok": False, "platform": self.platform_code, "url": target_url, "verdict": "inconclusive", "scanned_comments": 0, "error_code": "COMMENTS_NOT_LOADED", "message": "未能拉取到评论接口数据（可能访客态被登录墙拦截），建议配置独立观察号 viewer_user_data_dir"}
@@ -1936,6 +2028,19 @@ class XhsClient:
                         if str(c.get("reply_id") or "") != mid
                         and (str(c.get("parent_id") or "") == mid or str(c.get("reply_to_id") or "") == mid)
                     ]
+                    if safe_int(matched.get("replies"), 0) > len(sub_replies) and mid:
+                        before_pl = len(tracker.get("comment_payloads") or [])
+                        if self._try_expand_sub_comments(page, mid):
+                            wait_end = time.monotonic() + 2.5
+                            while time.monotonic() < wait_end and len(tracker.get("comment_payloads") or []) == before_pl:
+                                page.wait_for_timeout(200)
+                            for pl in (tracker.get("comment_payloads") or [])[before_pl:]:
+                                comments = _merge_xhs_comments(comments, parse_xhs_comments(pl, note_id=note_id))
+                            sub_replies = [
+                                c for c in comments
+                                if str(c.get("reply_id") or "") != mid
+                                and (str(c.get("parent_id") or "") == mid or str(c.get("reply_to_id") or "") == mid)
+                            ]
                     return {
                         "ok": True,
                         "platform": self.platform_code,
@@ -1948,7 +2053,21 @@ class XhsClient:
                         "message": "公开视角验存成功：目标评论真实可见",
                     }
 
-                return {"ok": True, "platform": self.platform_code, "url": target_url, "verdict": "not_visible", "scanned_comments": len(comments), "likes": 0, "sub_replies": [], "message": f"已扫描前 {len(comments)} 条公开评论，未找到目标评论（可能已被系统暗吞或超出扫描深度）"}
+                if has_more:
+                    return {
+                        "ok": False,
+                        "platform": self.platform_code,
+                        "url": target_url,
+                        "verdict": "inconclusive",
+                        "scan_truncated": True,
+                        "scanned_comments": len(comments),
+                        "likes": 0,
+                        "sub_replies": [],
+                        "error_code": "SCAN_TRUNCATED",
+                        "message": f"大热帖评论未扫完（已扫 {len(comments)} 条且仍有更多），暂不判定折叠",
+                    }
+
+                return {"ok": True, "platform": self.platform_code, "url": target_url, "verdict": "not_visible", "scanned_comments": len(comments), "likes": 0, "sub_replies": [], "message": f"已扫完 {len(comments)} 条公开评论，未找到目标评论（可能已被系统折叠或删除）"}
         except XhsLockTimeoutError as exc:
             return {"ok": False, "platform": self.platform_code, "url": target_url, "verdict": "inconclusive", "error_code": "LOCK_TIMEOUT", "message": str(exc)}
         except Exception as exc:
