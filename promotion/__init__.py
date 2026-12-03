@@ -8,7 +8,6 @@
 
 from promotion.config import CONSECUTIVE_FOLDED_LIMIT, OBSERVER_USER_DATA_DIR, PLATFORM, POSTER_ACCOUNTS
 from promotion.runner import format_status_report, run_once, run_parallel_workers
-from promotion.safety_gate import check_comment_safety
 from promotion.store import DEFAULT_IMAGE_STORE_DIR, PromoStore, make_action, normalize_item
 from promotion.workers import (
     collect_posts,
@@ -16,7 +15,6 @@ from promotion.workers import (
     generate_followup_replies,
     generate_post_replies,
     generate_replies,
-    match_candidate_items,
     patrol_comments,
     resolve_xhs_note_url,
 )
@@ -28,7 +26,6 @@ __all__ = [
     "PLATFORM",
     "POSTER_ACCOUNTS",
     "PromoStore",
-    "check_comment_safety",
     "collect_posts",
     "dispatch_replies",
     "format_status_report",
@@ -36,7 +33,6 @@ __all__ = [
     "generate_post_replies",
     "generate_replies",
     "make_action",
-    "match_candidate_items",
     "normalize_item",
     "patrol_comments",
     "resolve_xhs_note_url",

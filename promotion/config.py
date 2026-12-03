@@ -2,7 +2,7 @@
 """
 独立推广工作台配置 (`promotion/config.py`)
 =========================================
-全部运行参数、默认阈值与账号配置均在此显式声明，无任何隐藏参数。
+全部运行参数、默认阈值与账号配置均在此显式声明，无任何隐藏限制。
 """
 from typing import Any, Dict, List
 
@@ -51,10 +51,9 @@ PATROL_TARGET_COMMENTS = 100
 PATROL_HEADLESS = True
 PATROL_INTERVAL_SEC = 1800
 
-# 3. 离线 AI 生成配置（全量处理待处理帖子，不设单轮上限；两阶段初筛降低调用成本）
-BATCH_SCREEN_SIZE = 15
+# 3. 离线 AI 生成配置（全量处理待处理帖子，不设单轮上限；每批 20 篇初筛）
+BATCH_SCREEN_SIZE = 20
 INCREMENTAL_COMMENT_MIN_DELTA = 5
-POST_BODY_MAX_CHARS = 2000
 SCREEN_MODEL_GROUP = "low"
 REPLY_MODEL_GROUP = "medium"
 GENERATE_INTERVAL_SEC = 1800

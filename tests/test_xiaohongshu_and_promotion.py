@@ -37,7 +37,6 @@ from platforms.xhs_actions import (
     to_standard_post,
 )
 from promotion.runner import format_status_report, run_once, run_parallel_workers
-from promotion.safety_gate import check_comment_safety
 from promotion.store import PromoStore, make_action
 from promotion.workers import (
     collect_posts,
@@ -45,7 +44,6 @@ from promotion.workers import (
     generate_followup_replies,
     generate_post_replies,
     generate_replies,
-    match_candidate_items,
     patrol_comments,
 )
 
@@ -518,15 +516,17 @@ class TestPromotionDecoupledModules(unittest.TestCase):
         )
 
         hmgr = HarvestedPostManager(_FakeDbWrapper(self.env.db), collection_name="harvested_social_posts")
+        # 刻意放一篇不含任何关键词且标记 is_commercial=True、正文超过 2500 字的帖子，验证不会被擅自过滤或截断
+        long_desc = "无匹配关键词但是确实有潜在需求-" + ("正文不截断测试内容" * 200) + "【末尾不截断校验标记】"
         reject_post = normalize_and_enrich_post_schema(
             to_standard_post(
                 {
                     "note_id": "675a00000000000000000001",
-                    "title": "AI会员太贵吐槽一下",
-                    "desc": "随便发发牢骚而已",
+                    "title": "日常工作体验记录",
+                    "desc": long_desc,
+                    "is_commercial": True,
                     "publish_time": now - 3600,
-                },
-                search_keywords=["AI会员太贵"],
+                }
             )
         )
         user_post = normalize_and_enrich_post_schema(
@@ -579,7 +579,7 @@ class TestPromotionDecoupledModules(unittest.TestCase):
                     {
                         "post_key": "xiaohongshu:675a00000000000000000001",
                         "worth_deep_gen": False,
-                        "reason": "纯情绪吐槽且无评论求助",
+                        "reason": "初筛判定无回复必要",
                     },
                     {
                         "post_key": "xiaohongshu:675a00000000000000000002",
@@ -597,10 +597,9 @@ class TestPromotionDecoupledModules(unittest.TestCase):
                         {
                             "target_type": "comment",
                             "target_comment_id": "c_inc_1",
-                            "item_id": "ai_vip",
-                            "text": "可以和同事四人凑单分摊，成本低且会话独立。",
-                            "use_images": False,
-                            "reason": "回复增量新评提问",
+                            "item_id": "",
+                            "text": "可以去我们网站或看我主页了解全站工具合集。",
+                            "reason": "推荐整体网站且不受词表限制",
                         }
                     ],
                     "skipped_targets": [
@@ -614,16 +613,14 @@ class TestPromotionDecoupledModules(unittest.TestCase):
                         "target_type": "comment",
                         "target_comment_id": "c_ask_1",
                         "item_id": "ai_vip",
-                        "text": "可以试试和认识的人四人拼团分摊，独立会话记录也比较稳。",
-                        "use_images": False,
-                        "reason": "直接契合需求",
+                        "text": "可以私信或看主页了解四人拼团，独立会话比较稳。",
+                        "reason": "直接契合需求且不被擅自拦截词卡住",
                     },
                     {
                         "target_type": "post",
                         "target_comment_id": "",
                         "item_id": "ai_vip",
                         "text": "如果写周报用量稳定，找靠谱朋友四人合租人均十九块九够用了。",
-                        "use_images": False,
                         "reason": "匹配主帖诉求",
                     },
                 ],
@@ -636,13 +633,13 @@ class TestPromotionDecoupledModules(unittest.TestCase):
         out = generate_post_replies(
             self.store,
             platform="xiaohongshu",
-            batch_size=15,
+            batch_size=20,
             incremental_min_delta=5,
             now_ts=now,
             screen_llm_fn=_screen_llm,
             reply_llm_fn=_reply_llm,
         )
-        # 2 篇打包仅 1 次批量初筛 + 仅 1 篇过筛帖子进单帖精写
+        # 不包含关键词、带商业标记的帖子同样完整送入 20 篇批筛，且超长正文完全不截断
         self.assertEqual(out["posts_scanned"], 2)
         self.assertEqual(out["screen_batches"], 1)
         self.assertEqual(out["screen_passed"], 1)
@@ -650,6 +647,7 @@ class TestPromotionDecoupledModules(unittest.TestCase):
         self.assertEqual(out["actions_ready"], 2)
         self.assertEqual(len(screen_calls), 1)
         self.assertEqual(screen_calls[0][1]["prompt_file"], "batch_screen.md")
+        self.assertIn("【末尾不截断校验标记】", screen_calls[0][0])
         self.assertEqual(len(reply_calls), 1)
         self.assertEqual(reply_calls[0][1]["prompt_file"], "reply_post_and_comments.md")
         self.assertIn("【末尾关键注意点】", reply_calls[0][0])
@@ -659,12 +657,13 @@ class TestPromotionDecoupledModules(unittest.TestCase):
         p_usr = self.store.get_promo_post("xiaohongshu:675a00000000000000000002")
         assert p_rej and p_usr
         self.assertFalse(p_rej["screen_passed"])
-        self.assertEqual(p_rej["screen_reason"], "纯情绪吐槽且无评论求助")
+        self.assertEqual(p_rej["screen_reason"], "初筛判定无回复必要")
         self.assertTrue(p_usr["screen_passed"])
         self.assertEqual(p_usr["screen_reason"], "主帖与评论区均体现成本替换需求")
         self.assertEqual(len(p_rej["decision_logs"]), 1)
         self.assertGreaterEqual(len(p_usr["decision_logs"]), 4)
         self.assertEqual(p_usr["actions"][0]["designated_account"], "")
+        self.assertEqual(p_usr["actions"][0]["status"], "ready")
 
         raw_user = self.env.db["harvested_social_posts"].find_one({"post_id": "675a00000000000000000002"}, {"_id": 0})
         self.assertNotIn("actions", raw_user)
@@ -679,7 +678,7 @@ class TestPromotionDecoupledModules(unittest.TestCase):
         self.assertEqual(out_small["posts_scanned"], 0)
         self.assertEqual(len(screen_calls), 0)
 
-        # 再新增 2 条（累计增量 >= 5）：触发增量重新初筛 + 精写（附带原始帖子与新增评论）
+        # 再新增 2 条（累计增量 >= 5）：触发增量重新初筛 + 精写（且允许返回空 item_id 推荐整体网站）
         user_post["comments"].append({"reply_id": "c_inc_1", "parent_id": "675a00000000000000000002", "author_name": "小张", "content": "怎么拼比较靠谱？", "likes": 3})
         user_post["comments"].append({"reply_id": "c_inc_2", "parent_id": "675a00000000000000000002", "author_name": "路人乙", "content": "哈哈", "likes": 1})
         hmgr.upsert_posts([user_post])
@@ -693,9 +692,6 @@ class TestPromotionDecoupledModules(unittest.TestCase):
         self.assertNotIn("c_skip_1", reply_calls[0][0])
 
     def test_patrol_syncs_raw_keeps_objective_threads_and_dispatch_irreversible(self) -> None:
-        self.assertTrue(check_comment_safety("很划算啊")["passed"])
-        self.assertFalse(check_comment_safety("")["passed"])
-        self.assertFalse(check_comment_safety("私 信 看 主 页 加vx领返现")["passed"])
 
         hmgr = HarvestedPostManager(_FakeDbWrapper(self.env.db), collection_name="harvested_social_posts")
         hmgr.upsert_posts(
@@ -844,7 +840,7 @@ class TestPromotionDecoupledModules(unittest.TestCase):
             new_actions=[
                 make_action(
                     action_id="act_init_1",
-                    item_id="tissue_24",
+                    item_id="retired_item_001",
                     target_type="post",
                     text="领首页隐藏券拍两件24包实付29.9。",
                     status="sent",
@@ -919,6 +915,7 @@ class TestPromotionDecoupledModules(unittest.TestCase):
                 "post_decision_reason": "主帖需求明确已回",
             }
 
+        # 即使原推荐商品 retired_item_001 已下架删除，分支 B 依然照常交由大模型判断（可改推其他商品或整个网站）
         def _followup_llm(prompt: str, prompt_meta: dict):
             self.assertEqual(prompt_meta["prompt_file"], "reply_followup.md")
             # 分支 B 提示词收到包含我方自己发言与新追问在内的完整客观对话历史
@@ -926,8 +923,9 @@ class TestPromotionDecoupledModules(unittest.TestCase):
             self.assertIn("cm_buyer_1", prompt)
             return {
                 "should_reply": True,
-                "text": "是三层加厚100抽那款，不薄也不怎么掉屑。",
-                "reason": "解答纸质厚度顾虑",
+                "item_id": "",
+                "text": "那款暂时下架了，可以看看我们网站其他几款加厚款抽纸。",
+                "reason": "原商品停用后顺势推荐整体网站",
             }
 
         out = run_once(

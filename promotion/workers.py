@@ -2,10 +2,10 @@
 """
 独立推广工作台 4 个并行核心任务 (`promotion/workers.py`)
 ======================================================
-1. `collect_posts`            : 按 `promo_items.keywords` 搜新帖（不截断已拉回评论）
-2. `patrol_comments`          : 全量巡逻近 24h 内及未首查评论（按时间排序），客观保存楼中楼并回写公共库
-3. `generate_replies`         : 彻底拆分为分支 A（批量初筛→单帖精写，含>=5条增量）与分支 B（独立追问），全量处理且全链路留因
-4. `dispatch_replies`         : 先查账号资格 -> 先专用后通用原子领取 -> 领即不可逆永不重发
+1. `collect_posts`   : 按 `promo_items.keywords` 搜新帖（不截断已拉回评论）
+2. `patrol_comments` : 全量巡逻近 24h 内及未首查评论（按时间排序），客观保存楼中楼并回写公共库
+3. `generate_replies`: 分支 A（每批 20 篇初筛→单帖精写，含>=5条增量）与分支 B（独立追问），零擅自限制，全链路留因
+4. `dispatch_replies`: 先查账号资格 -> 先专用后通用原子领取 -> 领即不可逆永不重发
 """
 import inspect
 import json
@@ -37,12 +37,10 @@ from promotion.config import (
     PATROL_WINDOW_HOURS,
     PLATFORM,
     POSTER_ACCOUNTS,
-    POST_BODY_MAX_CHARS,
     REPLY_MODEL_GROUP,
     SCREEN_MODEL_GROUP,
     SEARCH_SORT,
 )
-from promotion.safety_gate import check_comment_safety
 from promotion.store import PromoStore, make_action
 
 BATCH_SCREEN_PROMPT_REL = "promotion/batch_screen.md"
@@ -118,6 +116,23 @@ def _invoke_llm(
     except Exception:
         param_count = 1
     return llm_fn(prompt, prompt_meta) if param_count >= 2 else llm_fn(prompt)
+
+
+def _build_item_cards_view(items: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return [
+        {
+            "item_id": it["item_id"],
+            "名称": it["title"],
+            "价格": f"{it['price']:g}元" if it.get("price") is not None else "未填数字价",
+            "价格与门槛说明": it.get("price_desc", ""),
+            "核心卖点": it.get("summary", ""),
+            "操作与使用详情": it.get("detail", ""),
+            "关键词": list(it.get("keywords") or []),
+            "是否备有图片": bool(it.get("images")),
+            "当前是否启用": bool(it.get("enabled", True)),
+        }
+        for it in items
+    ]
 
 
 # ==============================================================================
@@ -279,7 +294,6 @@ def patrol_comments(
         )
         vis = str(rec.get("visibility") or "inconclusive")
 
-        # 顺手将拉回的新评论与最新帖子详情非破坏性合并回公共原帖库
         all_comments = v_res.get("all_comments") or []
         note_detail = v_res.get("note_detail")
         if all_comments or note_detail:
@@ -313,72 +327,7 @@ def patrol_comments(
 
 
 # ==============================================================================
-# 候选商品直白匹配（无魔法打分）
-# ==============================================================================
-def match_candidate_items(
-    raw_post: Optional[Dict[str, Any]],
-    linked_item_ids: Sequence[str],
-    enabled_items: Sequence[Dict[str, Any]],
-) -> List[Dict[str, Any]]:
-    selected: List[Dict[str, Any]] = []
-    seen_ids: set[str] = set()
-    by_id = {it["item_id"]: it for it in enabled_items}
-
-    for lid in linked_item_ids:
-        if lid in by_id and lid not in seen_ids:
-            seen_ids.add(lid)
-            selected.append(by_id[lid])
-
-    if raw_post is None:
-        return selected
-
-    meta = raw_post.get("metadata") or {}
-    pextra = meta.get("platform_extra") or {}
-    content_obj = raw_post.get("content") or {}
-    search_kws = {str(x or "").strip().lower() for x in (pextra.get("search_keywords") or []) if str(x or "").strip()}
-    comments_text = " ".join(str(c.get("content") or "") for c in (raw_post.get("comments") or []) if isinstance(c, dict))
-    haystack = " ".join(
-        [
-            get_unified_post_text(raw_post, include_comments=False),
-            " ".join(str(t) for t in (content_obj.get("hashtags") or [])),
-            " ".join(search_kws),
-            comments_text,
-        ]
-    ).lower()
-
-    for item in enabled_items:
-        iid = item["item_id"]
-        if iid in seen_ids:
-            continue
-        for kw in item.get("keywords") or []:
-            k = str(kw or "").strip().lower()
-            if not k:
-                continue
-            if k in search_kws or k in haystack:
-                seen_ids.add(iid)
-                selected.append(item)
-                break
-
-    return selected
-
-
-def _build_item_cards_view(candidates: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    return [
-        {
-            "item_id": it["item_id"],
-            "名称": it["title"],
-            "价格": f"{it['price']:g}元" if it.get("price") is not None else "未填数字价",
-            "价格与门槛说明": it.get("price_desc", ""),
-            "核心卖点": it.get("summary", ""),
-            "操作与使用详情": it.get("detail", ""),
-            "是否备有图片": bool(it.get("images")),
-        }
-        for it in candidates
-    ]
-
-
-# ==============================================================================
-# 任务 3 分支 A：全量新帖 + >=5条新增评论增量 -> 批量初筛 -> 单帖精写（全留因）
+# 任务 3 分支 A：全量新帖 + >=5条增量 -> 每批 20 篇初筛 -> 单帖精写（零擅自过滤）
 # ==============================================================================
 def generate_post_replies(
     store: PromoStore,
@@ -392,15 +341,14 @@ def generate_post_replies(
 ) -> Dict[str, Any]:
     """
     分支 A（独立处理原帖与原帖网友评论）：
-    - 全量拉取未处理新帖与新增评论 >= 5 条的老帖；
-    - 阶段 1：按批打包调 `batch_screen.md`（low 组）初筛，无论过与不过均落库保存原因；
-    - 阶段 2：仅初筛通过的单帖调 `reply_post_and_comments.md`（medium 组）精写，产出通用动作（`designated_account=""`）并保留全部采纳/跳过原因。
+    - 不以关键词过滤帖子、不以商业标签跳过主帖、不截断原帖正文、不做内容/敏感词拦截；
+    - 全量拉取未处理新帖与新增评论 >= 5 条的老帖，每批 20 篇打包调 `batch_screen.md` 初筛；
+    - 初筛过关后调 `reply_post_and_comments.md` 单帖精写，全量保存过与不过的判断原因。
     """
     plat = str(platform or PLATFORM).strip().lower()
     now = int(now_ts if now_ts is not None else time.time())
     enabled_items = store.list_items(enabled_only=True, limit=200)
-    if not enabled_items:
-        return {"ok": False, "message": "promo_items 中没有已启用的待推广标的，请先运行 select_items.py 添加"}
+    items_catalog_json = json.dumps(_build_item_cards_view(enabled_items), ensure_ascii=False, indent=2)
 
     work_list = store.find_posts_for_branch_a(source=plat, incremental_min_delta=incremental_min_delta)
     summary: Dict[str, Any] = {
@@ -412,7 +360,6 @@ def generate_post_replies(
         "screen_rejected": 0,
         "actions_created": 0,
         "actions_ready": 0,
-        "actions_failed": 0,
         "posts_skipped": 0,
         "llm_errors": 0,
     }
@@ -473,34 +420,25 @@ def generate_post_replies(
                 }
             )
 
-        if not post_body:
-            can_comment_post, post_deny_reason = False, "主帖正文为空"
-        elif bool(pextra.get("is_commercial")):
-            can_comment_post, post_deny_reason = False, "商业或带货推广主帖跳过评论主帖"
-        elif ("post", "") in existing_targets:
+        if ("post", "") in existing_targets:
             can_comment_post, post_deny_reason = False, "此前已针对主帖生成或发送过评论"
         elif "__post__" in skipped_ids:
             can_comment_post, post_deny_reason = False, "此前已判定主帖无需回复"
         else:
             can_comment_post, post_deny_reason = True, ""
 
-        candidates = match_candidate_items(raw_post, [], enabled_items)
-
-        if (not can_comment_post and not targets_to_judge) or not candidates:
-            if not can_comment_post and not targets_to_judge:
-                reason = post_deny_reason or "无新增待判断目标"
-            else:
-                reason = "待推广选品关键词与本帖文本均未产生匹配"
+        # 唯一跳过调用情况：整篇帖子主帖已判定且本轮没有任何新增待审评论（纯防重复）
+        if not can_comment_post and not targets_to_judge:
+            reason = post_deny_reason or "无新增待判断目标"
             store.save_deep_gen_result(
                 post_meta,
                 scan_status="matched" if has_prior_valid else "skipped",
                 scan_note=reason,
                 comments_count=cmt_count,
-                skipped_target_ids=list(judge_cids) + (["__post__"] if can_comment_post else []),
                 decision_logs=[
                     {
                         "at": now,
-                        "stage": "pre_check",
+                        "stage": "dedup_skip",
                         "target_type": "post",
                         "target_comment_id": "",
                         "passed": False,
@@ -518,7 +456,6 @@ def generate_post_replies(
                 "post_meta": post_meta,
                 "post_title": post_title,
                 "post_body": post_body,
-                "pextra": pextra,
                 "raw_comments": raw_comments,
                 "cmt_count": cmt_count,
                 "is_incremental": is_incremental,
@@ -531,11 +468,10 @@ def generate_post_replies(
                 "judge_cids": judge_cids,
                 "can_comment_post": can_comment_post,
                 "post_deny_reason": post_deny_reason,
-                "candidates": candidates,
             }
         )
 
-    # 阶段 1：批量初筛
+    # 阶段 1：每批 20 篇批量初筛
     deep_queue: List[Dict[str, Any]] = []
     eff_batch = max(1, int(batch_size))
     plat_name = _PLATFORM_LABELS.get(plat, plat or "社区平台")
@@ -549,12 +485,8 @@ def generate_post_replies(
                 "本次新增评论数": ctx["delta_comments"],
                 "是否允许评论主帖": ctx["can_comment_post"],
                 "帖子标题": ctx["post_title"] or "（无标题）",
-                "帖子正文": ctx["post_body"][:POST_BODY_MAX_CHARS],
+                "帖子正文": ctx["post_body"],
                 "待判断网友评论": [{"comment_id": t["comment_id"], "评论内容": t["评论内容"]} for t in ctx["targets_to_judge"]],
-                "候选待推广标的摘要": [
-                    {"item_id": it["item_id"], "名称": it["title"], "核心卖点": it.get("summary", "")}
-                    for it in ctx["candidates"]
-                ],
             }
             for ctx in batch
         ]
@@ -562,6 +494,7 @@ def generate_post_replies(
             BATCH_SCREEN_PROMPT_REL,
             {
                 "PLATFORM_NAME": plat_name,
+                "ITEMS_CATALOG_JSON": items_catalog_json,
                 "POSTS_BATCH_JSON": json.dumps(batch_view, ensure_ascii=False, indent=2),
             },
         )
@@ -587,10 +520,9 @@ def generate_post_replies(
             pk = ctx["post_meta"]["post_key"]
             res_entry = result_by_key.get(pk)
             if res_entry is None:
-                # 缺失条目保持 Fail-Closed，等待下次重筛
                 continue
             worth = bool(res_entry.get("worth_deep_gen"))
-            s_reason = str(res_entry.get("reason") or "").strip() or ("初筛认为存在可回复需求" if worth else "初筛认为暂无有效需求")
+            s_reason = str(res_entry.get("reason") or "").strip() or ("初筛通过" if worth else "初筛未通过")
             skip_ids_on_reject = list(ctx["judge_cids"]) + (["__post__"] if ctx["can_comment_post"] else [])
 
             store.save_batch_screen_result(
@@ -631,11 +563,11 @@ def generate_post_replies(
             {
                 "PLATFORM_NAME": plat_name,
                 "POST_TITLE": ctx["post_title"] or "（无标题）",
-                "POST_BODY": ctx["post_body"][:POST_BODY_MAX_CHARS],
+                "POST_BODY": ctx["post_body"] or "（无正文）",
                 "CAN_COMMENT_POST": "是" if ctx["can_comment_post"] else f"否（{ctx['post_deny_reason']}）",
                 "EXISTING_COMMENTS_CONTEXT": existing_ctx,
                 "TARGETS_TO_JUDGE_JSON": json.dumps(ctx["targets_to_judge"], ensure_ascii=False, indent=2),
-                "CANDIDATE_ITEMS_JSON": json.dumps(_build_item_cards_view(ctx["candidates"]), ensure_ascii=False, indent=2),
+                "ITEMS_CATALOG_JSON": items_catalog_json,
             },
         )
         parsed = _invoke_llm(
@@ -646,11 +578,9 @@ def generate_post_replies(
             task_label="promo_deep_reply",
         )
         if not isinstance(parsed, dict) or not isinstance(parsed.get("replies"), list):
-            # 精写异常同样 Fail-Closed：不写 comments_count_at_scan，下次重扫可继续补全
             summary["llm_errors"] += 1
             continue
 
-        cand_by_id = {it["item_id"]: it for it in ctx["candidates"]}
         generated_actions: List[Dict[str, Any]] = []
         decision_logs: List[Dict[str, Any]] = []
         handled_targets: set[Tuple[str, str]] = set()
@@ -685,17 +615,8 @@ def generate_post_replies(
             if tkey in handled_targets or tkey in ctx["existing_targets"]:
                 continue
 
-            matched_item = cand_by_id.get(picked_id)
-            if matched_item is None and len(ctx["candidates"]) == 1:
-                matched_item = ctx["candidates"][0]
-            if matched_item is None:
-                continue
-
-            safety = check_comment_safety(text)
-            use_images = raw_rep.get("use_images", False)
-            attached_imgs = list(matched_item.get("images") or []) if (matched_item.get("images") and use_images is True) else []
             act = make_action(
-                item_id=matched_item["item_id"],
+                item_id=picked_id,
                 target_type=ttype,
                 target_comment_id=tcid,
                 target_comment_author=target_author,
@@ -703,11 +624,9 @@ def generate_post_replies(
                 parent_action_id="",
                 designated_account="",  # 分支 A 通用评论，所有健康发评号都可领取
                 text=text,
-                images=attached_imgs,
+                images=[],
                 reason=reason,
-                status="ready" if safety["passed"] else "failed",
-                error_code="" if safety["passed"] else "SAFETY_GATE_REJECTED",
-                error_message="; ".join(safety["violations"]) if not safety["passed"] else "",
+                status="ready",
             )
             generated_actions.append(act)
             handled_targets.add(tkey)
@@ -717,15 +636,12 @@ def generate_post_replies(
                     "stage": "deep_gen",
                     "target_type": ttype,
                     "target_comment_id": tcid,
-                    "passed": bool(safety["passed"]),
-                    "reason": reason if safety["passed"] else f"安全门禁拦截: {act['error_message']}",
+                    "passed": True,
+                    "reason": reason,
                 }
             )
-            if safety["passed"]:
-                ready_cnt += 1
-                summary["actions_ready"] += 1
-            else:
-                summary["actions_failed"] += 1
+            ready_cnt += 1
+            summary["actions_ready"] += 1
 
         skip_reason_map: Dict[Tuple[str, str], str] = {}
         for sk in parsed.get("skipped_targets") or []:
@@ -795,7 +711,7 @@ def generate_post_replies(
 
 
 # ==============================================================================
-# 任务 3 分支 B：独立追问回复（基于客观保存的楼中楼完整对话，绑定原发送账号）
+# 任务 3 分支 B：独立追问回复（无原商品停用过滤，允许自由推荐其他商品或整体网站）
 # ==============================================================================
 def generate_followup_replies(
     store: PromoStore,
@@ -806,14 +722,13 @@ def generate_followup_replies(
 ) -> Dict[str, Any]:
     """
     分支 B（独立处理针对我方评论的追问）：
-    - 使用独立提示词 `reply_followup.md`；
-    - 传入巡逻客观保留的全部楼中楼对话（含我方自己的过往回复）；
-    - 无论回否皆在 `decision_logs` 中留存原因；决定回复的动作锁定 `designated_account = 原评论发送账号`。
+    - 直接传入原关联商品（如有，不限制其是否仍启用）、当前全部启用商品清单及完整客观楼层对话；
+    - 无论回否皆在 `decision_logs` 中留存原因；决定回复时锁定 `designated_account = 原评论发送账号`。
     """
     plat = str(platform or PLATFORM).strip().lower()
     now = int(now_ts if now_ts is not None else time.time())
     enabled_items = store.list_items(enabled_only=True, limit=200)
-    item_by_id = {it["item_id"]: it for it in enabled_items}
+    items_catalog_json = json.dumps(_build_item_cards_view(enabled_items), ensure_ascii=False, indent=2)
     work_list = store.find_followups_for_branch_b(source=plat)
     plat_name = _PLATFORM_LABELS.get(plat, plat or "社区平台")
 
@@ -822,7 +737,6 @@ def generate_followup_replies(
         "platform": plat,
         "followups_scanned": len(work_list),
         "actions_ready": 0,
-        "actions_failed": 0,
         "followups_skipped": 0,
         "llm_errors": 0,
     }
@@ -836,24 +750,9 @@ def generate_followup_replies(
         full_thread = fw["full_thread"]
         cid = str(new_reply.get("comment_id") or "").strip()
 
-        linked_item = item_by_id.get(parent_action.get("item_id", ""))
-        if linked_item is None:
-            summary["followups_skipped"] += 1
-            store.save_followup_result(
-                pk,
-                handled_comment_id=cid,
-                new_action=None,
-                decision_log={
-                    "at": now,
-                    "stage": "followup",
-                    "target_type": "comment",
-                    "target_comment_id": cid,
-                    "passed": False,
-                    "reason": "原推荐商品已停用或删除，跳过追问",
-                },
-                now_ts=now,
-            )
-            continue
+        orig_item_id = str(parent_action.get("item_id") or "").strip()
+        orig_item = store.get_item(orig_item_id) if orig_item_id else None
+        orig_item_view = _build_item_cards_view([orig_item])[0] if orig_item else None
 
         our_comment_ids = {a.get("sent_comment_id") for a in (promo_post.get("actions") or []) if a.get("sent_comment_id")}
         conversation_view: List[Dict[str, Any]] = [
@@ -885,8 +784,9 @@ def generate_followup_replies(
             {
                 "PLATFORM_NAME": plat_name,
                 "POST_TITLE": post_title or "（无标题）",
-                "POST_BODY": post_body[:POST_BODY_MAX_CHARS] if post_body else "（原帖正文未附带）",
-                "ITEM_INFO_JSON": json.dumps(_build_item_cards_view([linked_item])[0], ensure_ascii=False, indent=2),
+                "POST_BODY": post_body or "（原帖正文未附带）",
+                "ORIGINAL_ITEM_JSON": json.dumps(orig_item_view, ensure_ascii=False, indent=2),
+                "ITEMS_CATALOG_JSON": items_catalog_json,
                 "THREAD_CONVERSATION_JSON": json.dumps(conversation_view, ensure_ascii=False, indent=2),
                 "NEW_REPLY_JSON": json.dumps(
                     {
@@ -908,18 +808,17 @@ def generate_followup_replies(
             task_label="promo_followup_reply",
         )
         if not isinstance(parsed, dict) or "should_reply" not in parsed:
-            # 接口失败不标记已处理，留到下轮自动重试
             summary["llm_errors"] += 1
             continue
 
         should_reply = bool(parsed.get("should_reply"))
         text = str(parsed.get("text") or "").strip()
+        picked_item_id = str(parsed.get("item_id") or "").strip()
         reason = str(parsed.get("reason") or "").strip()
 
         if should_reply and text:
-            safety = check_comment_safety(text)
             act = make_action(
-                item_id=linked_item["item_id"],
+                item_id=picked_item_id,
                 target_type="comment",
                 target_comment_id=cid,
                 target_comment_author=str(new_reply.get("author_name") or ""),
@@ -929,9 +828,7 @@ def generate_followup_replies(
                 text=text,
                 images=[],
                 reason=reason,
-                status="ready" if safety["passed"] else "failed",
-                error_code="" if safety["passed"] else "SAFETY_GATE_REJECTED",
-                error_message="; ".join(safety["violations"]) if not safety["passed"] else "",
+                status="ready",
             )
             store.save_followup_result(
                 pk,
@@ -942,15 +839,12 @@ def generate_followup_replies(
                     "stage": "followup",
                     "target_type": "comment",
                     "target_comment_id": cid,
-                    "passed": bool(safety["passed"]),
-                    "reason": reason if safety["passed"] else f"安全门禁拦截: {act['error_message']}",
+                    "passed": True,
+                    "reason": reason,
                 },
                 now_ts=now,
             )
-            if safety["passed"]:
-                summary["actions_ready"] += 1
-            else:
-                summary["actions_failed"] += 1
+            summary["actions_ready"] += 1
         else:
             summary["followups_skipped"] += 1
             store.save_followup_result(
@@ -982,7 +876,7 @@ def generate_replies(
     reply_llm_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
     followup_llm_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
 ) -> Dict[str, Any]:
-    """统一运行分支 A（原帖批量初筛→单帖精写）与分支 B（追问独立生成）。"""
+    """统一运行分支 A（每批 20 篇初筛→单帖精写）与分支 B（追问独立生成）。"""
     branch_a = generate_post_replies(
         store,
         platform=platform,
@@ -1003,9 +897,8 @@ def generate_replies(
         "platform": str(platform or PLATFORM).strip().lower(),
         "post_branch": branch_a,
         "followup_branch": branch_b,
-        "actions_created": int(branch_a.get("actions_created") or 0) + int(branch_b.get("actions_ready") or 0) + int(branch_b.get("actions_failed") or 0),
+        "actions_created": int(branch_a.get("actions_created") or 0) + int(branch_b.get("actions_ready") or 0),
         "actions_ready": int(branch_a.get("actions_ready") or 0) + int(branch_b.get("actions_ready") or 0),
-        "actions_failed": int(branch_a.get("actions_failed") or 0) + int(branch_b.get("actions_failed") or 0),
         "llm_errors": int(branch_a.get("llm_errors") or 0) + int(branch_b.get("llm_errors") or 0),
     }
 
@@ -1078,8 +971,8 @@ def dispatch_replies(
             acc = acc_by_id.get(des) if des else healthy_pool[i % len(healthy_pool)]
             if acc is None:
                 continue
-            safety = check_comment_safety(action.get("text", ""))
-            if not safety["passed"]:
+            text = str(action.get("text") or "").strip()
+            if not text:
                 summary["attempted"] += 1
                 summary["failed"] += 1
                 summary["results"].append(
@@ -1089,15 +982,15 @@ def dispatch_replies(
                         "account_id": acc["account_id"],
                         "post_key": post["post_key"],
                         "action_id": action["action_id"],
-                        "error_code": "SAFETY_GATE_REJECTED",
-                        "message": "; ".join(safety["violations"]),
+                        "error_code": "EMPTY_CONTENT",
+                        "message": "评论正文为空",
                     }
                 )
                 continue
             note_url = resolve_xhs_note_url(post.get("post_url", ""), post_id=post.get("post_id", ""), platform_extra=post.get("platform_extra"))
             res = client.post_comment(
                 note_url,
-                action["text"],
+                text,
                 acc["user_data_dir"],
                 reply_to_comment_id=action.get("target_comment_id", ""),
                 image_paths=None,
@@ -1117,7 +1010,7 @@ def dispatch_replies(
                     "designated_account": des,
                     "error_code": str(res.get("error_code") or ""),
                     "message": str(res.get("message") or ""),
-                    "text": action["text"],
+                    "text": text,
                 }
             )
         return summary
@@ -1142,14 +1035,14 @@ def dispatch_replies(
             continue
 
         post, action = claimed
-        safety = check_comment_safety(action.get("text", ""))
-        if not safety["passed"]:
+        text = str(action.get("text") or "").strip()
+        if not text:
             store.mark_action_failed(
                 post["post_key"],
                 action["action_id"],
                 account_id=acc["account_id"],
-                error_code="SAFETY_GATE_REJECTED",
-                error_message="; ".join(safety["violations"]),
+                error_code="EMPTY_CONTENT",
+                error_message="评论正文为空",
                 now_ts=cur_ts,
             )
             summary["attempted"] += 1
@@ -1161,7 +1054,7 @@ def dispatch_replies(
         note_url = resolve_xhs_note_url(post.get("post_url", ""), post_id=post.get("post_id", ""), platform_extra=post.get("platform_extra"))
         res = client.post_comment(
             note_url,
-            action["text"],
+            text,
             acc["user_data_dir"],
             reply_to_comment_id=action.get("target_comment_id", ""),
             image_paths=None,
@@ -1184,7 +1077,7 @@ def dispatch_replies(
                     "target_type": action.get("target_type", "post"),
                     "designated_account": action.get("designated_account", ""),
                     "comment_id": cid,
-                    "text": action["text"],
+                    "text": text,
                 }
             )
             idx += 1
