@@ -513,8 +513,8 @@ class PromoStore:
         res = self._harvest_mgr.upsert_posts(std_cards)
         return {
             "total": int((res or {}).get("total") or len(std_cards)),
-            "new": int((res or {}).get("new") or 0),
-            "updated": int((res or {}).get("updated") or 0),
+            "new": int((res or {}).get("new_count") or (res or {}).get("new") or 0),
+            "updated": int((res or {}).get("updated_count") or (res or {}).get("updated") or 0),
         }
 
     def save_card_screen_result(
