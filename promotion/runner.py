@@ -69,7 +69,7 @@ VALID_TASK_NAMES: Tuple[str, ...] = ("collect", "patrol", "generate", "generate_
 # - "status"        : 只看中文运行总览（只读不运行任务）
 # - "check_account" : 检查账号登录态与风控状态
 # - "login"         : 打开有头浏览器扫码登录/查看账号信息/过验证码（登录后不会自动关窗，需手动关闭浏览器）
-RUN_MODE = "daemon"
+RUN_MODE = "login"
 
 # 当前要启动的任务列表（已去掉 "dispatch" 发评任务，只跑搜帖、巡逻、生成三个任务）：
 # 可选: "collect" (搜帖), "patrol" (巡逻), "generate" (生成全部分支),
