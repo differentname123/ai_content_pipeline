@@ -32,6 +32,11 @@ def _get_logger():
     return setup_logger(app_name="promotion")
 
 
+def _clip(text: Any, max_len: int = 22) -> str:
+    s = " ".join(str(text or "").split())
+    return s if len(s) <= max_len else s[: max(1, max_len - 1)] + "…"
+
+
 def resolve_xhs_note_url(
     post_url: str,
     post_id: str = "",
@@ -115,9 +120,11 @@ def run_browse_comment_flow(
             "failed": 0,
         }
 
+    logger.info(f"🔎 [搜看评|{aid}] ▶️ 开始执行：准备搜索关键词「{eff_kw}」（上限 {search_limit} 张，最多详看 {open_limit} 篇）")
     s_res = session.search_keyword(eff_kw, sort=sort, limit=search_limit)
     if not s_res.get("ok"):
         _mark_session_cooldown_if_needed(store, aid, s_res)
+        logger.warning(f"🔎 [搜看评|{aid}] ❌ 搜索「{eff_kw}」失败 ({s_res.get('error_code', '')}): {s_res.get('message', '')}")
         return {
             "ok": False,
             "task": "browse_comment",
@@ -140,6 +147,13 @@ def run_browse_comment_flow(
         if not skip:
             candidates.append(c)
 
+    if not cards:
+        logger.info(f"🔎 [搜看评|{aid}] ℹ️ 搜索「{eff_kw}」返回 0 张卡片，本轮结束")
+    elif not candidates:
+        logger.info(f"🔎 [搜看评|{aid}] ℹ️ 搜到 {len(cards)} 张卡片，全部已处理/跳过，无新候选，本轮结束")
+    else:
+        logger.info(f"🔎 [搜看评|{aid}] 📋 搜到 {len(cards)} 张卡片，过滤已处理 {len(cards) - len(candidates)} 张，剩余 {len(candidates)} 张交由 AI 卡面初筛...")
+
     selected_cards, decisions = pick_cards_to_open(
         candidates,
         enabled_items,
@@ -148,6 +162,11 @@ def run_browse_comment_flow(
         platform=plat,
         llm_fn=card_llm_fn,
     )
+    if candidates and not selected_cards:
+        logger.info(f"🔎 [搜看评|{aid}] ⏭ AI 卡面初筛未挑中合适帖子（{len(candidates)} 张均淘汰），本轮不看详情，结束")
+    elif selected_cards:
+        picked_str = " ".join(f"{i + 1}.《{_clip(c.get('title') or c.get('note_id'), 16)}》" for i, c in enumerate(selected_cards))
+        logger.info(f"🔎 [搜看评|{aid}] ✅ AI 挑中 {len(selected_cards)} 篇待看详情：{picked_str}")
     for c in candidates:
         nid = str(c.get("note_id") or "").strip()
         pk = f"{plat}:{nid}"
@@ -188,15 +207,21 @@ def run_browse_comment_flow(
         return summary
 
     template_usage = store.get_recent_template_usage(source=plat, limit_posts=100)
+    total_sel = len(selected_cards)
     for idx, card in enumerate(selected_cards):
         nid = str(card.get("note_id") or "").strip()
         pk = f"{plat}:{nid}"
+        step = f"[{idx + 1}/{total_sel}]"
+        card_title = _clip(card.get("title") or nid, 20)
         if store.has_proactive_comment(pk):
+            logger.info(f"🔎 [搜看评|{aid}] {step} ⏭ 《{card_title}》已有主动评论记录，换下一篇")
             continue
 
+        logger.info(f"🔎 [搜看评|{aid}] {step} 🖱️ 点开卡片《{card_title}》读取正文与评论...")
         det_res = session.open_card_and_read(nid, summary_hint=card, max_comments=max_comments)
         try:
             if not det_res.get("ok"):
+                logger.warning(f"🔎 [搜看评|{aid}] {step} ⚠️ 打开《{card_title}》失败 ({det_res.get('error_code', '')}): {det_res.get('message', '')}")
                 if _mark_session_cooldown_if_needed(store, aid, det_res):
                     summary["ok"] = False
                     summary["message"] = det_res.get("message", "")
@@ -206,6 +231,11 @@ def run_browse_comment_flow(
             summary["opened"] += 1
             detail = det_res["detail"]
             visible_cids = det_res.get("visible_comment_ids")
+            real_title = _clip(detail.get("title") or card.get("title") or nid, 20)
+            logger.info(
+                f"🔎 [搜看评|{aid}] {step} 📖 已读《{real_title}》（抓到 {len(detail.get('comments') or [])} 条评论，"
+                f"眼前可见 {len(visible_cids or [])} 条），交由 AI 决策..."
+            )
 
             dec = decide_note_comment(
                 detail,
@@ -219,6 +249,7 @@ def run_browse_comment_flow(
             )
             if not dec.get("ok"):
                 summary["llm_errors"] += 1
+                logger.warning(f"🔎 [搜看评|{aid}] {step} ⚠️ AI 决策返回异常，跳过《{real_title}》: {dec.get('post_decision_reason', '')}")
                 continue
 
             post_meta = {
@@ -236,12 +267,23 @@ def run_browse_comment_flow(
             }
             chosen = dec.get("reply")
             if chosen is None:
+                skip_why = dec.get("post_decision_reason") or "大模型判断暂不回复"
+                logger.info(f"🔎 [搜看评|{aid}] {step} ⏭ AI 判定不回复《{real_title}》：{skip_why}")
                 store.record_post_skipped(
                     post_meta,
-                    reason=dec.get("post_decision_reason") or "大模型判断暂不回复",
+                    reason=skip_why,
                     now_ts=now,
                 )
                 continue
+
+            target_desc = (
+                "评论主帖"
+                if chosen["target_type"] == "post"
+                else f"回复网友「{chosen.get('target_comment_author') or '路人'}」(\"{_clip(chosen.get('target_comment_text'), 18)}\")"
+            )
+            tpl_tag = f" [模板:{chosen['template_id']}]" if chosen.get("template_id") else ""
+            mode_tag = "（演练不真发）" if dry_run else ""
+            logger.info(f'🔎 [搜看评|{aid}] {step} 🎯 AI 决定{target_desc}{tpl_tag}{mode_tag} -> "{chosen["text"]}"')
 
             if dry_run:
                 c_res = session.comment_on_current_note(
@@ -252,8 +294,10 @@ def run_browse_comment_flow(
                 )
                 if c_res.get("ok"):
                     summary["sent"] += 1
+                    logger.info(f"🔎 [搜看评|{aid}] {step} ✅ 演练校验通过（未真实发送），本轮收工")
                 else:
                     summary["failed"] += 1
+                    logger.warning(f"🔎 [搜看评|{aid}] {step} ❌ 演练校验失败 ({c_res.get('error_code', '')}): {c_res.get('message', '')}")
                     _mark_session_cooldown_if_needed(store, aid, c_res)
                 break
 
@@ -280,7 +324,7 @@ def run_browse_comment_flow(
             if ok_sent:
                 summary["sent"] += 1
                 tag = "主帖" if chosen["target_type"] == "post" else "指定评"
-                logger.info(f'📤 [搜看评] ✅ [{aid}|{tag}] 《{post_meta["post_title"] or pk}》 -> "{chosen["text"]}" (cid={cid})')
+                logger.info(f'📤 [搜看评] ✅ [{aid}|{tag}] 《{post_meta["post_title"] or pk}》 -> "{chosen["text"]}" (cid={cid})，本轮已发满 1 条，收工')
             else:
                 if _mark_session_cooldown_if_needed(store, aid, c_res):
                     summary["ok"] = False
@@ -344,9 +388,11 @@ def run_followup_flow(
             "failed": 0,
         }
 
+    logger.info(f"💬 [通知追问|{aid}] ▶️ 开始执行：准备点击「通知」查看网友最新追问")
     n_res = session.list_comment_notifications()
     if not n_res.get("ok"):
         _mark_session_cooldown_if_needed(store, aid, n_res)
+        logger.warning(f"💬 [通知追问|{aid}] ❌ 读取通知列表失败 ({n_res.get('error_code', '')}): {n_res.get('message', '')}")
         return {
             "ok": False,
             "task": "reply_followup",
@@ -360,6 +406,7 @@ def run_followup_flow(
 
     enabled_items = store.list_items(enabled_only=True, limit=200)
     notifications = list(n_res.get("items") or [])
+    logger.info(f"💬 [通知追问|{aid}] 📬 收到 {len(notifications)} 条通知，正在比对我方历史评论找未处理的新追问...")
     template_usage = store.get_recent_template_usage(source=plat, limit_posts=100)
     summary: Dict[str, Any] = {
         "ok": True,
@@ -394,6 +441,8 @@ def run_followup_flow(
         orig_item = store.get_item(orig_item_id) if orig_item_id else None
         post_title = str(promo_post.get("post_title") or notif.get("note_title") or "")
         post_body = str(promo_post.get("post_body") or "").strip()
+        asker = str(notif.get("from_nickname") or "网友")
+        logger.info(f'💬 [通知追问|{aid}] 🔍 发现新追问：「{asker}」问 "{_clip(content, 24)}"（原帖《{_clip(post_title, 18)}》），交由 AI 匹配追问预制池...')
 
         dec = decide_followup_reply(
             notif,
@@ -409,15 +458,21 @@ def run_followup_flow(
         )
         if not dec.get("ok"):
             summary["llm_errors"] += 1
+            logger.warning(f"💬 [通知追问|{aid}] ⚠️ AI 判断追问异常，暂跳过「{asker}」")
             continue
 
         if not dec.get("should_reply"):
+            logger.info(f"💬 [通知追问|{aid}] ⏭ 决定不回复「{asker}」：{dec.get('reason') or '未命中追问预制场景'}")
             store.record_followup_skipped(
                 pk,
                 handled_comment_id=reply_cid,
                 now_ts=now,
             )
             continue
+
+        tpl_tag = f" [模板:{dec['template_id']}]" if dec.get("template_id") else ""
+        mode_tag = "（演练不真发）" if dry_run else ""
+        logger.info(f'💬 [通知追问|{aid}] 🎯 命中追问回复「{asker}」{tpl_tag}{mode_tag} -> "{dec["text"]}"')
 
         if dry_run:
             r_res = session.reply_notification_row(
@@ -430,8 +485,10 @@ def run_followup_flow(
             )
             if r_res.get("ok"):
                 summary["sent"] += 1
+                logger.info(f"💬 [通知追问|{aid}] ✅ 演练校验通过（未真实发送），本轮收工")
             else:
                 summary["failed"] += 1
+                logger.warning(f"💬 [通知追问|{aid}] ❌ 演练校验失败 ({r_res.get('error_code', '')}): {r_res.get('message', '')}")
                 _mark_session_cooldown_if_needed(store, aid, r_res)
             break
 
@@ -468,7 +525,7 @@ def run_followup_flow(
         )
         if ok_sent:
             summary["sent"] += 1
-            logger.info(f'💬 [通知追问] ✅ [{aid}] 回复「{notif.get("from_nickname") or "网友"}」 -> "{dec["text"]}" (cid={cid})')
+            logger.info(f'💬 [通知追问] ✅ [{aid}] 回复「{asker}」 -> "{dec["text"]}" (cid={cid})')
         else:
             if _mark_session_cooldown_if_needed(store, aid, r_res):
                 summary["ok"] = False
@@ -476,6 +533,9 @@ def run_followup_flow(
             summary["failed"] += 1
             logger.warning(f"💬 [通知追问] ❌ [{aid}|{r_res.get('error_code', '')}]: {r_res.get('message', '')}")
         break
+
+    if summary["checked"] == 0:
+        logger.info(f"💬 [通知追问|{aid}] ℹ️ 共检查 {len(notifications)} 条通知，暂无匹配我方评论的新追问，本轮无需回复")
 
     return summary
 
@@ -532,6 +592,7 @@ def run_verify_others_flow(
             "inconclusive": 0,
         }
 
+    logger.info(f"👀 [抽检他号|{aid}] ▶️ 开始执行：发现 {len(targets)} 条他号发出满 {max(0, int(min_age_sec) // 60)} 分钟的待抽检评论")
     summary: Dict[str, Any] = {
         "ok": True,
         "task": "verify_others",
@@ -541,7 +602,10 @@ def run_verify_others_flow(
         "folded": 0,
         "inconclusive": 0,
     }
-    for post_doc, act in targets:
+    for idx, (post_doc, act) in enumerate(targets, start=1):
+        sender = str(act.get("sent_by_account") or "")
+        title = _clip(post_doc.get("post_title") or post_doc["post_key"], 20)
+        logger.info(f"👀 [抽检他号|{aid}] [{idx}/{len(targets)}] 🔍 打开原帖《{title}》核验 {sender} 的评论...")
         note_url = resolve_xhs_note_url(
             post_doc.get("post_url", ""),
             post_id=post_doc.get("post_id", ""),

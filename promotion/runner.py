@@ -53,7 +53,7 @@ from promotion.flows import (
     run_followup_flow,
     run_verify_others_flow,
 )
-from promotion.store import PromoStore
+from promotion.store import PromoStore, now_bj_iso
 
 ALL_TASKS: Tuple[str, ...] = ("browse_comment", "reply_followup", "verify_others")
 
@@ -130,12 +130,13 @@ def _format_job_summary(task_name: str, aid: str, res: Dict[str, Any], elapsed_s
             return f"{head} ⚠️ {res.get('message') or res.get('error_code')}"
         return (
             f"{head} ✅ 词「{res.get('keyword', '')}」扫{res.get('cards_found', 0)}"
-            f"→看{res.get('opened', 0)}→发{res.get('sent', 0)}/败{res.get('failed', 0)}"
+            f"→候{res.get('candidates', 0)}→选{res.get('selected', 0)}→看{res.get('opened', 0)}"
+            f"→发{res.get('sent', 0)}/败{res.get('failed', 0)}"
         )
     if task_name == "reply_followup":
         if not res.get("ok"):
             return f"{head} ⚠️ {res.get('message') or res.get('error_code')}"
-        return f"{head} ✅ 通知{res.get('notifications', 0)}→查{res.get('checked', 0)}→回{res.get('sent', 0)}/败{res.get('failed', 0)}"
+        return f"{head} ✅ 通知{res.get('notifications', 0)}→新追问{res.get('checked', 0)}→回{res.get('sent', 0)}/败{res.get('failed', 0)}"
     if task_name == "verify_others":
         flag = "✅" if res.get("ok") else "⚠️"
         return (
@@ -384,10 +385,14 @@ def run_serial_daemon(
     sessions: Dict[str, Any] = {}
     executed_count = 0
     ticks = 0
+    idle_logged = False
 
+    mode_str = "无头静默" if headless else "有界面桌面"
+    run_tag = "演练模式(不真发)" if dry_run else "正式运行"
     logger.info(
-        f"🚀 [推广守护] 启动极简串行调度 | 账号={len(enabled)}个 ({', '.join(a['account_id'] for a in enabled)}) "
-        f"| 任务数={len(jobs)} | headless={headless} | dry_run={dry_run}"
+        f"🚀 [推广守护] 启动极简串行调度 | {run_tag} | {mode_str} "
+        f"| 账号={len(enabled)}个 ({', '.join(a['account_id'] for a in enabled)}) "
+        f"| 任务数={len(jobs)} | 巡检={int(poll_sleep_sec)}秒 | 单号日限={daily_limit}条"
     )
 
     try:
@@ -451,10 +456,17 @@ def run_serial_daemon(
                     else:
                         logger.exception(f"❌ [串行调度] 任务 ({aid}, {task_name}) 异常（第 {crash_counts[aid]} 次）: {exc}")
                     job["next_run_at"] = float(clock_fn()) + interval
+                    idle_logged = False
                     continue
 
                 if res.get("skipped"):
+                    icon, label = _TASK_LABELS.get(task_name, ("📌", task_name))
+                    logger.info(
+                        f"{icon} [{label}|{aid}] ⏭ 跳过未执行：{res.get('message') or res.get('skip_reason')}"
+                        f"（约 {max(1, interval // 60)} 分钟后再检）"
+                    )
                     job["next_run_at"] = now + interval
+                    idle_logged = False
                     continue
 
                 if task_name == "browse_comment" and kw:
@@ -469,11 +481,25 @@ def run_serial_daemon(
                     crash_counts[aid] = 0
 
                 job["next_run_at"] = float(clock_fn()) + interval
-                logger.info(_format_job_summary(task_name, aid, res, time.monotonic() - t0))
+                logger.info(f"{_format_job_summary(task_name, aid, res, time.monotonic() - t0)}（下次执行约 {max(1, interval // 60)} 分钟后）")
+                idle_logged = False
                 ran_any = True
                 break
 
             if not ran_any:
+                if not idle_logged:
+                    active_jobs = [j for j in jobs if not browser_paused.get(j["account_id"])] or jobs
+                    next_job = min(active_jobs, key=lambda j: j["next_run_at"])
+                    wait_sec = max(0, int(next_job["next_run_at"] - now))
+                    wait_min = max(1, (wait_sec + 59) // 60) if wait_sec > 0 else 0
+                    next_time = now_bj_iso(int(next_job["next_run_at"]))[11:19] if next_job["next_run_at"] > 1_000_000_000 else ""
+                    _ni, next_label = _TASK_LABELS.get(next_job["task_name"], ("📌", next_job["task_name"]))
+                    time_part = f" @ {next_time}" if next_time else ""
+                    logger.info(
+                        f"💤 [串行调度] 本轮到期任务已全部处理完毕，进入空闲等待（每 {int(poll_sleep_sec)} 秒巡检一次；"
+                        f"最近下次任务：{next_label}|{next_job['account_id']} 约 {wait_min} 分钟后{time_part}）"
+                    )
+                    idle_logged = True
                 if not interruptible_sleep(poll_sleep_sec, stop_event=eff_stop, step=1.0):
                     break
 

@@ -3244,6 +3244,8 @@ class XhsBrowserSession:
             else:
                 kwargs["no_viewport"] = True
 
+            mode_label = "无头静默" if self.headless else "有界面桌面"
+            logger.info(f"🌐 [常驻浏览器|{self.user_data_dir.name}] 正在启动独立 Chrome 会话（{mode_label}）...")
             self.context = pw.chromium.launch_persistent_context(**kwargs)
             self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
             self._trim_extra_tabs()
