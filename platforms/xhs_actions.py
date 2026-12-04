@@ -688,6 +688,8 @@ def detect_xhs_risk_or_offline(
         msg = str(ev.get("msg") or "")
         if status in (461, 471):
             return "RISK_CONTROL_BLOCKED", f"接口返回 HTTP {status} 风控拦截 ({endpoint})"
+        if "/api/redcaptcha/v2/qr/" in endpoint:
+            return "RISK_CONTROL_BLOCKED", f"页面触发小红书扫码安全验证 ({endpoint})"
         if code in _RISK_API_CODES or "安全验证" in msg or "验证码" in msg:
             return "RISK_CONTROL_BLOCKED", f"接口返回风控码 code={code} ({endpoint}: {msg})"
 
@@ -844,7 +846,7 @@ class XhsClient:
                 pass
             url = str(getattr(resp, "url", "") or "")
             status = safe_int(getattr(resp, "status", 200), 200)
-            is_api = "/api/sns/web/" in url
+            is_api = "/api/sns/web/" in url or "/api/redcaptcha/v2/qr/" in url
             if not is_api and status not in (461, 471):
                 return
 
@@ -881,6 +883,9 @@ class XhsClient:
                         "body": body or {},
                     }
                 )
+
+            if status in (461, 471):
+                return
 
             if not isinstance(body, dict):
                 return
@@ -1931,6 +1936,62 @@ class XhsClient:
             "comments": [],
         }
 
+    @staticmethod
+    def _scroll_comment_container(page: Any) -> bool:
+        """优先滚动真正可滚动的评论区容器（跳过外层不可滚动的 .interaction-container 包装）。"""
+        try:
+            if hasattr(page, "evaluate"):
+                scrolled = page.evaluate(
+                    """() => {
+                        const selectors = ['.note-scroller', '.comments-container', '.interaction-container'];
+                        for (const sel of selectors) {
+                            const el = document.querySelector(sel);
+                            if (el && el.scrollHeight > el.clientHeight + 5) {
+                                el.scrollTop = el.scrollHeight;
+                                return true;
+                            }
+                        }
+                        const docEl = document.scrollingElement || document.documentElement;
+                        if (docEl && docEl.scrollHeight > docEl.clientHeight + 5) {
+                            window.scrollBy(0, 1200);
+                            return true;
+                        }
+                        return false;
+                    }"""
+                )
+                if scrolled:
+                    return True
+        except Exception:
+            pass
+        try:
+            mouse = getattr(page, "mouse", None)
+            if mouse is not None and hasattr(mouse, "wheel"):
+                mouse.wheel(0, 1200)
+                return True
+        except Exception:
+            pass
+        return False
+
+    @staticmethod
+    def _is_reply_banner_active(page: Any) -> Optional[bool]:
+        """校验底部输入区是否处于『回复 某人』状态；非真实 DOM 返回 None。"""
+        if not hasattr(page, "evaluate"):
+            return None
+        try:
+            res = page.evaluate(
+                """() => {
+                    if (!document || !document.querySelector) return null;
+                    const rc = document.querySelector('.engage-bar .reply-content, .reply-content');
+                    if (!rc) return false;
+                    const r = rc.getBoundingClientRect();
+                    const txt = (rc.innerText || '').trim();
+                    return (r.width > 0 && r.height > 0 && txt.length > 0);
+                }"""
+            )
+            return res if isinstance(res, bool) else None
+        except Exception:
+            return None
+
     def _try_expand_sub_comments(self, page: Any, comment_id: str) -> bool:
         cid = str(comment_id or "").strip()
         if not cid:
@@ -1939,6 +2000,12 @@ class XhsClient:
         try:
             if target.count() == 0:
                 return False
+            containers = [target]
+            try:
+                containers.append(target.locator("xpath=ancestor::*[contains(@class,'parent-comment')][1]"))
+                containers.append(target.locator("xpath=.."))
+            except Exception:
+                pass
             expand_selectors = (
                 ".show-more",
                 "[class*='show-more']",
@@ -1946,16 +2013,25 @@ class XhsClient:
                 "div:has-text('展开')",
                 "button:has-text('展开')",
             )
-            for sel in expand_selectors:
-                btn = target.locator(sel).first
+            for container in containers:
                 try:
-                    if btn.count() > 0 and btn.is_visible():
-                        btn.scroll_into_view_if_needed()
-                        btn.click(timeout=2000)
-                        page.wait_for_timeout(450)
-                        return True
+                    if container.count() == 0:
+                        continue
                 except Exception:
                     continue
+                for sel in expand_selectors:
+                    btn = container.locator(sel).first
+                    try:
+                        if btn.count() > 0 and btn.is_visible():
+                            try:
+                                btn.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
+                            except Exception:
+                                btn.scroll_into_view_if_needed()
+                            btn.click(timeout=2000)
+                            page.wait_for_timeout(450)
+                            return True
+                    except Exception:
+                        continue
         except Exception:
             return False
         return False
@@ -2025,15 +2101,7 @@ class XhsClient:
                 break
             before = len(comments)
             before_pl = len(tracker["comment_payloads"])
-            try:
-                page.evaluate(
-                    """() => {
-                        const scroller = document.querySelector('.note-scroller, .comments-container, .interaction-container');
-                        if (scroller) { scroller.scrollTop = scroller.scrollHeight; } else { window.scrollBy(0, 1200); }
-                    }"""
-                )
-            except Exception:
-                page.mouse.wheel(0, 1200)
+            self._scroll_comment_container(page)
             human_pause(0.8, 1.4)
             wait_end = time.monotonic() + 3.5
             while time.monotonic() < wait_end and len(tracker["comment_payloads"]) == before_pl:
@@ -2347,38 +2415,103 @@ class XhsClient:
         reply_to_comment_id: str,
         *,
         tracker: Optional[Dict[str, Any]] = None,
+        expand_parent_comment_id: str = "",
+        max_scroll_rounds: int = 22,
     ) -> bool:
-        no_more_rounds = 0
-        for _ in range(12):
-            target = page.locator(f"#comment-{reply_to_comment_id}, [data-id='{reply_to_comment_id}']").first
+        target_sel = f"#comment-{reply_to_comment_id}, [data-id='{reply_to_comment_id}']"
+        expanded_parent = False
+
+        def _try_click_visible_target() -> bool:
+            target = page.locator(target_sel).first
             try:
-                if target.count() > 0:
+                if target.count() == 0:
+                    return False
+                try:
+                    target.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
+                except Exception:
                     target.scroll_into_view_if_needed()
-                    page.wait_for_timeout(300)
-                    reply_btn = target.locator(
-                        ".reply.icon-container, .reply, span:has-text('回复'), button:has-text('回复')"
-                    ).first
-                    if reply_btn.count() > 0 and reply_btn.is_visible():
+                page.wait_for_timeout(300)
+                # 严禁将各候选合并为单一逗号选择器：子评论与含“回复”字样正文的 span 出现在 .interactions 之前，
+                # 合并选择器按 DOM 顺序 .first 会误点正文里的纯文本 span。必须按结构优先级逐一匹配。
+                reply_btn = None
+                for btn_sel in (
+                    ".interactions .reply.icon-container",
+                    ".reply.icon-container",
+                    ".interactions .reply",
+                    ".reply",
+                    "button:has-text('回复')",
+                    "span:has-text('回复')",
+                ):
+                    cand_btn = target.locator(btn_sel).first
+                    try:
+                        if cand_btn.count() > 0 and cand_btn.is_visible():
+                            reply_btn = cand_btn
+                            break
+                    except Exception:
+                        continue
+                if reply_btn is None:
+                    return False
+
+                for attempt in range(2):
+                    try:
+                        reply_btn.click(timeout=3000)
+                    except TypeError:
                         reply_btn.click()
-                        page.wait_for_timeout(400)
+                    page.wait_for_timeout(400)
+                    banner_ok = self._is_reply_banner_active(page)
+                    if banner_ok is None or banner_ok is True:
                         return True
+                    if attempt == 0 and hasattr(page, "evaluate"):
+                        try:
+                            page.evaluate(
+                                """() => {
+                                    const s = document.querySelector('.note-scroller');
+                                    if (s) s.scrollTop = Math.max(0, s.scrollTop - 160);
+                                }"""
+                            )
+                            target.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
+                            page.wait_for_timeout(250)
+                        except Exception:
+                            pass
             except Exception:
-                pass
+                return False
+            return False
+
+        def _maybe_expand_hinted_parent() -> None:
+            nonlocal expanded_parent
+            if expanded_parent or not expand_parent_comment_id:
+                return
+            before_pl = len((tracker or {}).get("comment_payloads") or [])
+            if self._try_expand_sub_comments(page, expand_parent_comment_id):
+                expanded_parent = True
+                wait_end = time.monotonic() + 2.5
+                while time.monotonic() < wait_end:
+                    if page.locator(target_sel).count() > 0:
+                        break
+                    if tracker is not None and len(tracker.get("comment_payloads") or []) > before_pl:
+                        page.wait_for_timeout(200)
+                        break
+                    page.wait_for_timeout(200)
+
+        no_more_rounds = 0
+        empty_rounds = 0
+        for _ in range(max(1, int(max_scroll_rounds))):
+            _maybe_expand_hinted_parent()
+            if _try_click_visible_target():
+                return True
 
             before_pl = len((tracker or {}).get("comment_payloads") or [])
-            try:
-                page.evaluate(
-                    """() => {
-                        const scroller = document.querySelector('.note-scroller, .comments-container, .interaction-container');
-                        if (scroller) { scroller.scrollTop = scroller.scrollHeight; } else { window.scrollBy(0, 1200); }
-                    }"""
-                )
-            except Exception:
-                page.mouse.wheel(0, 1200)
+            self._scroll_comment_container(page)
 
             if tracker is not None:
+                err_c, _ = self._check_risk_or_offline(page, tracker)
+                if err_c:
+                    return False
                 wait_end = time.monotonic() + 2.5
                 while time.monotonic() < wait_end and len(tracker.get("comment_payloads") or []) == before_pl:
+                    err_c, _ = self._check_risk_or_offline(page, tracker)
+                    if err_c:
+                        return False
                     page.wait_for_timeout(200)
                 if len(tracker.get("comment_payloads") or []) == before_pl:
                     top_pls = tracker.get("top_comment_payloads") or []
@@ -2387,10 +2520,62 @@ class XhsClient:
                         no_more_rounds += 1
                         if no_more_rounds >= 2:
                             break
+                    elif not tracker.get("comment_payloads"):
+                        try:
+                            dom_cmt_cnt = page.locator("[id^='comment-']").count()
+                        except Exception:
+                            dom_cmt_cnt = 0
+                        if dom_cmt_cnt == 0:
+                            empty_rounds += 1
+                            if empty_rounds >= 3:
+                                break
                 else:
                     no_more_rounds = 0
+                    empty_rounds = 0
             else:
                 page.wait_for_timeout(800)
+
+        # 未传父评提示时，目标可能是某条主评下折叠在「展开 N 条回复」里的楼中楼子评论；有界展开兜底排查
+        if not expand_parent_comment_id and hasattr(page, "locator"):
+            show_more_sel = (
+                ".comments-container .show-more:not([data-acp-expanded]), "
+                ".note-scroller .show-more:not([data-acp-expanded])"
+            )
+            for _ in range(12):
+                btn = page.locator(show_more_sel).first
+                try:
+                    if btn.count() == 0 or not btn.is_visible():
+                        break
+                    txt = str(btn.inner_text() or "").strip()
+                    if "展开" not in txt:
+                        try:
+                            btn.evaluate("el => el.setAttribute('data-acp-expanded', '1')")
+                        except Exception:
+                            pass
+                        continue
+                    try:
+                        btn.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
+                    except Exception:
+                        btn.scroll_into_view_if_needed()
+                    before_pl = len((tracker or {}).get("comment_payloads") or [])
+                    btn.click(timeout=2000)
+                    wait_end = time.monotonic() + 2.0
+                    while time.monotonic() < wait_end:
+                        if page.locator(target_sel).count() > 0:
+                            break
+                        if tracker is not None and len(tracker.get("comment_payloads") or []) > before_pl:
+                            page.wait_for_timeout(200)
+                            break
+                        page.wait_for_timeout(150)
+                    if _try_click_visible_target():
+                        return True
+                    try:
+                        if btn.count() > 0:
+                            btn.evaluate("el => el.setAttribute('data-acp-expanded', '1')")
+                    except Exception:
+                        pass
+                except Exception:
+                    break
         return False
 
     def post_comment(
@@ -2400,6 +2585,7 @@ class XhsClient:
         user_data_dir: Union[str, Path],
         *,
         reply_to_comment_id: str = "",
+        reply_parent_comment_id: str = "",
         image_paths: Optional[List[str]] = None,
         dry_run: bool = False,
         headless: bool = False,
@@ -2446,17 +2632,49 @@ class XhsClient:
                 if reply_to_comment_id:
                     cmt_dl = time.monotonic() + 8.0
                     while time.monotonic() < cmt_dl:
+                        err_code, reason = self._check_risk_or_offline(page, tracker)
+                        if err_code:
+                            toast = self._collect_page_toasts(page)
+                            return {"ok": False, "platform": self.platform_code, "url": target_url, "post_id": note_id, "reply_to_comment_id": reply_to_comment_id, "dry_run": dry_run, "error_code": err_code, "message": f"{reason} | Toast: {toast}" if toast else reason, "is_offline": (err_code == "ACCOUNT_OFFLINE"), "is_risk_blocked": (err_code == "RISK_CONTROL_BLOCKED")}
                         if tracker.get("comment_payloads") or page.locator("[id^='comment-']").count() > 0:
                             break
                         page.wait_for_timeout(200)
                     page.wait_for_timeout(400)
-                    found_reply = self._click_reply_button(page, reply_to_comment_id, tracker=tracker)
+                    found_reply = self._click_reply_button(
+                        page,
+                        reply_to_comment_id,
+                        tracker=tracker,
+                        expand_parent_comment_id=reply_parent_comment_id,
+                    )
                     if not found_reply:
+                        err_code, reason = self._check_risk_or_offline(page, tracker)
+                        toast = self._collect_page_toasts(page)
+                        if err_code:
+                            return {"ok": False, "platform": self.platform_code, "url": target_url, "post_id": note_id, "reply_to_comment_id": reply_to_comment_id, "dry_run": dry_run, "error_code": err_code, "message": f"{reason} | Toast: {toast}" if toast else reason, "is_offline": (err_code == "ACCOUNT_OFFLINE"), "is_risk_blocked": (err_code == "RISK_CONTROL_BLOCKED")}
+                        if toast and any(k in toast for k in ("频繁", "验证", "风控", "异常")):
+                            return {"ok": False, "platform": self.platform_code, "url": target_url, "post_id": note_id, "reply_to_comment_id": reply_to_comment_id, "dry_run": dry_run, "error_code": "RISK_CONTROL_BLOCKED", "message": f"页面触发风控提示 | Toast: {toast}", "is_risk_blocked": True}
+                        try:
+                            dom_cmt_cnt = page.locator("[id^='comment-']").count()
+                        except Exception:
+                            dom_cmt_cnt = 0
+                        if not tracker.get("comment_payloads") and dom_cmt_cnt == 0:
+                            return {"ok": False, "platform": self.platform_code, "url": target_url, "post_id": note_id, "reply_to_comment_id": reply_to_comment_id, "dry_run": dry_run, "error_code": "COMMENT_LIST_NOT_LOADED", "message": f"笔记评论区未完成加载（未收到评论列表数据），已中止回复目标评论 {reply_to_comment_id}"}
                         return {"ok": False, "platform": self.platform_code, "url": target_url, "post_id": note_id, "reply_to_comment_id": reply_to_comment_id, "dry_run": dry_run, "error_code": "REPLY_TARGET_NOT_FOUND", "message": f"未在评论区找到目标评论 {reply_to_comment_id}，为防止错发主评已中止"}
 
                 editor = self._activate_comment_input(page, wait_sec=12.0)
                 if editor is None:
                     return {"ok": False, "platform": self.platform_code, "url": target_url, "post_id": note_id, "reply_to_comment_id": reply_to_comment_id, "dry_run": dry_run, "error_code": "COMMENT_INPUT_NOT_FOUND", "message": "未能定位小红书评论输入框（可能该笔记已关闭评论或页面结构变更）"}
+
+                if reply_to_comment_id and self._is_reply_banner_active(page) is False:
+                    reclicked = self._click_reply_button(
+                        page,
+                        reply_to_comment_id,
+                        tracker=tracker,
+                        expand_parent_comment_id=reply_parent_comment_id,
+                        max_scroll_rounds=2,
+                    )
+                    if not reclicked or self._is_reply_banner_active(page) is False:
+                        return {"ok": False, "platform": self.platform_code, "url": target_url, "post_id": note_id, "reply_to_comment_id": reply_to_comment_id, "dry_run": dry_run, "error_code": "REPLY_TARGET_NOT_FOUND", "message": f"未能维持回复目标评论 {reply_to_comment_id} 的激活状态，为防止错发主评已中止"}
 
                 sent_with_images = False
                 if normalized_images:

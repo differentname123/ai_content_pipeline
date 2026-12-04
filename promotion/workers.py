@@ -1224,6 +1224,67 @@ def generate_replies(
 # ==============================================================================
 # 任务 4：极简安全发评（先查资格 -> 先专用后通用 -> 领即不可逆锁定，永不重发）
 # ==============================================================================
+def _resolve_reply_parent_id(store: PromoStore, post: Dict[str, Any], action: Dict[str, Any]) -> str:
+    """当待发评论目标是某条楼中楼子评论时，解析其所属顶层主评 ID 以便直达展开。"""
+    if str(action.get("target_type") or "") != "comment":
+        return ""
+    tcid = str(action.get("target_comment_id") or "").strip()
+    if not tcid:
+        return ""
+    post_id = str(post.get("post_id") or "").strip()
+
+    try:
+        raw = store.get_raw_post(post.get("source", ""), post_id)
+    except Exception:
+        raw = None
+    if isinstance(raw, dict):
+        for c in raw.get("comments") or []:
+            if not isinstance(c, dict):
+                continue
+            if str(c.get("reply_id") or c.get("comment_id") or "").strip() == tcid:
+                pid = str(c.get("parent_id") or "").strip()
+                if pid and pid != post_id and pid != tcid:
+                    return pid
+                break
+
+    parent_aid = str(action.get("parent_action_id") or "").strip()
+    if parent_aid:
+        for act in post.get("actions") or []:
+            if str(act.get("action_id") or "").strip() == parent_aid:
+                scid = str(act.get("sent_comment_id") or "").strip()
+                if scid and scid != tcid:
+                    return scid
+    return ""
+
+
+def _invoke_post_comment(
+    client: Any,
+    store: PromoStore,
+    post: Dict[str, Any],
+    action: Dict[str, Any],
+    *,
+    note_url: str,
+    text: str,
+    user_data_dir: str,
+    dry_run: bool,
+    headless: bool,
+) -> Dict[str, Any]:
+    kwargs: Dict[str, Any] = {
+        "reply_to_comment_id": action.get("target_comment_id", ""),
+        "image_paths": None,
+        "dry_run": dry_run,
+        "headless": headless,
+    }
+    reply_parent_id = _resolve_reply_parent_id(store, post, action)
+    if reply_parent_id:
+        try:
+            if "reply_parent_comment_id" in inspect.signature(client.post_comment).parameters:
+                kwargs["reply_parent_comment_id"] = reply_parent_id
+        except Exception:
+            pass
+    return client.post_comment(note_url, text, user_data_dir, **kwargs)
+
+
 def dispatch_replies(
     store: PromoStore,
     *,
@@ -1315,12 +1376,14 @@ def dispatch_replies(
                 )
                 continue
             note_url = resolve_xhs_note_url(post.get("post_url", ""), post_id=post.get("post_id", ""), platform_extra=post.get("platform_extra"))
-            res = client.post_comment(
-                note_url,
-                text,
-                acc["user_data_dir"],
-                reply_to_comment_id=action.get("target_comment_id", ""),
-                image_paths=None,
+            res = _invoke_post_comment(
+                client,
+                store,
+                post,
+                action,
+                note_url=note_url,
+                text=text,
+                user_data_dir=acc["user_data_dir"],
                 dry_run=True,
                 headless=headless,
             )
@@ -1388,12 +1451,14 @@ def dispatch_replies(
 
         summary["attempted"] += 1
         note_url = resolve_xhs_note_url(post.get("post_url", ""), post_id=post.get("post_id", ""), platform_extra=post.get("platform_extra"))
-        res = client.post_comment(
-            note_url,
-            text,
-            acc["user_data_dir"],
-            reply_to_comment_id=action.get("target_comment_id", ""),
-            image_paths=None,
+        res = _invoke_post_comment(
+            client,
+            store,
+            post,
+            action,
+            note_url=note_url,
+            text=text,
+            user_data_dir=acc["user_data_dir"],
             dry_run=False,
             headless=headless,
         )

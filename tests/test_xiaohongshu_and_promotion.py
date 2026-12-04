@@ -1949,6 +1949,449 @@ class TestPromotionDecoupledModules(unittest.TestCase):
         st_ok = self.store.check_account_available(acc_cap, daily_limit=3, now_ts=5000)
         self.assertTrue(st_ok["allowed"])
 
+    def test_targeted_reply_scrolls_centers_clicks_expands_subcomments_and_resolves_parent(self) -> None:
+        from promotion.workers import _resolve_reply_parent_id
+
+        client = XhsClient()
+
+        class _Btn:
+            def __init__(self, on_click):
+                self._on_click = on_click
+                self.first = self
+
+            def count(self):
+                return 1
+
+            def is_visible(self):
+                return True
+
+            def inner_text(self):
+                return "展开 3 条回复"
+
+            def evaluate(self, _js):
+                return None
+
+            def scroll_into_view_if_needed(self):
+                pass
+
+            def click(self, **_kw):
+                self._on_click()
+
+        class _CommentNode:
+            def __init__(self, visible_ref, key, on_click):
+                self._visible_ref = visible_ref
+                self._key = key
+                self._on_click = on_click
+                self.first = self
+
+            def count(self):
+                return 1 if self._key in self._visible_ref else 0
+
+            def evaluate(self, _js):
+                return None
+
+            def scroll_into_view_if_needed(self):
+                pass
+
+            def locator(self, _sel):
+                return _Btn(self._on_click)
+
+        class _Page:
+            def __init__(self, initial_keys):
+                self.visible = set(initial_keys)
+                self.banner_active = False
+                self.scrolls = 0
+                self.show_more_clicks = 0
+
+            def wait_for_timeout(self, _ms):
+                pass
+
+            def evaluate(self, script):
+                if ".note-scroller" in script and "scrollHeight" in script:
+                    self.scrolls += 1
+                    self.visible.add("c_page2")
+                    return True
+                if ".reply-content" in script:
+                    return self.banner_active
+                return None
+
+            def locator(self, sel):
+                if "#comment-c_page2" in sel:
+                    def _click_p2():
+                        self.banner_active = True
+                    return _CommentNode(self.visible, "c_page2", _click_p2)
+                if "#comment-c_sub" in sel:
+                    def _click_sub():
+                        self.banner_active = True
+                    return _CommentNode(self.visible, "c_sub", _click_sub)
+                if "#comment-c_root" in sel:
+                    return _CommentNode(self.visible, "c_root", lambda: None)
+                if "show-more" in sel:
+                    def _click_sm():
+                        self.show_more_clicks += 1
+                        self.visible.add("c_sub")
+                    return _Btn(_click_sm) if self.show_more_clicks == 0 else _CommentNode(self.visible, "__none__", lambda: None)
+                return _CommentNode(self.visible, "__none__", lambda: None)
+
+        # 1) 目标评论在第 2 页：必须能通过 _scroll_comment_container 翻出并点击激活 .reply-content
+        p_page2 = _Page(initial_keys=["c_page1"])
+        tr_p2 = {"comment_payloads": [{"data": {"has_more": True, "comments": []}}], "top_comment_payloads": [{"data": {"has_more": True}}]}
+        with mock.patch("platforms.xhs_actions.human_pause"):
+            ok_p2 = client._click_reply_button(p_page2, "c_page2", tracker=tr_p2, max_scroll_rounds=4)
+        self.assertTrue(ok_p2)
+        self.assertGreaterEqual(p_page2.scrolls, 1)
+        self.assertTrue(p_page2.banner_active)
+
+        # 2) 未传父评提示的楼中楼隐藏子评：滚动后走 .show-more 兜底展开找到并回复
+        p_sub = _Page(initial_keys=["c_root"])
+        tr_sub = {"comment_payloads": [{"data": {"has_more": False, "comments": []}}], "top_comment_payloads": [{"data": {"has_more": False}}]}
+        with mock.patch("platforms.xhs_actions.human_pause"):
+            ok_sub = client._click_reply_button(p_sub, "c_sub", tracker=tr_sub, max_scroll_rounds=3)
+        self.assertTrue(ok_sub)
+        self.assertEqual(p_sub.show_more_clicks, 1)
+        self.assertTrue(p_sub.banner_active)
+
+        # 3) _is_reply_banner_active 若点击后未激活 .reply-content（一直 False），必须 Fail-Closed 返回 False
+        p_nobanner = _Page(initial_keys=["c_page2"])
+        with mock.patch.object(client, "_is_reply_banner_active", return_value=False):
+            ok_nb = client._click_reply_button(p_nobanner, "c_page2", tracker=tr_sub, max_scroll_rounds=1)
+        self.assertFalse(ok_nb)
+
+        # 4) _resolve_reply_parent_id 解析楼中楼所属主评 ID（含原帖评论与 Branch B parent_action）
+        hmgr = HarvestedPostManager(_FakeDbWrapper(self.env.db), collection_name="harvested_social_posts")
+        hmgr.upsert_posts(
+            [
+                normalize_and_enrich_post_schema(
+                    to_standard_post(
+                        {
+                            "note_id": "n_parent_res",
+                            "title": "父评解析",
+                            "desc": "正文",
+                            "publish_time": 4000,
+                            "comments": [
+                                {"reply_id": "root_1", "parent_id": "n_parent_res", "content": "主评", "create_time": 4001},
+                                {"reply_id": "sub_1", "parent_id": "root_1", "content": "楼中楼", "create_time": 4002},
+                            ],
+                        }
+                    )
+                )
+            ]
+        )
+        post_stub = {
+            "source": "xiaohongshu",
+            "post_id": "n_parent_res",
+            "actions": [{"action_id": "act_root", "sent_comment_id": "our_root_9"}],
+        }
+        self.assertEqual(
+            _resolve_reply_parent_id(
+                self.store,
+                post_stub,
+                {"target_type": "comment", "target_comment_id": "sub_1"},
+            ),
+            "root_1",
+        )
+        self.assertEqual(
+            _resolve_reply_parent_id(
+                self.store,
+                post_stub,
+                {"target_type": "comment", "target_comment_id": "root_1"},
+            ),
+            "",
+        )
+        self.assertEqual(
+            _resolve_reply_parent_id(
+                self.store,
+                post_stub,
+                {"target_type": "comment", "target_comment_id": "sub_follow_2", "parent_action_id": "act_root"},
+            ),
+            "our_root_9",
+        )
+
+        # 5) 评论正文含 "回复" span 时，必须按结构优先级点击 .interactions .reply.icon-container，绝不能先误点正文 span
+        clicked_sels = []
+
+        class _OrderCommentNode:
+            def __init__(self):
+                self.first = self
+
+            def count(self):
+                return 1
+
+            def evaluate(self, _js):
+                return None
+
+            def scroll_into_view_if_needed(self):
+                pass
+
+            def locator(self, sel):
+                class _SelBtn:
+                    def __init__(self):
+                        self.first = self
+
+                    def count(self):
+                        return 1 if sel in (".interactions .reply.icon-container", "span:has-text('回复')") else 0
+
+                    def is_visible(self):
+                        return True
+
+                    def click(self, **_kw):
+                        clicked_sels.append(sel)
+
+                return _SelBtn()
+
+        class _OrderPage:
+            def wait_for_timeout(self, _ms):
+                pass
+
+            def evaluate(self, script):
+                if ".reply-content" in script:
+                    return True
+                return None
+
+            def locator(self, sel):
+                if "#comment-c_dom_order" in sel:
+                    return _OrderCommentNode()
+                return _CommentNode(set(), "__none__", lambda: None)
+
+        with mock.patch("platforms.xhs_actions.human_pause"):
+            ok_order = client._click_reply_button(
+                _OrderPage(),
+                "c_dom_order",
+                tracker={"comment_payloads": [], "top_comment_payloads": []},
+                max_scroll_rounds=1,
+            )
+        self.assertTrue(ok_order)
+        self.assertEqual(clicked_sels, [".interactions .reply.icon-container"])
+
+        # 6) .show-more 兜底展开必须先 click 再标记 data-acp-expanded（防止提前设属性导致 Playwright 懒定位器失效）
+        sm_events = []
+
+        class _LazyShowMorePage:
+            def __init__(self):
+                self.marked = set()
+                self.current_idx = 0
+                self.visible = set()
+                self.banner_active = False
+
+            def wait_for_timeout(self, _ms):
+                pass
+
+            def evaluate(self, script):
+                if ".reply-content" in script:
+                    return self.banner_active
+                return None
+
+            def locator(self, sel):
+                if "#comment-c_sub_late" in sel:
+                    return _CommentNode(
+                        self.visible,
+                        "c_sub_late",
+                        lambda: setattr(self, "banner_active", True),
+                    )
+                if "data-acp-expanded" in sel:
+                    page_ref = self
+                    while page_ref.current_idx in page_ref.marked and page_ref.current_idx < 2:
+                        page_ref.current_idx += 1
+                    idx = page_ref.current_idx
+
+                    class _LazyBtn:
+                        def __init__(self):
+                            self.first = self
+
+                        def count(self):
+                            return 0 if idx >= 2 or idx in page_ref.marked else 1
+
+                        def is_visible(self):
+                            return idx not in page_ref.marked
+
+                        def inner_text(self):
+                            return f"展开 {idx + 1} 条回复"
+
+                        def evaluate(self, js):
+                            if "data-acp-expanded" in js:
+                                page_ref.marked.add(idx)
+                                sm_events.append(f"mark:{idx}")
+
+                        def scroll_into_view_if_needed(self):
+                            pass
+
+                        def click(self, **_kw):
+                            if idx in page_ref.marked:
+                                raise RuntimeError("lazy locator invalidated before click")
+                            sm_events.append(f"click:{idx}")
+                            if idx == 1:
+                                page_ref.visible.add("c_sub_late")
+
+                    return _LazyBtn()
+                return _CommentNode(self.visible, "__none__", lambda: None)
+
+        p_lazy_sm = _LazyShowMorePage()
+        tr_lazy_sm = {"comment_payloads": [{"data": {"has_more": False}}], "top_comment_payloads": [{"data": {"has_more": False}}]}
+        with mock.patch("platforms.xhs_actions.human_pause"):
+            ok_lazy_sm = client._click_reply_button(p_lazy_sm, "c_sub_late", tracker=tr_lazy_sm, max_scroll_rounds=1)
+        self.assertTrue(ok_lazy_sm)
+        self.assertEqual(sm_events, ["click:0", "mark:0", "click:1"])
+
+        # 7) 回复目标评论等待期遭遇 /comment/page HTTP 461 (假成功体 {code:0, success:true, data:{}}) -> 不得污染载荷且必须判 RISK_CONTROL_BLOCKED
+        class _Resp461:
+            url = "https://edith.xiaohongshu.com/api/sns/web/v2/comment/page?note_id=675a112233445566778899aa"
+            status = 461
+            headers = {"verifytype": "124"}
+
+            def json(self):
+                return {"code": 0, "success": True, "data": {}}
+
+        class _Page461Comment:
+            url = "https://www.xiaohongshu.com/explore/675a112233445566778899aa"
+
+            def __init__(self):
+                self._cbs = []
+
+            def on(self, evt, cb):
+                if evt == "response":
+                    self._cbs.append(cb)
+
+            def remove_listener(self, evt, cb):
+                if evt == "response" and cb in self._cbs:
+                    self._cbs.remove(cb)
+
+            def wait_for_load_state(self, *_a, **_k):
+                pass
+
+            def wait_for_timeout(self, _ms):
+                for cb in list(self._cbs):
+                    cb(_Resp461())
+
+            def locator(self, _sel):
+                return _CommentNode(set(), "__none__", lambda: None)
+
+        @contextmanager
+        def _ctx_461(pg):
+            yield object(), pg
+
+        captured_trackers = []
+        orig_attach = client._attach_network_tracker
+
+        def _spy_attach(pg):
+            tr = orig_attach(pg)
+            captured_trackers.append(tr)
+            return tr
+
+        p461_cmt = _Page461Comment()
+        with (
+            mock.patch("platforms.xhs_actions.open_xhs_persistent_page", side_effect=lambda *_a, **_k: _ctx_461(p461_cmt)),
+            mock.patch.object(client, "_attach_network_tracker", side_effect=_spy_attach),
+            mock.patch.object(client, "_goto_resilient"),
+            mock.patch.object(client, "_wait_user_me_online", return_value=(True, "u1", "nick")),
+            mock.patch.object(client, "_inspect_dom_flags", return_value=(False, False)),
+            mock.patch.object(client, "_collect_page_toasts", return_value="请求太频繁，请一分钟后再试"),
+        ):
+            res_461_cmt = client.post_comment(
+                "https://www.xiaohongshu.com/explore/675a112233445566778899aa",
+                "你好",
+                self.tmp_dir.name,
+                reply_to_comment_id="c_missing",
+            )
+        self.assertFalse(res_461_cmt["ok"])
+        self.assertEqual(res_461_cmt["error_code"], "RISK_CONTROL_BLOCKED")
+        self.assertTrue(res_461_cmt["is_risk_blocked"])
+        self.assertIn("请求太频繁", res_461_cmt["message"])
+        self.assertEqual(captured_trackers[0]["comment_payloads"], [])
+        self.assertEqual(captured_trackers[0]["top_comment_payloads"], [])
+
+        # 8) /api/redcaptcha/v2/qr/init 即使 HTTP 200 也必须判 RISK_CONTROL_BLOCKED
+        class _RespQr:
+            url = "https://edith.xiaohongshu.com/api/redcaptcha/v2/qr/init"
+            status = 200
+            headers = {}
+
+            def json(self):
+                return {"code": 0, "success": True, "data": {}}
+
+        p_qr = _Page461Comment()
+        p_qr.wait_for_timeout = lambda _ms: [cb(_RespQr()) for cb in list(p_qr._cbs)]
+        with (
+            mock.patch("platforms.xhs_actions.open_xhs_persistent_page", side_effect=lambda *_a, **_k: _ctx_461(p_qr)),
+            mock.patch.object(client, "_goto_resilient"),
+            mock.patch.object(client, "_wait_user_me_online", return_value=(True, "u1", "nick")),
+            mock.patch.object(client, "_inspect_dom_flags", return_value=(False, False)),
+            mock.patch.object(client, "_collect_page_toasts", return_value=""),
+        ):
+            res_qr = client.post_comment(
+                "https://www.xiaohongshu.com/explore/675a112233445566778899aa",
+                "你好",
+                self.tmp_dir.name,
+                reply_to_comment_id="c_missing",
+            )
+        self.assertFalse(res_qr["ok"])
+        self.assertEqual(res_qr["error_code"], "RISK_CONTROL_BLOCKED")
+        self.assertTrue(res_qr["is_risk_blocked"])
+
+        # 9) 评论区完全未加载 (0 载荷且 0 评论节点) 必须 3 轮内早退并返回 COMMENT_LIST_NOT_LOADED，不能空转或错报 REPLY_TARGET_NOT_FOUND
+        fake_clock = [0.0]
+
+        def _adv_monotonic():
+            fake_clock[0] += 3.0
+            return fake_clock[0]
+
+        empty_scrolls = [0]
+
+        class _EmptyCmtPage:
+            url = "https://www.xiaohongshu.com/explore/675a112233445566778899aa"
+
+            def on(self, *_a):
+                pass
+
+            def remove_listener(self, *_a):
+                pass
+
+            def wait_for_load_state(self, *_a, **_k):
+                pass
+
+            def wait_for_timeout(self, _ms):
+                pass
+
+            def evaluate(self, script):
+                if ".note-scroller" in script:
+                    empty_scrolls[0] += 1
+                    return False
+                return None
+
+            def locator(self, _sel):
+                return _CommentNode(set(), "__none__", lambda: None)
+
+        p_empty = _EmptyCmtPage()
+        with (
+            mock.patch("platforms.xhs_actions.time.monotonic", side_effect=_adv_monotonic),
+            mock.patch.object(client, "_scroll_comment_container", side_effect=lambda *_a: empty_scrolls.__setitem__(0, empty_scrolls[0] + 1) or False),
+        ):
+            ok_empty = client._click_reply_button(
+                p_empty,
+                "c_missing",
+                tracker={"comment_payloads": [], "top_comment_payloads": [], "api_events": []},
+                max_scroll_rounds=10,
+            )
+        self.assertFalse(ok_empty)
+        self.assertEqual(empty_scrolls[0], 3)
+
+        with (
+            mock.patch("platforms.xhs_actions.open_xhs_persistent_page", side_effect=lambda *_a, **_k: _ctx_461(p_empty)),
+            mock.patch.object(client, "_goto_resilient"),
+            mock.patch.object(client, "_wait_user_me_online", return_value=(True, "u1", "nick")),
+            mock.patch.object(client, "_inspect_dom_flags", return_value=(False, False)),
+            mock.patch.object(client, "_collect_page_toasts", return_value=""),
+            mock.patch.object(client, "_click_reply_button", return_value=False),
+            mock.patch("platforms.xhs_actions.time.monotonic", side_effect=_adv_monotonic),
+        ):
+            res_empty = client.post_comment(
+                "https://www.xiaohongshu.com/explore/675a112233445566778899aa",
+                "你好",
+                self.tmp_dir.name,
+                reply_to_comment_id="c_missing",
+            )
+        self.assertFalse(res_empty["ok"])
+        self.assertEqual(res_empty["error_code"], "COMMENT_LIST_NOT_LOADED")
+
 
 if __name__ == "__main__":
     unittest.main()
