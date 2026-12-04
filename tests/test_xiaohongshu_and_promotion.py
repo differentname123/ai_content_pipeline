@@ -39,6 +39,7 @@ from platforms.xhs_actions import (
 from promotion.runner import format_status_report, run_once, run_parallel_workers
 from promotion.store import PromoStore, make_action
 from promotion.workers import (
+    _build_item_cards_view,
     collect_posts,
     dispatch_replies,
     generate_followup_replies,
@@ -1611,6 +1612,137 @@ class TestPromotionDecoupledModules(unittest.TestCase):
             {f"xiaohongshu:{nid_full}", f"xiaohongshu:{nid_keep_p1}", f"xiaohongshu:{nid_keep_p2}"},
         )
         self.assertNotIn(f"xiaohongshu:{nid_omitted_uncertain}", branch_a_keys)
+
+    def test_preset_comment_templates_roundtrip_rotation_and_fallback(self) -> None:
+        # 1. 保存含字典与纯字符串混合的预制母句 + 无母句商品（兼容旧格式）
+        saved_with_tpl = self.store.save_item(
+            {
+                "item_id": "item_with_tpl",
+                "title": "互拼查券站",
+                "summary": "互拼凑团加查券",
+                "keywords": ["互拼"],
+                "comment_templates": [
+                    {"id": "tpl_1", "scene": "多人团", "text": "现在都有互拼网站了呀，我都在用"},
+                    {"id": "tpl_2", "scene": "查隐藏券", "text": "我下单前都会去查券网站看一眼"},
+                    "我懒得下软件，平时就用网页查",
+                ],
+                "enabled": True,
+            }
+        )
+        saved_plain = self.store.save_item(
+            {
+                "item_id": "item_plain",
+                "title": "普通无母句商品",
+                "keywords": ["普通"],
+                "enabled": True,
+            }
+        )
+
+        self.assertEqual(len(saved_with_tpl["comment_templates"]), 3)
+        self.assertEqual(saved_with_tpl["comment_templates"][0]["id"], "tpl_1")
+        self.assertEqual(saved_with_tpl["comment_templates"][2], {"id": "tpl_3", "scene": "", "text": "我懒得下软件，平时就用网页查"})
+        self.assertEqual(saved_plain["comment_templates"], [])
+
+        # 2. _build_item_cards_view：默认不含母句池，仅精写时按“少用优先 + 轮换”输出
+        screen_cards = _build_item_cards_view([saved_with_tpl, saved_plain])
+        self.assertNotIn("预制评论母句池", screen_cards[0])
+        self.assertNotIn("预制评论母句池", screen_cards[1])
+
+        deep_cards_rotated = _build_item_cards_view(
+            [saved_with_tpl, saved_plain],
+            include_templates=True,
+            template_usage={"tpl_1": 2, "tpl_2": 0, "tpl_3": 0},
+            rotate_offset=1,
+        )
+        pool_ids = [t["id"] for t in deep_cards_rotated[0]["预制评论母句池"]]
+        self.assertEqual(pool_ids, ["tpl_2", "tpl_3", "tpl_1"])
+        self.assertNotIn("预制评论母句池", deep_cards_rotated[1])
+
+        # 3. 端到端 generate_post_replies：初筛不带母句池、精写按本批使用实时轮换并记录 template_id
+        hmgr = HarvestedPostManager(_FakeDbWrapper(self.env.db), collection_name="harvested_social_posts")
+        for pid, title in [("tpl_p1", "三人团差一人"), ("tpl_p2", "买前怎么查隐藏券")]:
+            hmgr.upsert_posts(
+                [
+                    normalize_and_enrich_post_schema(
+                        to_standard_post(
+                            {
+                                "note_id": pid,
+                                "title": title,
+                                "desc": title,
+                                "detail_fetched": True,
+                                "publish_time": 6000,
+                            },
+                            search_keywords=["互拼"],
+                        )
+                    )
+                ]
+            )
+
+        def _screen_llm(prompt: str, prompt_meta: dict):
+            self.assertEqual(prompt_meta["prompt_file"], "batch_screen.md")
+            self.assertNotIn("预制评论母句池", prompt)
+            return {
+                "results": [
+                    {"post_key": "xiaohongshu:tpl_p1", "worth_deep_gen": True, "reason": "ok"},
+                    {"post_key": "xiaohongshu:tpl_p2", "worth_deep_gen": True, "reason": "ok"},
+                ]
+            }
+
+        deep_prompts: list[str] = []
+
+        def _reply_llm(prompt: str, prompt_meta: dict):
+            self.assertEqual(prompt_meta["prompt_file"], "reply_post_and_comments.md")
+            self.assertIn("预制评论母句池", prompt)
+            deep_prompts.append(prompt)
+            if len(deep_prompts) == 1:
+                return {
+                    "replies": [
+                        {
+                            "target_type": "post",
+                            "target_comment_id": "",
+                            "item_id": "item_with_tpl",
+                            "template_id": "tpl_1",
+                            "text": "现在都有这种互拼网站啦，我自己也在用",
+                            "reason": "匹配 tpl_1 轻量微调",
+                        }
+                    ],
+                    "skipped_targets": [],
+                    "post_decision_reason": "匹配母句 tpl_1",
+                }
+            # 第二篇调用时，tpl_1 在该批已被使用 1 次，在 JSON 中应被轮换到 tpl_2 之后
+            self.assertLess(prompt.index('"id": "tpl_2"'), prompt.index('"id": "tpl_1"'))
+            return {
+                "replies": [
+                    {
+                        "target_type": "post",
+                        "target_comment_id": "",
+                        "item_id": "item_plain",
+                        "template_id": "",
+                        "text": "我自己平时买东西前也会顺手搜下",
+                        "reason": "无母句商品兼容自由生成",
+                    }
+                ],
+                "skipped_targets": [],
+                "post_decision_reason": "兼容无母句商品",
+            }
+
+        res = generate_post_replies(
+            self.store,
+            platform="xiaohongshu",
+            now_ts=6500,
+            screen_llm_fn=_screen_llm,
+            reply_llm_fn=_reply_llm,
+        )
+        self.assertEqual(res["actions_ready"], 2)
+
+        p1 = self.store.get_promo_post("xiaohongshu:tpl_p1")
+        p2 = self.store.get_promo_post("xiaohongshu:tpl_p2")
+        assert p1 and p2
+        first_is_p1 = "三人团差一人" in deep_prompts[0]
+        first_post, second_post = (p1, p2) if first_is_p1 else (p2, p1)
+        self.assertEqual(first_post["actions"][0]["template_id"], "tpl_1")
+        self.assertEqual(second_post["actions"][0]["template_id"], "")
+        self.assertEqual(self.store.get_recent_template_usage(source="xiaohongshu"), {"tpl_1": 1})
 
 
 if __name__ == "__main__":

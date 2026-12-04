@@ -1418,7 +1418,12 @@ def merge_x_account_posts(
     selected_specs = resolve_x_accounts(accounts, default_accounts=get_configured_prompt_accounts()) if accounts is not None else []
     selected_sn_set = {s["screen_name"].lower() for s in selected_specs}
     alias_by_sn = {s["screen_name"].lower(): s["alias"] for s in selected_specs}
-    total_cap = int(total_count) if (total_count and int(total_count) > 0) else 0
+    if total_count is not None:
+        total_cap = max(int(total_count), 0)
+        if total_cap == 0:
+            return []
+    else:
+        total_cap = None
 
     buckets = []
     if isinstance(posts_source, dict):
@@ -1457,7 +1462,7 @@ def merge_x_account_posts(
     else:
         merged.sort(key=lambda x: x.get("publish_time", 0), reverse=True)
 
-    if total_cap > 0:
+    if total_cap is not None:
         merged = merged[:total_cap]
     return merged
 
@@ -1560,13 +1565,15 @@ def format_historical_x_posts_for_prompt(
     recent_count=50,
     include_account_summary=True,
 ):
-    """将已拉取的 X 帖子列表格式化为纯客观历史数据块（不打绩效或冷启动标签，按时间取最新 N 条并标明账号信息）"""
+    """将已拉取的 X 帖子列表格式化为纯客观历史数据块（不打绩效或冷启动标签，按时间取最新 N 条并标明账号信息；recent_count<=0 返回空字符串）"""
+    if recent_count is not None and int(recent_count) <= 0:
+        return ""
     if not posts:
         return "暂无历史已发帖子数据。"
 
     tagged_posts = _tag_posts_account_metadata(list(posts))
     by_time = sorted(tagged_posts, key=lambda x: x.get("publish_time", 0), reverse=True)
-    if recent_count and int(recent_count) > 0:
+    if recent_count is not None:
         by_time = by_time[: int(recent_count)]
 
     account_stats = {}
@@ -1705,6 +1712,27 @@ def fetch_recent_viral_candidates(hours=6, limit=0, only_usable=True):
     return cleaned_list
 
 
+def _build_historical_rules_block(actual_count: int) -> str:
+    """当提示词启用历史帖子参考时，按实际纳入条数动态生成历史参考补充规则。"""
+    if actual_count > 0:
+        data_desc = f"`<historical_x_posts>` 按发布时间从新到旧提供共 {actual_count} 条客观历史已发帖数据"
+    else:
+        data_desc = "`<historical_x_posts>` 当前暂无历史已发帖子数据"
+    return (
+        "## 补充：历史已发帖参考与去重规则\n"
+        f"- **历史数据解读**：{data_desc}（含发帖账号标识、名称、粉丝数与互动表现，不预设主观评级）。"
+        "请结合每条帖子所属账号的名称、粉丝基数与发布时间客观理解账号间差异（刚发几小时的帖子浏览尚处自然爬坡期），"
+        "切勿把不同体量账号的绝对浏览数机械混为一谈，也**切勿机械模仿历史文案句式模板**。\n"
+        "- **历史撞题熔断**：凡与 `<historical_x_posts>` 中已发过的同一具体事件、同一链上地址或同一人物的同一波盈亏/持仓动态重复，一律淘汰"
+        "（淘汰原因可注明 `与历史第 #XX 条撞题`）。\n"
+        "- **历史爆款标尺**：S 级须对标 `<historical_x_posts>` 中各账号自身 Top 10%~15% 断层爆款的浏览/收藏量级；"
+        "A 级须在历史数据中有明确高流量验证。\n"
+        "- **输出要求补充**：在“候选帖筛选与 X 定稿清单”之前，请先输出 `## 账号历史数据基准小结（3~5句话）`"
+        "（概括各账号流量特征、Top 10%~15% 断层爆款门槛及近期高频主题），并在每条入选理由中对标历史高流量样本量级。\n\n"
+        "---"
+    )
+
+
 def build_x_selection_prompt(
     accounts=None,
     screen_name=None,
@@ -1722,44 +1750,52 @@ def build_x_selection_prompt(
     1) 可通过 `accounts`（或 config.json 的 x_prompt_accounts）自由决定组合哪些监控账号；
     2) 支持直接传入 `posts_by_account`（来自 fetch_multi_x_user_posts / load_cached_x_posts）、
        扁平 `posts_data`，或自动按需拉取/读缓存；
-    3) 不区分账号配额与题材冲突，统一按发布时间从新到旧截取最新 `recent_count` 条（默认 50 条）客观记录并标明发帖账号信息。
+    3) 当 `recent_count > 0` 时按发布时间从新到旧截取最新 `recent_count` 条客观记录并注入历史参考规则；
+       当 `recent_count <= 0`（如 `0`）时，完全不拉取、不附带任何历史帖子与历史参考规则。
     """
+    history_limit = None if recent_count is None else max(int(recent_count), 0)
+    use_history = history_limit is None or history_limit > 0
+
     explicit_selector = accounts if accounts is not None else screen_name
     target_specs = resolve_x_accounts(
         explicit_selector,
         default_accounts=get_configured_prompt_accounts(),
     )
 
-    if posts_data is not None:
-        selected_posts = merge_x_account_posts(
-            posts_data,
-            accounts=target_specs if explicit_selector is not None else None,
-            total_count=recent_count,
-            sort_by="time",
-        )
+    if not use_history:
+        selected_posts = []
+        historical_block = ""
     else:
-        if posts_by_account is None:
-            if use_cached_only:
-                posts_by_account = load_cached_x_posts(accounts=target_specs, sort_by="time")
-            else:
-                fetch_cap = max(safe_int(recent_count, 50), 100)
-                posts_by_account = fetch_multi_x_user_posts(
-                    accounts=target_specs,
-                    count=fetch_cap,
-                    sort_by="time",
-                )
-        selected_posts = merge_x_account_posts(
-            posts_by_account,
-            accounts=target_specs,
-            total_count=recent_count,
-            sort_by="time",
-        )
+        if posts_data is not None:
+            selected_posts = merge_x_account_posts(
+                posts_data,
+                accounts=target_specs if explicit_selector is not None else None,
+                total_count=history_limit,
+                sort_by="time",
+            )
+        else:
+            if posts_by_account is None:
+                if use_cached_only:
+                    posts_by_account = load_cached_x_posts(accounts=target_specs, sort_by="time")
+                else:
+                    fetch_cap = max(safe_int(history_limit, 50), 100)
+                    posts_by_account = fetch_multi_x_user_posts(
+                        accounts=target_specs,
+                        count=fetch_cap,
+                        sort_by="time",
+                    )
+            selected_posts = merge_x_account_posts(
+                posts_by_account,
+                accounts=target_specs,
+                total_count=history_limit,
+                sort_by="time",
+            )
 
-    historical_block = format_historical_x_posts_for_prompt(
-        selected_posts,
-        recent_count=recent_count,
-        include_account_summary=True,
-    )
+        historical_block = format_historical_x_posts_for_prompt(
+            selected_posts,
+            recent_count=history_limit,
+            include_account_summary=True,
+        )
 
     if candidate_posts is None:
         candidate_posts = fetch_recent_viral_candidates(hours=candidate_hours)
@@ -1779,9 +1815,25 @@ def build_x_selection_prompt(
     else:
         raise FileNotFoundError(f"未找到 X 提示词模板文件: {prompt_template_path}")
 
-    full_prompt = template_str.replace("{HISTORICAL_X_POSTS}", historical_block.strip()).replace(
-        "{CANDIDATE_POSTS}", candidate_block.strip()
+    historical_rules_block = (
+        _build_historical_rules_block(len(selected_posts))
+        if use_history
+        else ""
     )
+    full_prompt = template_str
+    if "{HISTORICAL_RULES_BLOCK}" in full_prompt:
+        full_prompt = full_prompt.replace("{HISTORICAL_RULES_BLOCK}", historical_rules_block)
+    if "{HISTORICAL_X_POSTS_SECTION}" in full_prompt:
+        full_prompt = full_prompt.replace(
+            "{HISTORICAL_X_POSTS_SECTION}",
+            "---\n\n<historical_x_posts>\n{HISTORICAL_X_POSTS}\n</historical_x_posts>"
+            if use_history
+            else "",
+        )
+    full_prompt = re.sub(r"\n{3,}", "\n\n", full_prompt)
+    if "{HISTORICAL_X_POSTS}" in full_prompt:
+        full_prompt = full_prompt.replace("{HISTORICAL_X_POSTS}", historical_block.strip())
+    full_prompt = full_prompt.replace("{CANDIDATE_POSTS}", candidate_block.strip())
 
     if save_prompt_path is None:
         if len(target_specs) == 1:
@@ -1807,26 +1859,36 @@ def build_x_selection_prompt(
 
 
 if __name__ == "__main__":
+    recent_count = 0
     # 阶段一：按配置无登录拉取并维护目标账号列表（默认读取 config/config.json 的 x_fetch_accounts）
     fetch_accounts = get_configured_fetch_accounts()
     # 阶段二：按配置选取要汇总拼入提示词的账号列表（默认读取 config/config.json 的 x_prompt_accounts）
     prompt_accounts = get_configured_prompt_accounts()
 
-    posts_by_acc = fetch_multi_x_user_posts(
-        accounts=fetch_accounts,
-        count=200,
-        sort_by="time",
-    )
-    # 阶段三：按时间从新到旧截取全局最新 50 条客观数据并组装提示词
+    if recent_count > 0:
+        posts_by_acc = fetch_multi_x_user_posts(
+            accounts=fetch_accounts,
+            count=200,
+            sort_by="time",
+        )
+    else:
+        posts_by_acc = {}
+
+    # 阶段三：按 recent_count 决定是否拼入历史帖子并组装提示词
     full_prompt_text = build_x_selection_prompt(
         accounts=prompt_accounts,
-        recent_count=50,
+        recent_count=recent_count,
         candidate_posts=None,
         candidate_hours=6,
         posts_by_account=posts_by_acc,
     )
+    history_desc = (
+        f"账号 {prompt_accounts} 最新 {recent_count} 条客观历史数据 + "
+        if recent_count > 0
+        else "无历史帖子参考 + "
+    )
     print("\n" + "=" * 115)
-    print(f"🚀 已生成拼接好【账号 {prompt_accounts} 最新 50 条客观历史数据 + 近 6 小时流量候选帖】的完整提示词：")
+    print(f"🚀 已生成拼接好【{history_desc}近 6 小时流量候选帖】的完整提示词：")
     print("=" * 115 + "\n")
     print(full_prompt_text)
 

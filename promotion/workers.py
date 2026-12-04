@@ -105,9 +105,17 @@ def _invoke_llm(
     return llm_fn(prompt, prompt_meta) if param_count >= 2 else llm_fn(prompt)
 
 
-def _build_item_cards_view(items: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    return [
-        {
+def _build_item_cards_view(
+    items: Sequence[Dict[str, Any]],
+    *,
+    include_templates: bool = False,
+    template_usage: Optional[Dict[str, int]] = None,
+    rotate_offset: int = 0,
+) -> List[Dict[str, Any]]:
+    usage = template_usage or {}
+    cards: List[Dict[str, Any]] = []
+    for it in items:
+        card: Dict[str, Any] = {
             "item_id": it["item_id"],
             "名称": it["title"],
             "价格": f"{it['price']:g}元" if it.get("price") is not None else "未填数字价",
@@ -118,8 +126,27 @@ def _build_item_cards_view(items: Sequence[Dict[str, Any]]) -> List[Dict[str, An
             "是否备有图片": bool(it.get("images")),
             "当前是否启用": bool(it.get("enabled", True)),
         }
-        for it in items
-    ]
+        if include_templates:
+            raw_tpls = [t for t in (it.get("comment_templates") or []) if isinstance(t, dict) and str(t.get("text") or "").strip()]
+            if raw_tpls:
+                n = len(raw_tpls)
+                ordered = sorted(
+                    enumerate(raw_tpls),
+                    key=lambda pair: (
+                        int(usage.get(str(pair[1].get("id") or ""), 0)),
+                        (pair[0] - rotate_offset) % n,
+                    ),
+                )
+                card["预制评论母句池"] = [
+                    {
+                        "id": str(t.get("id") or ""),
+                        "适用场景": str(t.get("scene") or ""),
+                        "母句": str(t.get("text") or ""),
+                    }
+                    for _, t in ordered
+                ]
+        cards.append(card)
+    return cards
 
 
 def _screen_and_rank_search_cards(
@@ -836,6 +863,7 @@ def generate_post_replies(
         )
 
     # 阶段 2：单帖精写（仅初筛通过的帖子进入）
+    template_usage: Dict[str, int] = store.get_recent_template_usage(source=plat, limit_posts=100) if deep_queue else {}
     if deep_queue:
         logger.info(f"[生成任务-分支A] 阶段2 单帖精写开始 | 共 {len(deep_queue)} 篇进入精写")
     for deep_idx, ctx in enumerate(deep_queue, start=1):
@@ -852,6 +880,16 @@ def generate_post_replies(
                 context_lines.append(f"- [{c.get('author_name') or '网友'}] {c.get('content') or ''}")
         existing_ctx = "\n".join(context_lines) if context_lines else "暂无其他参考评论"
 
+        deep_items_catalog_json = json.dumps(
+            _build_item_cards_view(
+                enabled_items,
+                include_templates=True,
+                template_usage=template_usage,
+                rotate_offset=deep_idx - 1,
+            ),
+            ensure_ascii=False,
+            indent=2,
+        )
         prompt, prompt_meta = render_prompt_template(
             DEEP_REPLY_PROMPT_REL,
             {
@@ -861,7 +899,7 @@ def generate_post_replies(
                 "CAN_COMMENT_POST": "是" if ctx["can_comment_post"] else f"否（{ctx['post_deny_reason']}）",
                 "EXISTING_COMMENTS_CONTEXT": existing_ctx,
                 "TARGETS_TO_JUDGE_JSON": json.dumps(ctx["targets_to_judge"], ensure_ascii=False, indent=2),
-                "ITEMS_CATALOG_JSON": items_catalog_json,
+                "ITEMS_CATALOG_JSON": deep_items_catalog_json,
             },
         )
         logger.info(
@@ -892,6 +930,7 @@ def generate_post_replies(
             tcid = str(raw_rep.get("target_comment_id") or "").strip() if ttype == "comment" else ""
             text = str(raw_rep.get("text") or "").strip()
             picked_id = str(raw_rep.get("item_id") or "").strip()
+            template_id = str(raw_rep.get("template_id") or "").strip()
             reason = str(raw_rep.get("reason") or "").strip()
             if not text:
                 continue
@@ -916,6 +955,7 @@ def generate_post_replies(
 
             act = make_action(
                 item_id=picked_id,
+                template_id=template_id,
                 target_type=ttype,
                 target_comment_id=tcid,
                 target_comment_author=target_author,
@@ -929,6 +969,8 @@ def generate_post_replies(
             )
             generated_actions.append(act)
             handled_targets.add(tkey)
+            if template_id:
+                template_usage[template_id] = int(template_usage.get(template_id, 0)) + 1
             decision_logs.append(
                 {
                     "at": now,
@@ -936,6 +978,7 @@ def generate_post_replies(
                     "target_type": ttype,
                     "target_comment_id": tcid,
                     "passed": True,
+                    "template_id": template_id,
                     "reason": reason,
                 }
             )

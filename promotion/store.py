@@ -68,6 +68,39 @@ def parse_resume_after_ts(val: Any) -> int:
     return 0
 
 
+def clean_comment_templates(raw: Any) -> List[Dict[str, str]]:
+    """规范化商品预制评论母句列表，支持字典或纯字符串并自动补全唯一 id。"""
+    out: List[Dict[str, str]] = []
+    seen_ids: set[str] = set()
+    seen_texts: set[Tuple[str, str]] = set()
+    if not isinstance(raw, (list, tuple)):
+        return out
+    for idx, entry in enumerate(raw, start=1):
+        if isinstance(entry, str):
+            text = entry.strip()
+            scene = ""
+            tid = ""
+        elif isinstance(entry, dict):
+            text = str(entry.get("text") or "").strip()
+            scene = str(entry.get("scene") or "").strip()
+            tid = str(entry.get("id") or entry.get("template_id") or "").strip()
+        else:
+            continue
+        if not text:
+            continue
+        dedup_key = (scene, text)
+        if dedup_key in seen_texts:
+            continue
+        seen_texts.add(dedup_key)
+        if not tid:
+            tid = f"tpl_{len(out) + 1}"
+        if tid in seen_ids:
+            tid = f"{tid}_{idx}"
+        seen_ids.add(tid)
+        out.append({"id": tid, "scene": scene, "text": text})
+    return out
+
+
 def normalize_item(data: Dict[str, Any]) -> Dict[str, Any]:
     raw_price = data.get("price")
     price_val: Optional[float] = None
@@ -81,6 +114,7 @@ def normalize_item(data: Dict[str, Any]) -> Dict[str, Any]:
         "summary": str(data.get("summary") or "").strip(),
         "detail": str(data.get("detail") or "").strip(),
         "keywords": clean_str_list(data.get("keywords")),
+        "comment_templates": clean_comment_templates(data.get("comment_templates")),
         "images": clean_str_list(data.get("images")),
         "enabled": bool(data.get("enabled", True)),
         "created_at": int(data.get("created_at") or 0),
@@ -92,6 +126,7 @@ def make_action(
     *,
     action_id: str = "",
     item_id: str = "",
+    template_id: str = "",
     target_type: str = "post",
     target_comment_id: str = "",
     target_comment_author: str = "",
@@ -121,6 +156,7 @@ def make_action(
     return {
         "action_id": str(action_id or "").strip() or f"act_{uuid.uuid4().hex[:12]}",
         "item_id": str(item_id or "").strip(),
+        "template_id": str(template_id or "").strip(),
         "target_type": ttype,
         "target_comment_id": str(target_comment_id or "").strip(),
         "target_comment_author": str(target_comment_author or "").strip(),
@@ -773,6 +809,27 @@ class PromoStore:
 
         self.posts.update_one({"post_key": pk}, update_ops)
         return self.get_promo_post(pk) or existing
+
+    def get_recent_template_usage(self, *, source: str = "", limit_posts: int = 100) -> Dict[str, int]:
+        """统计近期生成/发送过的预制母句使用次数，便于轮换避免重复。"""
+        query: Dict[str, Any] = {}
+        src = str(source or "").strip().lower()
+        if src:
+            query["source"] = src
+        counts: Dict[str, int] = {}
+        cursor = (
+            self.posts.find(query, {"_id": 0, "actions.template_id": 1, "actions.status": 1})
+            .sort([("updated_at", DESCENDING)])
+            .limit(max(1, int(limit_posts)))
+        )
+        for doc in cursor:
+            for act in doc.get("actions") or []:
+                if not isinstance(act, dict) or act.get("status") == "failed":
+                    continue
+                tid = str(act.get("template_id") or "").strip()
+                if tid:
+                    counts[tid] = counts.get(tid, 0) + 1
+        return counts
 
     # ------------------------------------------------------------------
     # 3. 发送队列：按先专用后通用原子领取，领即不可逆锁定，绝不退回重发
