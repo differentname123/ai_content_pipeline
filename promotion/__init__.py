@@ -1,41 +1,44 @@
 # -*- coding: utf-8 -*-
 """
-`promotion` — 极简并行 2 表独立推广工作台
-===========================================
+`promotion` — 对等账号常驻串行独立推广工作台
+=============================================
 1. `promo_items` : 待推广商品/服务选品库（`keywords` 由上游直接提供）
-2. `promo_posts` : 一帖一行推广总台账（两阶段全留因决策日志 + 2 类评论动作 + 客观楼中楼全集）
+2. `promo_posts` : 一帖一行推广总台账（卡面筛选、决策留因、动作状态与一次性抽检）
 """
 
-from promotion.config import CONSECUTIVE_FOLDED_LIMIT, OBSERVER_USER_DATA_DIR, PLATFORM, POSTER_ACCOUNTS
-from promotion.runner import format_status_report, run_once, run_parallel_workers
-from promotion.store import DEFAULT_IMAGE_STORE_DIR, PromoStore, make_action, normalize_item
-from promotion.workers import (
-    collect_posts,
-    dispatch_replies,
-    generate_followup_replies,
-    generate_post_replies,
-    generate_replies,
-    patrol_comments,
-    resolve_xhs_note_url,
+from promotion.brain import (
+    build_item_cards_view,
+    decide_followup_reply,
+    decide_note_comment,
+    pick_cards_to_open,
 )
+from promotion.config import ACCOUNTS, CONSECUTIVE_FOLDED_LIMIT, PLATFORM
+from promotion.flows import (
+    resolve_xhs_note_url,
+    run_browse_comment_flow,
+    run_followup_flow,
+    run_verify_others_flow,
+)
+from promotion.runner import format_status_report, run_once, run_serial_daemon
+from promotion.store import DEFAULT_IMAGE_STORE_DIR, PromoStore, make_action, normalize_item
 
 __all__ = [
+    "ACCOUNTS",
     "CONSECUTIVE_FOLDED_LIMIT",
     "DEFAULT_IMAGE_STORE_DIR",
-    "OBSERVER_USER_DATA_DIR",
     "PLATFORM",
-    "POSTER_ACCOUNTS",
     "PromoStore",
-    "collect_posts",
-    "dispatch_replies",
+    "build_item_cards_view",
+    "decide_followup_reply",
+    "decide_note_comment",
     "format_status_report",
-    "generate_followup_replies",
-    "generate_post_replies",
-    "generate_replies",
     "make_action",
     "normalize_item",
-    "patrol_comments",
+    "pick_cards_to_open",
     "resolve_xhs_note_url",
+    "run_browse_comment_flow",
+    "run_followup_flow",
     "run_once",
-    "run_parallel_workers",
+    "run_serial_daemon",
+    "run_verify_others_flow",
 ]

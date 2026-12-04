@@ -2,21 +2,16 @@
 """
 独立推广工作台配置 (`promotion/config.py`)
 =========================================
-全部运行参数、默认阈值与账号配置均在此显式声明，无任何隐藏限制。
+全部账号完全对等（无角色区分），各自按 3 个独立微流程串行调度。
 """
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
-from common.common_utils import DEFAULT_SESSION_ROOT, resolve_session_dir
+from common.common_utils import DEFAULT_SESSION_ROOT
 
 PLATFORM = "xiaohongshu"
 
-# 观察号目录（用于搜帖与巡逻，与发评账号物理隔离，严禁自查）
-OBSERVER_USER_DATA_DIR = resolve_session_dir("xhs_pull_browser_session_dir", "xhs_pull")
-
-# 发评账号配置：
-# - resume_after 可选人工解冻时间（格式 "YYYY-MM-DD HH:MM:SS"，北京时间），留空表示统计全部历史记录；
-#   填写后仅从该时间点之后重新统计连续折叠次数，不篡改历史台账。
-POSTER_ACCOUNTS: List[Dict[str, Any]] = [
+# 对等账号池（无角色开关；每个启用账号各自自动运行「搜看评 / 通知追问 / 抽检他号」3 个独立任务）
+ACCOUNTS: List[Dict[str, Any]] = [
     {
         "account_id": "xhs_post_1",
         "platform": "xiaohongshu",
@@ -24,43 +19,45 @@ POSTER_ACCOUNTS: List[Dict[str, Any]] = [
         "enabled": True,
         "resume_after": "",
     },
-    # 第二个发送号示例（扫码登录后取消注释即可加入发评池）：
-    # {
-    #     "account_id": "xhs_post_2",
-    #     "platform": "xiaohongshu",
-    #     "user_data_dir": str(DEFAULT_SESSION_ROOT / "xhs_post_2"),
-    #     "enabled": True,
-    #     "resume_after": "",
-    # },
+    {
+        "account_id": "xhs_pull",
+        "platform": "xiaohongshu",
+        "user_data_dir": str(DEFAULT_SESSION_ROOT / "xhs_pull"),
+        "enabled": True,
+        "resume_after": "",
+    },
 ]
 
-# 观察号发现同一账号最近已裁决评论连续 N 条被折叠不可见，自动暂停跳过该账号
-CONSECUTIVE_FOLDED_LIMIT = 2
+# 浏览器运行载体：
+# - False（推荐）：常驻单实例真桌面 Chrome（放在 Windows 虚拟桌面 2，永不弹窗抢桌面 1 焦点）
+# - True         ：常驻洁净无头模式
+HEADLESS = False
+AUTO_RESTART_BROWSER = True
+MAX_CONSECUTIVE_BROWSER_CRASHES = 3
 
-# 1. 搜帖配置（单浏览器会话先扫全部卡片入库 → AI 卡面预筛排序 → 仅点开前 N 篇详情；COLLECT_DETAIL_LIMIT=0 表示全部非淘汰均点开）
+# 3 个独立微流程的轮次随机间隔（秒）与跨号切换呼吸间距（秒）
+BROWSE_COMMENT_INTERVAL_RANGE: Tuple[int, int] = (35 * 60, 65 * 60)
+FOLLOWUP_INTERVAL_RANGE: Tuple[int, int] = (70 * 60, 110 * 60)
+VERIFY_INTERVAL_RANGE: Tuple[int, int] = (90 * 60, 150 * 60)
+CROSS_ACCOUNT_GAP_RANGE: Tuple[int, int] = (120, 300)
+
+# 搜索、看详情与抽检参数
 SEARCH_SORT = "latest"
-COLLECT_CARDS_PER_KEYWORD = 20
-COLLECT_DETAIL_LIMIT = 5
-COLLECT_TARGET_COMMENTS = 100
-COLLECT_DOWNLOAD_MEDIA = False
-COLLECT_HEADLESS = True
-COLLECT_INTERVAL_SEC = 3600
-
-# 2. 观察号巡逻配置（全量巡逻近 N 小时内发出及尚未首查的已发评论，按时间排序，不截断条数）
-PATROL_WINDOW_HOURS = 24
-PATROL_TARGET_COMMENTS = 100
-PATROL_HEADLESS = True
-PATROL_INTERVAL_SEC = 3600
-
-# 3. 离线 AI 生成配置（全量处理待处理帖子，不设单轮上限；每批 20 篇初筛）
-BATCH_SCREEN_SIZE = 20
+SEARCH_CARDS_LIMIT = 20
+OPEN_NOTES_PER_ROUND = 4
+READ_COMMENTS_LIMIT = 25
 INCREMENTAL_COMMENT_MIN_DELTA = 5
+
+# 抽检他号参数（每条评论一生最多抽检 1 次）
+VERIFY_COMMENTS_LIMIT = 60
+VERIFY_MIN_AGE_SEC = 1800
+VERIFY_MAX_PER_ROUND = 3
+
+# 单号安全配额与统一持久化风控熔断时长
+DAILY_COMMENT_LIMIT_PER_ACCOUNT = 10
+CONSECUTIVE_FOLDED_LIMIT = 2
+RISK_COOLDOWN_SEC = 24 * 3600
+
+# 离线 LLM 模型组
 SCREEN_MODEL_GROUP = "low"
 REPLY_MODEL_GROUP = "medium"
-GENERATE_INTERVAL_SEC = 1800
-
-# 4. 发评配置（单轮限发 + 单号 24h 上限防刷屏；0 表示不限；领取即不可逆锁定，绝不退回重发）
-DISPATCH_LIMIT = 1
-DISPATCH_DAILY_LIMIT_PER_ACCOUNT = 10
-DISPATCH_HEADLESS = True
-DISPATCH_INTERVAL_SEC = 1800

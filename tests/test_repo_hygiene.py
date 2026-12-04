@@ -29,7 +29,6 @@ EXPECTED_ACTIVE_PROMPTS = {
     "prompt/pipeline_v2/step4_creation_zh_viral.md",
     "prompt/pipeline_v2/step4_material_curation.md",
     "prompt/pipeline_v2/step5_cold_reader_review.md",
-    "prompt/promotion/batch_screen.md",
     "prompt/promotion/card_screen.md",
     "prompt/promotion/reply_followup.md",
     "prompt/promotion/reply_post_and_comments.md",

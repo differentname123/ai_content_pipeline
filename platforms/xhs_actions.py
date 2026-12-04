@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 import random
 import re
+import sys
 import time
 from typing import Any, Callable, Dict, Generator, List, Optional, Sequence, Tuple, Union
 from urllib.parse import parse_qs, quote, urlencode, urlparse
@@ -242,6 +243,103 @@ def human_type(page: Any, locator: Any, text: str) -> None:
         page.keyboard.type(ch, delay=random.randint(35, 110))
         if ch in ("，", "。", "！", "？", ",", ".", "\n"):
             time.sleep(random.uniform(0.08, 0.22))
+
+
+def human_type_text(page: Any, text: str) -> None:
+    """向当前已聚焦元素逐字自然输入文本（无额外点击）。"""
+    for ch in str(text or ""):
+        page.keyboard.type(ch, delay=random.randint(45, 120))
+        if ch in ("，", "。", "！", "？", ",", ".", "\n"):
+            time.sleep(random.uniform(0.12, 0.28))
+
+
+def human_click_locator(page: Any, locator: Any, timeout_ms: int = 5000) -> None:
+    """模拟真实桌面鼠标移动并点击元素内部随机坐标（无 JS 假点击）。"""
+    if hasattr(locator, "wait_for"):
+        locator.wait_for(state="visible", timeout=timeout_ms)
+    try:
+        if hasattr(locator, "scroll_into_view_if_needed"):
+            locator.scroll_into_view_if_needed(timeout=min(timeout_ms, 3000))
+    except Exception:
+        pass
+    human_pause(0.08, 0.2)
+    box = None
+    try:
+        if hasattr(locator, "bounding_box"):
+            box = locator.bounding_box()
+    except Exception:
+        box = None
+    mouse = getattr(page, "mouse", None)
+    if (
+        isinstance(box, dict)
+        and mouse is not None
+        and float(box.get("width", 0) or 0) > 2
+        and float(box.get("height", 0) or 0) > 2
+    ):
+        tx = float(box["x"]) + float(box["width"]) * random.uniform(0.25, 0.75)
+        ty = float(box["y"]) + float(box["height"]) * random.uniform(0.25, 0.75)
+        mouse.move(tx, ty, steps=random.randint(6, 14))
+        time.sleep(random.uniform(0.06, 0.15))
+        mouse.down()
+        time.sleep(random.uniform(0.04, 0.11))
+        mouse.up()
+        return
+    try:
+        locator.click(timeout=timeout_ms)
+    except TypeError:
+        locator.click()
+
+
+def human_wheel_in_box(
+    page: Any,
+    box: Optional[Dict[str, Any]],
+    *,
+    rounds: int = 1,
+    dy_range: Tuple[int, int] = (320, 520),
+    pause_range: Tuple[float, float] = (0.5, 1.1),
+) -> bool:
+    """将鼠标移入目标容器区域后执行分段滚轮滚动，触发原生滚动与分页加载。"""
+    mouse = getattr(page, "mouse", None)
+    if mouse is None:
+        return False
+    if (
+        isinstance(box, dict)
+        and float(box.get("width", 0) or 0) > 10
+        and float(box.get("height", 0) or 0) > 10
+    ):
+        tx = float(box["x"]) + float(box["width"]) * random.uniform(0.3, 0.7)
+        ty = float(box["y"]) + float(box["height"]) * random.uniform(0.3, 0.7)
+        mouse.move(tx, ty, steps=random.randint(5, 10))
+        time.sleep(random.uniform(0.08, 0.2))
+    lo, hi = int(dy_range[0]), int(dy_range[1])
+    if lo > hi:
+        lo, hi = hi, lo
+    for _ in range(max(1, int(rounds))):
+        mouse.wheel(0, random.randint(lo, hi))
+        human_pause(*pause_range)
+    return True
+
+
+def _build_session_launch_args(headless: bool, no_proxy: bool = True) -> List[str]:
+    args = [
+        "--disable-blink-features=AutomationControlled",
+        "--disable-restore-session-state",
+        "--no-default-browser-check",
+        "--mute-audio",
+    ]
+    if no_proxy:
+        args.append("--no-proxy-server")
+    if headless:
+        args.append("--headless=new")
+    else:
+        args.append("--window-size=1440,900")
+    return args
+
+
+def _session_ignore_default_args() -> List[str]:
+    if os.name == "nt" or sys.platform == "darwin":
+        return ["--enable-automation", "--no-sandbox", "--disable-infobars"]
+    return ["--enable-automation"]
 
 
 # ==============================================================================
@@ -651,6 +749,42 @@ def parse_xhs_comments(payload: Dict[str, Any], note_id: str = "") -> List[Dict[
     return comments
 
 
+def parse_xhs_mentions(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """解析 `/api/sns/web/v1/you/mentions` 通知消息列表为结构化字典列表。"""
+    data = payload.get("data") if isinstance(payload, dict) else None
+    raw_list = (data or {}).get("message_list") if isinstance(data, dict) else None
+    if not isinstance(raw_list, list):
+        return []
+
+    out: List[Dict[str, Any]] = []
+    for idx, msg in enumerate(raw_list):
+        if not isinstance(msg, dict):
+            continue
+        item_info = msg.get("item_info") if isinstance(msg.get("item_info"), dict) else {}
+        user_info = msg.get("user_info") if isinstance(msg.get("user_info"), dict) else {}
+        cmt_info = msg.get("comment_info") if isinstance(msg.get("comment_info"), dict) else {}
+        target_cmt = cmt_info.get("target_comment") if isinstance(cmt_info.get("target_comment"), dict) else {}
+        out.append(
+            {
+                "row_index": idx,
+                "notification_id": str(msg.get("id") or "").strip(),
+                "type": str(msg.get("type") or "").strip(),
+                "time": safe_int(msg.get("time"), 0),
+                "title": str(msg.get("title") or "").strip(),
+                "note_id": str(item_info.get("id") or "").strip(),
+                "note_title": str(item_info.get("content") or "").strip(),
+                "xsec_token": str(item_info.get("xsec_token") or "").strip(),
+                "from_user_id": str(user_info.get("userid") or user_info.get("user_id") or "").strip(),
+                "from_nickname": str(user_info.get("nickname") or "").strip(),
+                "comment_id": str(cmt_info.get("id") or "").strip(),
+                "comment_content": str(cmt_info.get("content") or "").strip(),
+                "target_comment_id": str(target_cmt.get("id") or "").strip(),
+                "target_comment_content": str(target_cmt.get("content") or "").strip(),
+            }
+        )
+    return out
+
+
 def _merge_xhs_comments(existing: List[Dict[str, Any]], incoming: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     by_id: Dict[str, Dict[str, Any]] = {c["reply_id"]: c for c in existing if c.get("reply_id")}
     ordered = list(existing)
@@ -834,6 +968,7 @@ class XhsClient:
             "top_comment_payloads": [],
             "post_comment_payloads": [],
             "post_comment_events": [],
+            "mentions_payloads": [],
             "api_events": [],
         }
 
@@ -904,6 +1039,8 @@ class XhsClient:
                 tracker["comment_payloads"].append(body)
             elif "/comment/post" in endpoint:
                 tracker["post_comment_payloads"].append(body)
+            elif "/you/mentions" in endpoint:
+                tracker["mentions_payloads"].append(body)
 
         page.on("response", _on_response)
         tracker["_cb"] = _on_response
@@ -2715,104 +2852,180 @@ class XhsClient:
                 before_posts = len(tracker["post_comment_payloads"])
                 before_events = len(tracker.get("post_comment_events") or [])
                 submit_btn.click()
-
-                deadline = time.monotonic() + 12.0
-                while (
-                    time.monotonic() < deadline
-                    and len(tracker["post_comment_payloads"]) == before_posts
-                    and len(tracker.get("post_comment_events") or []) == before_events
-                ):
-                    err_code, reason = self._check_risk_or_offline(page, tracker)
-                    if err_code:
-                        toast = self._collect_page_toasts(page)
-                        return {"ok": False, "platform": self.platform_code, "url": target_url, "post_id": note_id, "text": clean_text, "reply_to_comment_id": reply_to_comment_id, "error_code": err_code, "message": f"{reason} | Toast: {toast}" if toast else reason, "is_offline": (err_code == "ACCOUNT_OFFLINE"), "is_risk_blocked": (err_code == "RISK_CONTROL_BLOCKED")}
-                    page.wait_for_timeout(250)
-
-                post_events = tracker.get("post_comment_events") or []
-                latest_ev = post_events[-1] if len(post_events) > before_events else None
-                if latest_ev is not None:
-                    ev_status = safe_int(latest_ev.get("status"), 200)
-                    ev_verify = str(latest_ev.get("verify_type") or "").strip()
-                    if ev_status in (461, 471) or ev_verify:
-                        toast = self._collect_page_toasts(page)
-                        vtag = f" (VerifyType={ev_verify})" if ev_verify else ""
-                        return {
-                            "ok": False,
-                            "platform": self.platform_code,
-                            "url": target_url,
-                            "post_id": note_id,
-                            "text": clean_text,
-                            "reply_to_comment_id": reply_to_comment_id,
-                            "error_code": "RISK_CONTROL_BLOCKED",
-                            "message": f"发评接口返回 HTTP {ev_status} 风控拦截{vtag}{f' | Toast: {toast}' if toast else ''}",
-                            "is_risk_blocked": True,
-                        }
-
-                err_code, reason = self._check_risk_or_offline(page, tracker)
-                if err_code:
-                    toast = self._collect_page_toasts(page)
-                    return {"ok": False, "platform": self.platform_code, "url": target_url, "post_id": note_id, "text": clean_text, "reply_to_comment_id": reply_to_comment_id, "error_code": err_code, "message": f"{reason} | Toast: {toast}" if toast else reason, "is_offline": (err_code == "ACCOUNT_OFFLINE"), "is_risk_blocked": (err_code == "RISK_CONTROL_BLOCKED")}
-
-                if len(tracker["post_comment_payloads"]) == before_posts:
-                    toast = self._collect_page_toasts(page)
-                    return {"ok": False, "platform": self.platform_code, "url": target_url, "post_id": note_id, "text": clean_text, "reply_to_comment_id": reply_to_comment_id, "error_code": "COMMENT_RESPONSE_TIMEOUT", "message": f"已点击发送，但 12s 内未捕获到 /comment/post 响应{f' | Toast: {toast}' if toast else ''}"}
-
-                resp_body = tracker["post_comment_payloads"][-1]
-                code = resp_body.get("code")
-                success = resp_body.get("success")
-                if success is False or code not in (0, None):
-                    msg = str(resp_body.get("msg") or "发送评论失败")
-                    toast = self._collect_page_toasts(page)
-                    full_msg = f"服务端拒绝评论 (code={code}): {msg}{f' | Toast: {toast}' if toast else ''}"
-                    is_risk = code in _RISK_API_CODES or any(w in full_msg for w in ("验证", "禁言", "违规", "异常"))
-                    return {"ok": False, "platform": self.platform_code, "url": target_url, "post_id": note_id, "text": clean_text, "reply_to_comment_id": reply_to_comment_id, "error_code": "RISK_CONTROL_BLOCKED" if is_risk else f"API_ERROR_{code}", "message": full_msg, "is_risk_blocked": is_risk}
-
-                page.wait_for_timeout(600)
-                err_code, reason = self._check_risk_or_offline(page, tracker)
-                if err_code:
-                    toast = self._collect_page_toasts(page)
-                    return {"ok": False, "platform": self.platform_code, "url": target_url, "post_id": note_id, "text": clean_text, "reply_to_comment_id": reply_to_comment_id, "error_code": err_code, "message": f"{reason} | Toast: {toast}" if toast else reason, "is_offline": (err_code == "ACCOUNT_OFFLINE"), "is_risk_blocked": (err_code == "RISK_CONTROL_BLOCKED")}
-
-                data_obj = resp_body.get("data") if isinstance(resp_body.get("data"), dict) else {}
-                comment_obj = data_obj.get("comment") if isinstance(data_obj.get("comment"), dict) else {}
-                new_comment_id = str(
-                    comment_obj.get("id")
-                    or comment_obj.get("comment_id")
-                    or data_obj.get("comment_id")
-                    or data_obj.get("id")
-                    or ""
-                ).strip()
-                if not new_comment_id:
-                    toast = self._collect_page_toasts(page)
-                    data_keys = sorted(data_obj.keys())
-                    return {
-                        "ok": False,
-                        "platform": self.platform_code,
-                        "url": target_url,
-                        "post_id": note_id,
-                        "text": clean_text,
-                        "reply_to_comment_id": reply_to_comment_id,
-                        "error_code": "COMMENT_ID_MISSING",
-                        "message": f"发评接口未返回有效评论 ID (data_keys={data_keys})，按安全准则拒绝判定成功{f' | Toast: {toast}' if toast else ''}",
-                        "is_risk_blocked": False,
-                    }
-
-                return {
-                    "ok": True,
-                    "platform": self.platform_code,
-                    "url": target_url,
-                    "post_id": note_id,
-                    "comment_id": new_comment_id,
-                    "text": clean_text,
-                    "reply_to_comment_id": reply_to_comment_id,
-                    "sent_with_images": sent_with_images,
-                    "dry_run": False,
-                    "message": "评论已发送并收到服务端确认，等待观测者公开可见性验存",
-                }
+                return self._await_and_validate_comment_post(
+                    page,
+                    tracker,
+                    before_posts=before_posts,
+                    before_events=before_events,
+                    target_url=target_url,
+                    note_id=note_id,
+                    clean_text=clean_text,
+                    reply_to_comment_id=reply_to_comment_id,
+                    sent_with_images=sent_with_images,
+                )
         except XhsLockTimeoutError as exc:
             return {"ok": False, "platform": self.platform_code, "url": target_url, "post_id": note_id, "error_code": "LOCK_TIMEOUT", "message": str(exc)}
         except Exception as exc:
             return {"ok": False, "platform": self.platform_code, "url": target_url, "post_id": note_id, "error_code": "BROWSER_ERROR", "message": str(exc)}
+
+    def _await_and_validate_comment_post(
+        self,
+        page: Any,
+        tracker: Dict[str, Any],
+        *,
+        before_posts: int,
+        before_events: int,
+        target_url: str,
+        note_id: str,
+        clean_text: str,
+        reply_to_comment_id: str = "",
+        sent_with_images: bool = False,
+    ) -> Dict[str, Any]:
+        deadline = time.monotonic() + 12.0
+        while (
+            time.monotonic() < deadline
+            and len(tracker["post_comment_payloads"]) == before_posts
+            and len(tracker.get("post_comment_events") or []) == before_events
+        ):
+            err_code, reason = self._check_risk_or_offline(page, tracker)
+            if err_code:
+                toast = self._collect_page_toasts(page)
+                return {
+                    "ok": False,
+                    "platform": self.platform_code,
+                    "url": target_url,
+                    "post_id": note_id,
+                    "text": clean_text,
+                    "reply_to_comment_id": reply_to_comment_id,
+                    "error_code": err_code,
+                    "message": f"{reason} | Toast: {toast}" if toast else reason,
+                    "is_offline": (err_code == "ACCOUNT_OFFLINE"),
+                    "is_risk_blocked": (err_code == "RISK_CONTROL_BLOCKED"),
+                }
+            page.wait_for_timeout(250)
+
+        post_events = tracker.get("post_comment_events") or []
+        latest_ev = post_events[-1] if len(post_events) > before_events else None
+        if latest_ev is not None:
+            ev_status = safe_int(latest_ev.get("status"), 200)
+            ev_verify = str(latest_ev.get("verify_type") or "").strip()
+            if ev_status in (461, 471) or ev_verify:
+                toast = self._collect_page_toasts(page)
+                vtag = f" (VerifyType={ev_verify})" if ev_verify else ""
+                return {
+                    "ok": False,
+                    "platform": self.platform_code,
+                    "url": target_url,
+                    "post_id": note_id,
+                    "text": clean_text,
+                    "reply_to_comment_id": reply_to_comment_id,
+                    "error_code": "RISK_CONTROL_BLOCKED",
+                    "message": f"发评接口返回 HTTP {ev_status} 风控拦截{vtag}{f' | Toast: {toast}' if toast else ''}",
+                    "is_risk_blocked": True,
+                }
+
+        err_code, reason = self._check_risk_or_offline(page, tracker)
+        if err_code:
+            toast = self._collect_page_toasts(page)
+            return {
+                "ok": False,
+                "platform": self.platform_code,
+                "url": target_url,
+                "post_id": note_id,
+                "text": clean_text,
+                "reply_to_comment_id": reply_to_comment_id,
+                "error_code": err_code,
+                "message": f"{reason} | Toast: {toast}" if toast else reason,
+                "is_offline": (err_code == "ACCOUNT_OFFLINE"),
+                "is_risk_blocked": (err_code == "RISK_CONTROL_BLOCKED"),
+            }
+
+        if len(tracker["post_comment_payloads"]) == before_posts:
+            toast = self._collect_page_toasts(page)
+            return {
+                "ok": False,
+                "platform": self.platform_code,
+                "url": target_url,
+                "post_id": note_id,
+                "text": clean_text,
+                "reply_to_comment_id": reply_to_comment_id,
+                "error_code": "COMMENT_RESPONSE_TIMEOUT",
+                "message": f"已点击发送，但 12s 内未捕获到 /comment/post 响应{f' | Toast: {toast}' if toast else ''}",
+            }
+
+        resp_body = tracker["post_comment_payloads"][-1]
+        code = resp_body.get("code")
+        success = resp_body.get("success")
+        if success is False or code not in (0, None):
+            msg = str(resp_body.get("msg") or "发送评论失败")
+            toast = self._collect_page_toasts(page)
+            full_msg = f"服务端拒绝评论 (code={code}): {msg}{f' | Toast: {toast}' if toast else ''}"
+            is_risk = code in _RISK_API_CODES or any(w in full_msg for w in ("验证", "禁言", "违规", "异常"))
+            return {
+                "ok": False,
+                "platform": self.platform_code,
+                "url": target_url,
+                "post_id": note_id,
+                "text": clean_text,
+                "reply_to_comment_id": reply_to_comment_id,
+                "error_code": "RISK_CONTROL_BLOCKED" if is_risk else f"API_ERROR_{code}",
+                "message": full_msg,
+                "is_risk_blocked": is_risk,
+            }
+
+        page.wait_for_timeout(600)
+        err_code, reason = self._check_risk_or_offline(page, tracker)
+        if err_code:
+            toast = self._collect_page_toasts(page)
+            return {
+                "ok": False,
+                "platform": self.platform_code,
+                "url": target_url,
+                "post_id": note_id,
+                "text": clean_text,
+                "reply_to_comment_id": reply_to_comment_id,
+                "error_code": err_code,
+                "message": f"{reason} | Toast: {toast}" if toast else reason,
+                "is_offline": (err_code == "ACCOUNT_OFFLINE"),
+                "is_risk_blocked": (err_code == "RISK_CONTROL_BLOCKED"),
+            }
+
+        data_obj = resp_body.get("data") if isinstance(resp_body.get("data"), dict) else {}
+        comment_obj = data_obj.get("comment") if isinstance(data_obj.get("comment"), dict) else {}
+        new_comment_id = str(
+            comment_obj.get("id")
+            or comment_obj.get("comment_id")
+            or data_obj.get("comment_id")
+            or data_obj.get("id")
+            or ""
+        ).strip()
+        if not new_comment_id:
+            toast = self._collect_page_toasts(page)
+            data_keys = sorted(data_obj.keys())
+            return {
+                "ok": False,
+                "platform": self.platform_code,
+                "url": target_url,
+                "post_id": note_id,
+                "text": clean_text,
+                "reply_to_comment_id": reply_to_comment_id,
+                "error_code": "COMMENT_ID_MISSING",
+                "message": f"发评接口未返回有效评论 ID (data_keys={data_keys})，按安全准则拒绝判定成功{f' | Toast: {toast}' if toast else ''}",
+                "is_risk_blocked": False,
+            }
+
+        return {
+            "ok": True,
+            "platform": self.platform_code,
+            "url": target_url,
+            "post_id": note_id,
+            "comment_id": new_comment_id,
+            "text": clean_text,
+            "reply_to_comment_id": reply_to_comment_id,
+            "sent_with_images": sent_with_images,
+            "dry_run": False,
+            "message": "评论已发送并收到服务端确认，等待他号公开可见性抽检",
+        }
 
     def verify_comment_visible(
         self,
@@ -2935,6 +3148,1130 @@ class XhsClient:
                     "note_detail": note_detail,
                     "message": f"已扫完 {len(comments)} 条公开评论，未找到目标评论（可能已被系统折叠或删除）",
                 }
+        except XhsLockTimeoutError as exc:
+            return {"ok": False, "platform": self.platform_code, "url": target_url, "verdict": "inconclusive", "error_code": "LOCK_TIMEOUT", "message": str(exc)}
+        except Exception as exc:
+            return {"ok": False, "platform": self.platform_code, "url": target_url, "verdict": "inconclusive", "error_code": "BROWSER_ERROR", "message": str(exc)}
+
+
+# ==============================================================================
+# 四、常驻单实例浏览器会话与 6 大解耦原子动作（XhsBrowserSession）
+# ==============================================================================
+
+XHS_NOTIFICATION_URL = "https://www.xiaohongshu.com/notification"
+
+
+class XhsBrowserSession:
+    """
+    小红书 Web 端常驻单实例持久化浏览器会话与 6 大独立原子动作：
+    - 启动一次长期复用，零冷启销毁，绝不调用 `bring_to_front()` 抢焦点；
+    - 全程使用真实点击、真实鼠标滚轮与正常键盘输入，不含 JS 假事件或 DOM 污染；
+    - 完全不碰 MongoDB、LLM 或推广业务规则。
+    """
+
+    platform_code = PLATFORM_XIAOHONGSHU
+
+    def __init__(
+        self,
+        user_data_dir: Union[str, Path],
+        *,
+        headless: bool = False,
+        no_proxy: bool = True,
+        lock_timeout_sec: float = 90.0,
+        playwright: Optional[Any] = None,
+    ) -> None:
+        self.user_data_dir = normalize_xhs_user_data_dir(user_data_dir)
+        self.headless = bool(headless)
+        self.no_proxy = bool(no_proxy)
+        self.lock_timeout_sec = max(1.0, float(lock_timeout_sec))
+        self._external_pw = playwright
+        self._own_pw: Any = None
+        self._lock_cm: Any = None
+        self.context: Any = None
+        self.page: Any = None
+        self._xhs = XhsClient()
+
+    def __enter__(self) -> "XhsBrowserSession":
+        self.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        self.close()
+        return False
+
+    def is_alive(self) -> bool:
+        if self.context is None or self.page is None:
+            return False
+        try:
+            if self.page.is_closed():
+                return False
+            try:
+                self.page.get_by_role("button", name="重新加载").first.wait_for(state="visible", timeout=200)
+                return False
+            except Exception:
+                return True
+        except Exception:
+            return False
+
+    def start(self) -> "XhsBrowserSession":
+        if self.is_alive():
+            return self
+        self.close()
+        self.user_data_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            self._lock_cm = _user_data_dir_lock(str(self.user_data_dir), timeout=self.lock_timeout_sec)
+            self._lock_cm.__enter__()
+        except UserDataDirLockTimeoutError as exc:
+            self._lock_cm = None
+            raise XhsLockTimeoutError(str(exc)) from exc
+
+        try:
+            if self._external_pw is not None:
+                pw = self._external_pw
+            else:
+                self._own_pw = _require_sync_playwright()().start()
+                pw = self._own_pw
+
+            kwargs: Dict[str, Any] = {
+                "channel": "chrome",
+                "user_data_dir": str(self.user_data_dir),
+                "headless": self.headless,
+                "args": _build_session_launch_args(headless=self.headless, no_proxy=self.no_proxy),
+                "ignore_default_args": _session_ignore_default_args(),
+            }
+            if self.headless:
+                kwargs["viewport"] = dict(_DEFAULT_HEADLESS_VIEWPORT)
+            else:
+                kwargs["no_viewport"] = True
+
+            self.context = pw.chromium.launch_persistent_context(**kwargs)
+            self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
+            self._trim_extra_tabs()
+            return self
+        except BaseException:
+            self.close()
+            raise
+
+    def ensure_alive(self) -> Any:
+        if not self.is_alive():
+            self.start()
+        self._trim_extra_tabs()
+        return self.page
+
+    def close(self) -> None:
+        try:
+            if self.context is not None:
+                try:
+                    self.context.close()
+                except Exception:
+                    pass
+                self.context = None
+                self.page = None
+        finally:
+            if self._own_pw is not None:
+                try:
+                    self._own_pw.stop()
+                except Exception:
+                    pass
+                self._own_pw = None
+            if self._lock_cm is not None:
+                try:
+                    self._lock_cm.__exit__(None, None, None)
+                except Exception:
+                    pass
+                self._lock_cm = None
+
+    def _trim_extra_tabs(self) -> None:
+        if self.context is None or self.page is None:
+            return
+        try:
+            for p in list(self.context.pages):
+                if p != self.page:
+                    try:
+                        p.close()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    def _risk_result(self, err_code: str, reason: str, page: Any, extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        toast = self._xhs._collect_page_toasts(page)
+        out: Dict[str, Any] = {
+            "ok": False,
+            "platform": self.platform_code,
+            "error_code": err_code,
+            "message": f"{reason} | Toast: {toast}" if toast else reason,
+            "is_offline": (err_code == "ACCOUNT_OFFLINE"),
+            "is_risk_blocked": (err_code == "RISK_CONTROL_BLOCKED"),
+        }
+        if extra:
+            out.update(extra)
+        return out
+
+    # ------------------------------------------------------------------
+    # 原子动作 1：确保页面在线且无风控拦截
+    # ------------------------------------------------------------------
+    def ensure_online(self) -> Dict[str, Any]:
+        try:
+            page = self.ensure_alive()
+            tracker = self._xhs._attach_network_tracker(page)
+            try:
+                cur_url = str(getattr(page, "url", "") or "").lower()
+                if "xiaohongshu.com" not in cur_url or "rednote.com" in cur_url:
+                    self._xhs._goto_resilient(page, XHS_EXPLORE_URL, timeout=20000)
+
+                online, uid, nickname = self._xhs._wait_user_me_online(page, tracker, wait_sec=6.0)
+                err_code, reason = self._xhs._check_risk_or_offline(page, tracker)
+                if not online and not err_code and self._xhs._has_session_cookies(self.context):
+                    online = True
+                if err_code:
+                    return self._risk_result(err_code, reason, page)
+                if online:
+                    return {
+                        "ok": True,
+                        "platform": self.platform_code,
+                        "online": True,
+                        "user_id": uid,
+                        "nickname": nickname,
+                        "message": "常驻会话在线正常",
+                    }
+                return {
+                    "ok": False,
+                    "platform": self.platform_code,
+                    "online": False,
+                    "error_code": "ACCOUNT_OFFLINE",
+                    "is_offline": True,
+                    "is_risk_blocked": False,
+                    "message": "未检测到有效登录态，请先扫码登录",
+                }
+            finally:
+                self._xhs._detach_network_tracker(page, tracker)
+        except XhsLockTimeoutError as exc:
+            return {"ok": False, "platform": self.platform_code, "error_code": "LOCK_TIMEOUT", "message": str(exc)}
+        except Exception as exc:
+            return {"ok": False, "platform": self.platform_code, "error_code": "BROWSER_ERROR", "message": str(exc)}
+
+    # ------------------------------------------------------------------
+    # 原子动作 2：通过真实搜索框输入关键词搜索（避开蜜罐、无假事件）
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _find_real_search_box(page: Any) -> Any:
+        for sel in ("textarea#search-input-in-feeds", "textarea#search-input-ai", "input#search-input"):
+            loc = page.locator(sel).first
+            try:
+                if loc.count() == 0:
+                    continue
+                valid = loc.evaluate(
+                    """el => {
+                        if (!el) return false;
+                        if (el.hasAttribute('data-hp-kind') || el.hasAttribute('button-hp-installed') || el.getAttribute('aria-hidden') === 'true') return false;
+                        const cs = window.getComputedStyle(el);
+                        if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') < 0.5) return false;
+                        const r = el.getBoundingClientRect();
+                        return r.width > 50 && r.height > 10;
+                    }"""
+                )
+                if valid:
+                    return loc
+            except Exception:
+                continue
+        return None
+
+    def _apply_search_sort_once(self, page: Any, tracker: Dict[str, Any], sort: str) -> bool:
+        sort_map = {
+            "latest": "最新",
+            "time_descending": "最新",
+            "hot": "最多点赞",
+            "popularity_descending": "最多点赞",
+        }
+        target_label = sort_map.get(str(sort or "").strip().lower(), "")
+        if not target_label:
+            return False
+
+        filter_dl = time.monotonic() + 2.5
+        while time.monotonic() < filter_dl and not tracker.get("search_filter_ready"):
+            page.wait_for_timeout(150)
+
+        panel = page.locator("div.filter-panel").first
+        try:
+            panel_open = panel.count() > 0 and panel.is_visible()
+        except Exception:
+            panel_open = False
+
+        if not panel_open:
+            filter_btn = page.locator("div.filter:visible, button:has-text('筛选'):visible, span:has-text('筛选'):visible").first
+            try:
+                if filter_btn.count() == 0:
+                    return False
+                fbox = filter_btn.bounding_box()
+                mouse = getattr(page, "mouse", None)
+                if fbox and mouse is not None:
+                    mouse.move(
+                        fbox["x"] + fbox["width"] * 0.5,
+                        fbox["y"] + fbox["height"] * 0.5,
+                        steps=random.randint(6, 12),
+                    )
+                else:
+                    filter_btn.hover()
+                if hasattr(panel, "wait_for"):
+                    panel.wait_for(state="visible", timeout=1500)
+                else:
+                    page.wait_for_timeout(300)
+            except Exception:
+                return False
+
+        candidates = [target_label, "最热", "热度"] if target_label == "最多点赞" else [target_label]
+        for cand in candidates:
+            opt_loc = page.locator(
+                f"div.filter-panel :not([aria-hidden='true']):not([button-hp-installed]):not([data-hp-kind]):text-is('{cand}')"
+            )
+            try:
+                cnt = opt_loc.count()
+            except Exception:
+                cnt = 0
+            for idx in range(cnt):
+                opt = opt_loc.nth(idx)
+                try:
+                    if not opt.is_visible():
+                        continue
+                    is_hp = opt.evaluate(
+                        """el => {
+                            let cur = el;
+                            while (cur && cur.nodeType === 1) {
+                                if (cur.getAttribute('aria-hidden') === 'true'
+                                    || cur.hasAttribute('button-hp-installed')
+                                    || cur.hasAttribute('data-hp-kind')) return true;
+                                cur = cur.parentElement;
+                            }
+                            return false;
+                        }"""
+                    )
+                    if is_hp:
+                        continue
+                    before_cnt = len(tracker["search_payloads"])
+                    human_click_locator(page, opt, timeout_ms=4000)
+                    wait_dl = time.monotonic() + 5.5
+                    while time.monotonic() < wait_dl and len(tracker["search_payloads"]) == before_cnt:
+                        page.wait_for_timeout(200)
+                    if len(tracker["search_payloads"]) > before_cnt:
+                        tracker["search_payloads"] = tracker["search_payloads"][before_cnt:]
+                        human_pause(0.4, 0.8)
+                        return True
+                except Exception:
+                    continue
+        return False
+
+    def search_keyword(
+        self,
+        keyword: str,
+        *,
+        sort: str = "latest",
+        limit: int = 20,
+    ) -> Dict[str, Any]:
+        kw = str(keyword or "").strip()
+        if not kw:
+            return {"ok": False, "platform": self.platform_code, "keyword": kw, "items": [], "error_code": "INVALID_ARGUMENT", "message": "搜索关键字不能为空"}
+        max_limit = max(1, min(60, int(limit or 20)))
+
+        try:
+            page = self.ensure_alive()
+            tracker = self._xhs._attach_network_tracker(page)
+            try:
+                cur_url = str(getattr(page, "url", "") or "").lower()
+                if "xiaohongshu.com" not in cur_url or "rednote.com" in cur_url:
+                    self._xhs._goto_resilient(page, XHS_EXPLORE_URL, timeout=20000)
+
+                search_box = self._find_real_search_box(page)
+                if search_box is None:
+                    self._xhs._goto_resilient(page, XHS_EXPLORE_URL, timeout=20000)
+                    wait_box = time.monotonic() + 8.0
+                    while time.monotonic() < wait_box and search_box is None:
+                        err_c, reason = self._xhs._check_risk_or_offline(page, tracker)
+                        if err_c:
+                            return self._risk_result(err_c, reason, page, {"keyword": kw, "items": []})
+                        search_box = self._find_real_search_box(page)
+                        if search_box is not None:
+                            break
+                        page.wait_for_timeout(250)
+
+                if search_box is None:
+                    err_c, reason = self._xhs._check_risk_or_offline(page, tracker)
+                    if err_c:
+                        return self._risk_result(err_c, reason, page, {"keyword": kw, "items": []})
+                    return {"ok": False, "platform": self.platform_code, "keyword": kw, "items": [], "error_code": "SEARCH_BOX_NOT_FOUND", "message": "未能定位小红书搜索框"}
+
+                human_click_locator(page, search_box, timeout_ms=5000)
+                human_pause(0.2, 0.4)
+                page.keyboard.press("Control+A")
+                page.keyboard.press("Backspace")
+                human_pause(0.15, 0.3)
+                human_type_text(page, kw)
+                human_pause(0.2, 0.4)
+
+                before_pl = len(tracker["search_payloads"])
+                tracker["search_filter_ready"] = False
+                page.keyboard.press("Enter")
+
+                dl = time.monotonic() + 14.0
+                while time.monotonic() < dl:
+                    err_c, reason = self._xhs._check_risk_or_offline(page, tracker)
+                    if err_c:
+                        return self._risk_result(err_c, reason, page, {"keyword": kw, "items": []})
+                    new_pls = tracker["search_payloads"][before_pl:]
+                    if any(parse_xhs_search_items(pl) for pl in new_pls):
+                        break
+                    page.wait_for_timeout(250)
+
+                tracker["search_payloads"] = tracker["search_payloads"][before_pl:]
+                err_c, reason = self._xhs._check_risk_or_offline(page, tracker)
+                if err_c:
+                    return self._risk_result(err_c, reason, page, {"keyword": kw, "items": []})
+
+                if sort not in ("", "general"):
+                    self._apply_search_sort_once(page, tracker, sort=sort)
+
+                collected: List[Dict[str, Any]] = []
+                seen_ids: set[str] = set()
+
+                def _drain_search() -> bool:
+                    has_more = True
+                    for pl in tracker["search_payloads"]:
+                        data = pl.get("data") if isinstance(pl.get("data"), dict) else {}
+                        if data.get("has_more") is False:
+                            has_more = False
+                        for item in parse_xhs_search_items(pl):
+                            if item["note_id"] not in seen_ids:
+                                seen_ids.add(item["note_id"])
+                                collected.append(item)
+                    return has_more
+
+                has_more = _drain_search()
+                no_new = 0
+                for _ in range(3):
+                    if len(collected) >= max_limit or not has_more:
+                        break
+                    before_cnt = len(collected)
+                    before_pls = len(tracker["search_payloads"])
+                    page.mouse.wheel(0, random.randint(450, 720))
+                    human_pause(0.8, 1.5)
+                    wait_end = time.monotonic() + 3.5
+                    while time.monotonic() < wait_end and len(tracker["search_payloads"]) == before_pls:
+                        page.wait_for_timeout(200)
+                    err_c, _ = self._xhs._check_risk_or_offline(page, tracker)
+                    if err_c:
+                        break
+                    has_more = _drain_search()
+                    if len(collected) == before_cnt:
+                        no_new += 1
+                        if no_new >= 2:
+                            break
+                    else:
+                        no_new = 0
+
+                if not collected:
+                    collected = self._xhs._dom_extract_note_cards(page, xsec_source="pc_search")
+                if not collected:
+                    err_c, reason = self._xhs._check_risk_or_offline(page, tracker)
+                    if err_c:
+                        return self._risk_result(err_c, reason, page, {"keyword": kw, "items": []})
+
+                return {
+                    "ok": True,
+                    "platform": self.platform_code,
+                    "keyword": kw,
+                    "items": collected[:max_limit],
+                    "message": f"搜索「{kw}」获得 {min(len(collected), max_limit)} 张卡片",
+                }
+            finally:
+                self._xhs._detach_network_tracker(page, tracker)
+        except XhsLockTimeoutError as exc:
+            return {"ok": False, "platform": self.platform_code, "keyword": kw, "items": [], "error_code": "LOCK_TIMEOUT", "message": str(exc)}
+        except Exception as exc:
+            return {"ok": False, "platform": self.platform_code, "keyword": kw, "items": [], "error_code": "BROWSER_ERROR", "message": str(exc)}
+
+    # ------------------------------------------------------------------
+    # 原子动作 3：在搜索结果页点击卡片打开原装弹窗并读取正文与前排评论
+    # ------------------------------------------------------------------
+    def _find_visible_card_link(self, page: Any, note_id: str) -> Any:
+        sel = f"section.note-item a.cover[href*='{note_id}']:visible, section.note-item a[href*='{note_id}']:visible"
+        loc = page.locator(sel).first
+        try:
+            if loc.count() > 0:
+                return loc
+        except Exception:
+            pass
+        return None
+
+    def _get_scroller_box(self, page: Any) -> Optional[Dict[str, Any]]:
+        try:
+            sc = page.locator(".note-scroller").first
+            if sc.count() > 0:
+                return sc.bounding_box()
+        except Exception:
+            pass
+        return None
+
+    def _collect_visible_modal_comment_ids(self, page: Any) -> List[str]:
+        try:
+            ids = page.evaluate(
+                """() => {
+                    const out = [];
+                    for (const el of document.querySelectorAll('[id^="comment-"]')) {
+                        const cid = (el.id || '').replace(/^comment-/, '').trim();
+                        if (cid && !out.includes(cid)) out.push(cid);
+                    }
+                    return out;
+                }"""
+            )
+            return [str(x) for x in (ids or []) if x]
+        except Exception:
+            return []
+
+    def open_card_and_read(
+        self,
+        note_id: str,
+        *,
+        summary_hint: Optional[Dict[str, Any]] = None,
+        max_comments: int = 25,
+    ) -> Dict[str, Any]:
+        nid = str(note_id or "").strip()
+        if not nid:
+            return {"ok": False, "platform": self.platform_code, "error_code": "INVALID_ARGUMENT", "message": "note_id 不能为空"}
+
+        try:
+            page = self.ensure_alive()
+            card_loc = self._find_visible_card_link(page, nid)
+            for _ in range(3):
+                if card_loc is not None:
+                    break
+                page.mouse.wheel(0, random.randint(450, 700))
+                human_pause(0.6, 1.1)
+                card_loc = self._find_visible_card_link(page, nid)
+
+            if card_loc is None:
+                return {
+                    "ok": False,
+                    "platform": self.platform_code,
+                    "post_id": nid,
+                    "error_code": "CARD_NOT_IN_DOM",
+                    "message": f"当前搜索页 DOM 未找到卡片 {nid}",
+                }
+
+            tracker = self._xhs._attach_network_tracker(page)
+            try:
+                human_click_locator(page, card_loc, timeout_ms=5000)
+
+                detail: Optional[Dict[str, Any]] = None
+                dl = time.monotonic() + 12.0
+                while time.monotonic() < dl:
+                    err_c, reason = self._xhs._check_risk_or_offline(page, tracker)
+                    if err_c:
+                        return self._risk_result(err_c, reason, page, {"post_id": nid})
+                    cur_url = str(getattr(page, "url", "") or "")
+                    if tracker["feed_payloads"]:
+                        detail = parse_xhs_note_detail(tracker["feed_payloads"][-1], note_url=cur_url)
+                        if detail is not None:
+                            break
+                    try:
+                        has_modal = page.locator("#noteContainer").count() > 0
+                    except Exception:
+                        has_modal = False
+                    if has_modal:
+                        dom_det = self._xhs._dom_extract_note_detail(page, target_url=cur_url)
+                        if dom_det is not None:
+                            detail = dom_det
+                            break
+                    page.wait_for_timeout(250)
+
+                if detail is None:
+                    err_c, reason = self._xhs._check_risk_or_offline(page, tracker)
+                    if err_c:
+                        return self._risk_result(err_c, reason, page, {"post_id": nid})
+                    return {
+                        "ok": False,
+                        "platform": self.platform_code,
+                        "post_id": nid,
+                        "error_code": "NOTE_DETAIL_TIMEOUT",
+                        "message": f"点击卡片 {nid} 后未解析到详情弹窗",
+                    }
+
+                cmt_dl = time.monotonic() + 5.0
+                while time.monotonic() < cmt_dl and not tracker["comment_payloads"]:
+                    err_c, reason = self._xhs._check_risk_or_offline(page, tracker)
+                    if err_c:
+                        return self._risk_result(err_c, reason, page, {"post_id": nid})
+                    if safe_int(detail.get("comment_count"), 0) == 0 and (cmt_dl - time.monotonic()) < 3.0:
+                        break
+                    page.wait_for_timeout(200)
+
+                comments: List[Dict[str, Any]] = []
+
+                def _drain_modal_cmts() -> bool:
+                    nonlocal comments
+                    top_pls = tracker.get("top_comment_payloads") or tracker.get("comment_payloads") or []
+                    has_more = bool(top_pls)
+                    for pl in top_pls:
+                        data = pl.get("data") if isinstance(pl.get("data"), dict) else {}
+                        if data.get("has_more") is False:
+                            has_more = False
+                    for pl in tracker.get("comment_payloads") or []:
+                        comments = _merge_xhs_comments(comments, parse_xhs_comments(pl, note_id=detail["note_id"]))
+                    return has_more
+
+                has_more = _drain_modal_cmts()
+                scroller_box = self._get_scroller_box(page)
+                no_new = 0
+                for _ in range(4):
+                    if len(comments) >= max_comments or not has_more or scroller_box is None:
+                        break
+                    before_cnt = len(comments)
+                    before_pl = len(tracker["comment_payloads"])
+                    human_wheel_in_box(page, scroller_box, rounds=1, dy_range=(340, 520), pause_range=(0.7, 1.2))
+                    wait_end = time.monotonic() + 3.0
+                    while time.monotonic() < wait_end and len(tracker["comment_payloads"]) == before_pl:
+                        page.wait_for_timeout(200)
+                    err_c, reason = self._xhs._check_risk_or_offline(page, tracker)
+                    if err_c:
+                        return self._risk_result(err_c, reason, page, {"post_id": nid})
+                    has_more = _drain_modal_cmts()
+                    if len(comments) == before_cnt:
+                        no_new += 1
+                        if no_new >= 2:
+                            break
+                    else:
+                        no_new = 0
+
+                if summary_hint:
+                    for k in (
+                        "xsec_token",
+                        "xsec_source",
+                        "title",
+                        "author_id",
+                        "author_name",
+                        "publish_time",
+                        "publish_time_text",
+                        "liked_count",
+                        "collected_count",
+                        "comment_count",
+                    ):
+                        if not detail.get(k) and summary_hint.get(k):
+                            detail[k] = summary_hint[k]
+                    if not detail.get("images") and summary_hint.get("images"):
+                        detail["images"] = list(summary_hint["images"])
+
+                detail["comments"] = comments
+                visible_cids = self._collect_visible_modal_comment_ids(page)
+                return {
+                    "ok": True,
+                    "platform": self.platform_code,
+                    "post_id": detail["note_id"],
+                    "detail": detail,
+                    "visible_comment_ids": visible_cids,
+                    "message": f"弹窗读取成功（评论 {len(comments)} 条）",
+                }
+            finally:
+                self._xhs._detach_network_tracker(page, tracker)
+        except XhsLockTimeoutError as exc:
+            return {"ok": False, "platform": self.platform_code, "post_id": nid, "error_code": "LOCK_TIMEOUT", "message": str(exc)}
+        except Exception as exc:
+            return {"ok": False, "platform": self.platform_code, "post_id": nid, "error_code": "BROWSER_ERROR", "message": str(exc)}
+
+    def close_note_modal(self) -> None:
+        if not self.is_alive():
+            return
+        page = self.page
+        try:
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(450)
+            modal = page.locator("#noteContainer").first
+            if modal.count() > 0 and modal.is_visible():
+                close_btn = page.locator(".close-circle, .close-box, .note-detail-mask .close").first
+                if close_btn.count() > 0 and close_btn.is_visible():
+                    human_click_locator(page, close_btn, timeout_ms=2500)
+                    page.wait_for_timeout(350)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # 原子动作 4：在当前打开的详情弹窗发主评或回复眼前指定 comment_id
+    # ------------------------------------------------------------------
+    def _focus_comment_reply_in_modal(self, page: Any, reply_to_comment_id: str) -> Tuple[bool, str]:
+        cid = str(reply_to_comment_id or "").strip()
+        target = page.locator(f"#comment-{cid}, [data-id='{cid}']").first
+        try:
+            if target.count() == 0:
+                return False, "REPLY_TARGET_NOT_FOUND"
+            scroller_box = self._get_scroller_box(page)
+            for _ in range(3):
+                tbox = target.bounding_box()
+                if tbox and scroller_box:
+                    if tbox["y"] >= scroller_box["y"] and (tbox["y"] + tbox["height"]) <= (scroller_box["y"] + scroller_box["height"]):
+                        break
+                    dy = -260 if tbox["y"] < scroller_box["y"] else 260
+                    human_wheel_in_box(page, scroller_box, rounds=1, dy_range=(dy, dy), pause_range=(0.25, 0.45))
+                else:
+                    target.scroll_into_view_if_needed()
+                    break
+
+            reply_btn = None
+            for btn_sel in (
+                ".interactions .reply.icon-container",
+                ".reply.icon-container",
+                ".interactions .reply",
+                ".reply",
+            ):
+                cand = target.locator(btn_sel).first
+                if cand.count() > 0 and cand.is_visible():
+                    reply_btn = cand
+                    break
+            if reply_btn is None:
+                return False, "REPLY_TARGET_NOT_FOUND"
+
+            human_click_locator(page, reply_btn, timeout_ms=3000)
+            page.wait_for_timeout(350)
+            if self._xhs._is_reply_banner_active(page) is False:
+                return False, "REPLY_BANNER_NOT_ACTIVE"
+            return True, ""
+        except Exception:
+            return False, "REPLY_TARGET_NOT_FOUND"
+
+    def comment_on_current_note(
+        self,
+        text: str,
+        *,
+        note_id: str = "",
+        reply_to_comment_id: str = "",
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        clean_text = str(text or "").strip()
+        if not clean_text:
+            return {"ok": False, "platform": self.platform_code, "error_code": "EMPTY_CONTENT", "message": "评论正文不能为空"}
+
+        try:
+            page = self.ensure_alive()
+            cur_url = str(getattr(page, "url", "") or "")
+            eff_nid = str(note_id or parse_xhs_note_url(cur_url)[0] or "").strip()
+            tracker = self._xhs._attach_network_tracker(page)
+            try:
+                err_c, reason = self._xhs._check_risk_or_offline(page, tracker)
+                if err_c:
+                    return self._risk_result(err_c, reason, page, {"post_id": eff_nid})
+
+                if reply_to_comment_id:
+                    ok_reply, r_err = self._focus_comment_reply_in_modal(page, reply_to_comment_id)
+                    if not ok_reply:
+                        return {
+                            "ok": False,
+                            "platform": self.platform_code,
+                            "url": cur_url,
+                            "post_id": eff_nid,
+                            "reply_to_comment_id": reply_to_comment_id,
+                            "dry_run": dry_run,
+                            "error_code": r_err,
+                            "message": f"未能选中或激活回复目标评论 {reply_to_comment_id}，为防错发主评已中止",
+                        }
+
+                editor = self._xhs._activate_comment_input(page, wait_sec=8.0)
+                if editor is None:
+                    return {
+                        "ok": False,
+                        "platform": self.platform_code,
+                        "url": cur_url,
+                        "post_id": eff_nid,
+                        "reply_to_comment_id": reply_to_comment_id,
+                        "dry_run": dry_run,
+                        "error_code": "COMMENT_INPUT_NOT_FOUND",
+                        "message": "未能定位评论输入框",
+                    }
+
+                if reply_to_comment_id and self._xhs._is_reply_banner_active(page) is False:
+                    return {
+                        "ok": False,
+                        "platform": self.platform_code,
+                        "url": cur_url,
+                        "post_id": eff_nid,
+                        "reply_to_comment_id": reply_to_comment_id,
+                        "dry_run": dry_run,
+                        "error_code": "REPLY_BANNER_NOT_ACTIVE",
+                        "message": f"回复目标横幅未激活 ({reply_to_comment_id})，为防错发主评已中止",
+                    }
+
+                if dry_run:
+                    return {
+                        "ok": True,
+                        "platform": self.platform_code,
+                        "url": cur_url,
+                        "post_id": eff_nid,
+                        "text": clean_text,
+                        "reply_to_comment_id": reply_to_comment_id,
+                        "dry_run": True,
+                        "message": "dry_run 预演通过：评论框已就绪（未真实发送）",
+                    }
+
+                human_click_locator(page, editor, timeout_ms=3000)
+                human_pause(0.15, 0.35)
+                human_type_text(page, clean_text)
+                human_pause(0.4, 0.9)
+
+                submit_btn = page.locator("button.btn.submit, button.submit, button:has-text('发送')").first
+                if submit_btn.count() == 0 or not submit_btn.is_visible():
+                    return {
+                        "ok": False,
+                        "platform": self.platform_code,
+                        "url": cur_url,
+                        "post_id": eff_nid,
+                        "text": clean_text,
+                        "reply_to_comment_id": reply_to_comment_id,
+                        "error_code": "SUBMIT_BUTTON_NOT_FOUND",
+                        "message": "未能找到评论发送按钮",
+                    }
+
+                before_posts = len(tracker["post_comment_payloads"])
+                before_events = len(tracker.get("post_comment_events") or [])
+                human_click_locator(page, submit_btn, timeout_ms=3000)
+
+                res = self._xhs._await_and_validate_comment_post(
+                    page,
+                    tracker,
+                    before_posts=before_posts,
+                    before_events=before_events,
+                    target_url=cur_url,
+                    note_id=eff_nid,
+                    clean_text=clean_text,
+                    reply_to_comment_id=reply_to_comment_id,
+                )
+                if res.get("ok"):
+                    human_pause(1.2, 2.2)
+                return res
+            finally:
+                self._xhs._detach_network_tracker(page, tracker)
+        except XhsLockTimeoutError as exc:
+            return {"ok": False, "platform": self.platform_code, "error_code": "LOCK_TIMEOUT", "message": str(exc)}
+        except Exception as exc:
+            return {"ok": False, "platform": self.platform_code, "error_code": "BROWSER_ERROR", "message": str(exc)}
+
+    # ------------------------------------------------------------------
+    # 原子动作 5：读取「通知 -> 评论和@」及行内直接回复追问
+    # ------------------------------------------------------------------
+    def list_comment_notifications(self) -> Dict[str, Any]:
+        try:
+            page = self.ensure_alive()
+            tracker = self._xhs._attach_network_tracker(page)
+            try:
+                before_m = len(tracker["mentions_payloads"])
+                cur_url = str(getattr(page, "url", "") or "").lower()
+                if "/notification" in cur_url:
+                    self._xhs._goto_resilient(page, XHS_NOTIFICATION_URL, timeout=20000)
+                else:
+                    nav = page.locator("a[href='/notification']:visible, a[href*='/notification']:visible").first
+                    if nav.count() > 0:
+                        human_click_locator(page, nav, timeout_ms=4000)
+                    else:
+                        self._xhs._goto_resilient(page, XHS_NOTIFICATION_URL, timeout=20000)
+
+                dl = time.monotonic() + 10.0
+                while time.monotonic() < dl and len(tracker["mentions_payloads"]) == before_m:
+                    err_c, reason = self._xhs._check_risk_or_offline(page, tracker)
+                    if err_c:
+                        return self._risk_result(err_c, reason, page, {"items": []})
+                    page.wait_for_timeout(250)
+
+                err_c, reason = self._xhs._check_risk_or_offline(page, tracker)
+                if err_c:
+                    return self._risk_result(err_c, reason, page, {"items": []})
+
+                new_pls = tracker["mentions_payloads"][before_m:]
+                if not new_pls:
+                    return {
+                        "ok": False,
+                        "platform": self.platform_code,
+                        "items": [],
+                        "error_code": "MENTIONS_NOT_LOADED",
+                        "message": "未能捕获 /you/mentions 通知列表响应",
+                    }
+
+                items = parse_xhs_mentions(new_pls[-1])
+                return {
+                    "ok": True,
+                    "platform": self.platform_code,
+                    "items": items,
+                    "message": f"获取通知评论与@共 {len(items)} 条",
+                }
+            finally:
+                self._xhs._detach_network_tracker(page, tracker)
+        except XhsLockTimeoutError as exc:
+            return {"ok": False, "platform": self.platform_code, "items": [], "error_code": "LOCK_TIMEOUT", "message": str(exc)}
+        except Exception as exc:
+            return {"ok": False, "platform": self.platform_code, "items": [], "error_code": "BROWSER_ERROR", "message": str(exc)}
+
+    def reply_notification_row(
+        self,
+        row_index: int,
+        expected_nickname: str,
+        text: str,
+        *,
+        note_id: str = "",
+        reply_to_comment_id: str = "",
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        clean_text = str(text or "").strip()
+        if not clean_text:
+            return {"ok": False, "platform": self.platform_code, "error_code": "EMPTY_CONTENT", "message": "回复正文不能为空"}
+
+        try:
+            page = self.ensure_alive()
+            row = page.locator(".tabs-content-container .container").nth(int(row_index))
+            if row.count() == 0:
+                return {"ok": False, "platform": self.platform_code, "error_code": "NOTIFICATION_ROW_MISMATCH", "message": f"通知列表第 {row_index} 行不存在"}
+
+            row_text = str(row.inner_text() or "")
+            nick = str(expected_nickname or "").strip()
+            if nick and nick not in row_text:
+                return {
+                    "ok": False,
+                    "platform": self.platform_code,
+                    "error_code": "NOTIFICATION_ROW_MISMATCH",
+                    "message": f"通知第 {row_index} 行未匹配预期昵称 `{nick}`",
+                }
+
+            reply_btn = None
+            main_area = row.locator(".main").first if row.locator(".main").count() > 0 else row
+            for btn_sel in (
+                ".action-reply",
+                "button:has-text('回复')",
+                "div:text-is('回复')",
+                "span:text-is('回复')",
+            ):
+                cand = main_area.locator(btn_sel).first
+                if cand.count() > 0 and cand.is_visible():
+                    reply_btn = cand
+                    break
+            if reply_btn is None:
+                return {"ok": False, "platform": self.platform_code, "error_code": "REPLY_BUTTON_NOT_FOUND", "message": "未找到通知行内回复按钮"}
+
+            human_click_locator(page, reply_btn, timeout_ms=4000)
+
+            textarea = None
+            wait_dl = time.monotonic() + 4.0
+            while time.monotonic() < wait_dl:
+                for cand_loc in (row.locator("textarea.comment-input").first, page.locator("textarea.comment-input:visible").first):
+                    try:
+                        if cand_loc.count() > 0 and cand_loc.is_visible():
+                            textarea = cand_loc
+                            break
+                    except Exception:
+                        continue
+                if textarea is not None:
+                    break
+                page.wait_for_timeout(200)
+
+            if textarea is None:
+                return {"ok": False, "platform": self.platform_code, "error_code": "COMMENT_INPUT_NOT_FOUND", "message": "点击通知回复后未出现行内输入框"}
+
+            placeholder = str(textarea.get_attribute("placeholder") or "")
+            if nick and nick not in placeholder:
+                return {
+                    "ok": False,
+                    "platform": self.platform_code,
+                    "error_code": "REPLY_INPUT_MISMATCH",
+                    "message": f"行内输入框 placeholder=`{placeholder}` 与预期对象 `{nick}` 不匹配，已中止",
+                }
+
+            if dry_run:
+                return {
+                    "ok": True,
+                    "platform": self.platform_code,
+                    "post_id": note_id,
+                    "reply_to_comment_id": reply_to_comment_id,
+                    "text": clean_text,
+                    "dry_run": True,
+                    "message": "dry_run 预演通过：通知行内回复框已激活校验（未真实发送）",
+                }
+
+            tracker = self._xhs._attach_network_tracker(page)
+            try:
+                human_click_locator(page, textarea, timeout_ms=3000)
+                human_pause(0.15, 0.35)
+                human_type_text(page, clean_text)
+                human_pause(0.4, 0.9)
+
+                submit_btn = None
+                for sb_loc in (
+                    row.locator("button.submit, button:has-text('发送')").first,
+                    page.locator("button.submit:visible").first,
+                ):
+                    try:
+                        if sb_loc.count() > 0 and sb_loc.is_visible():
+                            submit_btn = sb_loc
+                            break
+                    except Exception:
+                        continue
+                if submit_btn is None:
+                    return {"ok": False, "platform": self.platform_code, "error_code": "SUBMIT_BUTTON_NOT_FOUND", "message": "未找到通知行内发送按钮"}
+
+                before_posts = len(tracker["post_comment_payloads"])
+                before_events = len(tracker.get("post_comment_events") or [])
+                human_click_locator(page, submit_btn, timeout_ms=3000)
+
+                res = self._xhs._await_and_validate_comment_post(
+                    page,
+                    tracker,
+                    before_posts=before_posts,
+                    before_events=before_events,
+                    target_url=str(getattr(page, "url", "") or XHS_NOTIFICATION_URL),
+                    note_id=note_id,
+                    clean_text=clean_text,
+                    reply_to_comment_id=reply_to_comment_id,
+                )
+                if res.get("ok"):
+                    human_pause(1.2, 2.2)
+                return res
+            finally:
+                self._xhs._detach_network_tracker(page, tracker)
+        except XhsLockTimeoutError as exc:
+            return {"ok": False, "platform": self.platform_code, "error_code": "LOCK_TIMEOUT", "message": str(exc)}
+        except Exception as exc:
+            return {"ok": False, "platform": self.platform_code, "error_code": "BROWSER_ERROR", "message": str(exc)}
+
+    # ------------------------------------------------------------------
+    # 原子动作 6：他号一次性打开目标笔记 URL 抽检评论公开可见性
+    # ------------------------------------------------------------------
+    def verify_comment_by_url(
+        self,
+        note_url: str,
+        *,
+        comment_id: str = "",
+        expected_text: str = "",
+        max_comments: int = 60,
+    ) -> Dict[str, Any]:
+        raw_url = str(note_url or "").strip()
+        note_id, xsec_token, _ = parse_xhs_note_url(raw_url)
+        if not note_id:
+            return {"ok": False, "platform": self.platform_code, "url": raw_url, "verdict": "inconclusive", "error_code": "INVALID_URL", "message": "无法解析有效 note_id"}
+        if not str(comment_id or "").strip() and not str(expected_text or "").strip():
+            return {"ok": False, "platform": self.platform_code, "url": raw_url, "verdict": "inconclusive", "error_code": "INVALID_ARGUMENT", "message": "comment_id 与 expected_text 至少需提供一个"}
+
+        target_url = raw_url if raw_url.startswith("http") else build_xhs_note_url(note_id, xsec_token=xsec_token)
+        try:
+            page = self.ensure_alive()
+            tracker = self._xhs._attach_network_tracker(page)
+            try:
+                self._xhs._goto_resilient(page, target_url, timeout=25000)
+                if hasattr(page, "wait_for_load_state"):
+                    try:
+                        page.wait_for_load_state("domcontentloaded", timeout=8000)
+                    except Exception:
+                        pass
+
+                cmt_dl = time.monotonic() + 12.0
+                while time.monotonic() < cmt_dl and not tracker["comment_payloads"]:
+                    err_c, reason = self._xhs._check_risk_or_offline(page, tracker)
+                    if err_c:
+                        return {
+                            **self._risk_result(err_c, reason, page, {"url": target_url}),
+                            "verdict": "inconclusive",
+                            "scanned_comments": 0,
+                        }
+                    page.wait_for_timeout(250)
+
+                err_c, reason = self._xhs._check_risk_or_offline(page, tracker)
+                if not tracker["comment_payloads"] and err_c:
+                    return {
+                        **self._risk_result(err_c, reason, page, {"url": target_url}),
+                        "verdict": "inconclusive",
+                        "scanned_comments": 0,
+                    }
+                if not tracker["comment_payloads"]:
+                    return {
+                        "ok": False,
+                        "platform": self.platform_code,
+                        "url": target_url,
+                        "verdict": "inconclusive",
+                        "scanned_comments": 0,
+                        "error_code": "COMMENTS_NOT_LOADED",
+                        "message": "未能拉取到评论接口数据",
+                    }
+
+                comments: List[Dict[str, Any]] = []
+
+                def _drain_cmts() -> bool:
+                    nonlocal comments
+                    top_pls = tracker.get("top_comment_payloads") or tracker.get("comment_payloads") or []
+                    has_more = bool(top_pls)
+                    for pl in top_pls:
+                        data = pl.get("data") if isinstance(pl.get("data"), dict) else {}
+                        if data.get("has_more") is False:
+                            has_more = False
+                    for pl in tracker.get("comment_payloads") or []:
+                        comments = _merge_xhs_comments(comments, parse_xhs_comments(pl, note_id=note_id))
+                    return has_more
+
+                has_more = _drain_cmts()
+                matched = match_verified_comment(comments, comment_id=comment_id, expected_text=expected_text)
+                scroller_box = self._get_scroller_box(page)
+                no_new = 0
+                for _ in range(6):
+                    if matched is not None or len(comments) >= max_comments or not has_more or scroller_box is None:
+                        break
+                    before_cnt = len(comments)
+                    before_pl = len(tracker["comment_payloads"])
+                    human_wheel_in_box(page, scroller_box, rounds=1, dy_range=(360, 560), pause_range=(0.7, 1.3))
+                    wait_end = time.monotonic() + 3.0
+                    while time.monotonic() < wait_end and len(tracker["comment_payloads"]) == before_pl:
+                        page.wait_for_timeout(200)
+                    err_c, reason = self._xhs._check_risk_or_offline(page, tracker)
+                    if err_c:
+                        return {
+                            **self._risk_result(err_c, reason, page, {"url": target_url}),
+                            "verdict": "inconclusive",
+                            "scanned_comments": len(comments),
+                        }
+                    has_more = _drain_cmts()
+                    matched = match_verified_comment(comments, comment_id=comment_id, expected_text=expected_text)
+                    if len(comments) == before_cnt:
+                        no_new += 1
+                        if no_new >= 2:
+                            break
+                    else:
+                        no_new = 0
+
+                if matched is not None:
+                    return {
+                        "ok": True,
+                        "platform": self.platform_code,
+                        "url": target_url,
+                        "verdict": "visible",
+                        "likes": safe_int(matched.get("likes"), 0),
+                        "scanned_comments": len(comments),
+                        "message": "抽检可见：目标评论真实公开存在",
+                    }
+                if has_more:
+                    return {
+                        "ok": False,
+                        "platform": self.platform_code,
+                        "url": target_url,
+                        "verdict": "inconclusive",
+                        "scanned_comments": len(comments),
+                        "likes": 0,
+                        "error_code": "SCAN_TRUNCATED",
+                        "message": f"评论未扫完（已扫 {len(comments)} 条且仍有更多），暂不判定折叠",
+                    }
+                return {
+                    "ok": True,
+                    "platform": self.platform_code,
+                    "url": target_url,
+                    "verdict": "not_visible",
+                    "scanned_comments": len(comments),
+                    "likes": 0,
+                    "message": f"已扫完 {len(comments)} 条公开评论，未找到目标评论（已折叠或删除）",
+                }
+            finally:
+                self._xhs._detach_network_tracker(page, tracker)
+                try:
+                    if not page.is_closed():
+                        self._xhs._goto_resilient(page, XHS_EXPLORE_URL, timeout=15000)
+                except Exception:
+                    pass
         except XhsLockTimeoutError as exc:
             return {"ok": False, "platform": self.platform_code, "url": target_url, "verdict": "inconclusive", "error_code": "LOCK_TIMEOUT", "message": str(exc)}
         except Exception as exc:
