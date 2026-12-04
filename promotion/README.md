@@ -1,9 +1,9 @@
 # `promotion` — 对等账号常驻串行独立推广工作台
 
-> **极简正交架构**：所有账号地位完全对等（无角色区分），每个账号后台常驻 1 个真实 Chrome 会话，通过单线程扁平串行调度独立运行 3 个互不耦合的微流程：
-> - **微流程 1（`browse_comment` / 搜看评）**：轮换搜索 1 个关键词 → [card_screen.md](../prompt/promotion/card_screen.md) 挑出前 N 篇卡片 → 在搜索页直接点击卡片弹原装详情窗 + 滚轮看前排评论 → [reply_post_and_comments.md](../prompt/promotion/reply_post_and_comments.md) 当场决定评主帖或回复眼前指定评论（每轮至多 1 条）
-> - **微流程 2（`reply_followup` / 通知追问）**：点击左侧「通知 → 评论和@」→ 发现网友对自己的新追问 → [reply_followup.md](../prompt/promotion/reply_followup.md) 判断并当场行内回复（每轮至多 1 条）
-> - **微流程 3（`verify_others` / 抽检他号）**：抽检其他账号发出已满 30 分钟且尚未查验的评论（每条一生只查 1 次，连续折叠自动暂停发评）
+> **极简正交架构**：全部对等账号后台常驻独立 Chrome 会话，通过单线程固定间隔串行调度独立运行 3 个互不耦合的微流程（仅读写专属 `promo_items` 与 `promo_posts` 两张表，1 分钟巡检一次，单号日限 24 条）：
+> - **微流程 1（`browse_comment` / 搜看评，固定每小时 1 轮）**：轮换搜索 1 个关键词 → [card_screen.md](../prompt/promotion/card_screen.md) 挑出前 N 篇卡片 → 在搜索页直接点击卡片弹原装详情窗 + 滚轮看前排评论 → [reply_post_and_comments.md](../prompt/promotion/reply_post_and_comments.md) 当场决定评主帖或回复眼前指定评论（每轮至多 1 条）
+> - **微流程 2（`reply_followup` / 通知追问，固定每小时 1 轮）**：点击左侧「通知 → 评论和@」→ 发现网友对自己的新追问 → [reply_followup.md](../prompt/promotion/reply_followup.md) 判断并当场行内回复（每轮至多 1 条）
+> - **微流程 3（`verify_others` / 抽检他号，固定每 2 小时 1 轮）**：抽检其他账号发出已满 30 分钟且尚未查验的评论（每条一生只查 1 次，连续折叠自动暂停发评）
 
 ---
 

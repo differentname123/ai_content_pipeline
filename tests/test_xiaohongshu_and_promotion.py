@@ -39,6 +39,7 @@ from platforms.xhs_actions import (
     to_standard_post,
 )
 from promotion.brain import decide_followup_reply, decide_note_comment, pick_cards_to_open
+from promotion.config import DAEMON_POLL_INTERVAL_SEC, DAILY_COMMENT_LIMIT_PER_ACCOUNT
 from promotion.flows import (
     run_browse_comment_flow,
     run_followup_flow,
@@ -1126,23 +1127,21 @@ class TestPromotionDecoupledModules(unittest.TestCase):
         cols = sorted(c for c in self.env.db.list_collection_names() if c.startswith("promo_"))
         self.assertEqual(cols, ["promo_items", "promo_posts"])
 
-        # 1) 两个完全对等的账号抢同一篇帖：只有第 1 个能占坑成功，第 2 个自动返回 None
+        # 1) 任意账号发出主动评论后，全系统各对等账号均自动跳过该帖，绝不重复评论
         pk = "xiaohongshu:675a11223344556677889901"
-        post_meta = {"source": "xiaohongshu", "post_id": "675a11223344556677889901", "post_key": pk, "post_title": "拼团"}
-        act1 = self.store.claim_proactive_action(
+        post_meta = {"source": "xiaohongshu", "post_id": "675a11223344556677889901", "post_key": pk, "post_title": "拼团", "post_body": "正文内容"}
+        act1 = self.store.record_comment_action(
             post_meta,
             {"item_id": "it1", "target_type": "post", "text": "评论1"},
             "xhs_post_1",
+            ok=True,
+            comment_id="cid_1",
             now_ts=1000,
         )
-        self.assertIsNotNone(act1)
-        act2 = self.store.claim_proactive_action(
-            post_meta,
-            {"item_id": "it1", "target_type": "post", "text": "评论2"},
-            "xhs_pull",
-            now_ts=1005,
-        )
-        self.assertIsNone(act2)
+        self.assertEqual(act1["status"], "sent")
+        self.assertTrue(self.store.has_proactive_comment(pk))
+        skip, _why = self.store.should_skip_card(pk)
+        self.assertTrue(skip)
 
         # 2) 持久化风控冷却在重启重建 PromoStore 后依然生效，绝不自动清空
         self.store.mark_account_cooldown("xhs_post_1", "HTTP 461", status="risk", cooldown_sec=3600)
@@ -1158,7 +1157,6 @@ class TestPromotionDecoupledModules(unittest.TestCase):
         self.assertEqual(st_cd["state"], "risk_cooldown")
 
         # 3) verify_others 只返回他号发出且满 30 分钟且未首查的评论；查完一次后不再出现
-        self.store.mark_action_sent(pk, act1["action_id"], account_id="xhs_post_1", comment_id="cid_1", sent_at=1000)
         self.assertEqual(
             self.store.find_actions_to_verify_once("xhs_post_1", min_age_sec=1800, now_ts=3000),
             [],
@@ -1303,13 +1301,12 @@ class TestPromotionDecoupledModules(unittest.TestCase):
         self.assertTrue(res_bc["ok"])
         self.assertEqual(res_bc["sent"], 1)
         self.assertIn(("close_note_modal", (), {}), sess_a.calls)
-        # 公共库也同步落盘了详情
-        raw_saved = self.store.get_raw_post("xiaohongshu", "n_hit")
-        self.assertIsNotNone(raw_saved)
-        self.assertTrue(raw_saved["metadata"]["platform_extra"]["detail_fetched"])
-
-        # 微流程 2：通知追问（匹配到我方已发 cid 后行内回复）
+        # 完全独立：绝不写入公共原帖库 harvested_social_posts，正文直接存在 promo_posts
+        self.assertEqual(self.env.db["harvested_social_posts"].count_documents({}), 0)
         sent_doc = self.store.get_promo_post("xiaohongshu:n_hit")
+        self.assertEqual(sent_doc["post_body"], "还有谁要拼")
+
+        # 微流程 2：通知追问（匹配到我方已发 cid 后行内回复，且能读到 promo_posts.post_body）
         our_cid = sent_doc["actions"][0]["sent_comment_id"]
         sess_a.notifications_res = {
             "ok": True,
@@ -1355,7 +1352,10 @@ class TestPromotionDecoupledModules(unittest.TestCase):
         self.assertTrue(res_skip["skipped"])
         self.assertEqual(len(sess_a.calls), calls_before)
 
-    def test_flat_serial_daemon_stagger_precheck_and_crash_self_healing(self) -> None:
+    def test_flat_serial_daemon_order_and_crash_self_healing(self) -> None:
+        self.assertEqual(DAILY_COMMENT_LIMIT_PER_ACCOUNT, 24)
+        self.assertEqual(DAEMON_POLL_INTERVAL_SEC, 60)
+
         self.store.save_item({"item_id": "it1", "title": "商品", "keywords": ["词A", "词B"]})
         accounts = [
             {"account_id": "acc_1", "platform": "xiaohongshu", "user_data_dir": str(Path(self.tmp_dir.name) / "acc1"), "enabled": True},
@@ -1375,46 +1375,46 @@ class TestPromotionDecoupledModules(unittest.TestCase):
         fake_clock = [1000.0]
 
         def _clock():
-            fake_clock[0] += 300.0
+            fake_clock[0] += 100.0
             return fake_clock[0]
 
         res_d = run_serial_daemon(
             accounts=accounts,
             store=self.store,
             session_factory=_make_sess,
-            interval_ranges={"browse_comment": (300, 300), "reply_followup": (300, 300), "verify_others": (300, 300)},
-            cross_account_gap_range=(10, 10),
-            max_ticks=8,
+            intervals={"browse_comment": 300, "reply_followup": 300, "verify_others": 300},
+            max_ticks=6,
             poll_sleep_sec=0.01,
             clock_fn=_clock,
         )
         self.assertTrue(res_d["ok"])
         self.assertGreaterEqual(res_d["executed"], 2)
-        # 两个账号都没发过评且无待抽检，因此只有 browse_comment 拉起了浏览器（verify_others/followup 均零弹窗跳过）
+        # 两个账号都没发过评且无待抽检，因此只有 browse_comment 真正执行搜索（verify_others/followup 直接跳过并顺延至下一个）
         self.assertIn("acc_1", created_sessions)
         self.assertIn("acc_2", created_sessions)
-        # 退出时全部常驻会话确定性关闭
+        # 退出时全部会话确定性关闭
         self.assertIn(("close", (), {}), created_sessions["acc_1"].calls)
 
-        # 测试崩溃自愈上限：连续崩溃超过 max_consecutive_crashes=2 后暂停该账号不再拉起
+        # 测试崩溃自愈上限：连续异常达到 max_consecutive_crashes=2 后暂停该账号调度
         crash_sess = _FakeXhsSession("acc_1", alive=False)
         crash_sess.search_keyword = mock.MagicMock(side_effect=RuntimeError("boom"))
         res_crash = run_serial_daemon(
             accounts=[accounts[0]],
             store=self.store,
             session_factory=lambda acc, **_kw: crash_sess,
-            auto_restart_browser=True,
-            max_consecutive_crashes=1,
-            interval_ranges={"browse_comment": (10, 10), "reply_followup": (99999, 99999), "verify_others": (99999, 99999)},
+            max_consecutive_crashes=2,
+            intervals={"browse_comment": 10, "reply_followup": 99999, "verify_others": 99999},
             max_ticks=6,
             poll_sleep_sec=0.01,
             clock_fn=lambda: fake_clock.__setitem__(0, fake_clock[0] + 100.0) or fake_clock[0],
         )
         self.assertTrue(res_crash["ok"])
+        self.assertEqual(crash_sess.search_keyword.call_count, 2)
 
-        report = self.store.build_status_report(accounts, source="xiaohongshu", daily_limit=10, now_ts=1000)
+        report = self.store.build_status_report(accounts, source="xiaohongshu", daily_limit=24, now_ts=1000)
         text = format_status_report(report)
         self.assertIn("对等账号状态", text)
+        self.assertNotIn("锁定待发", text)
         self.assertIn("acc_1", text)
 
 

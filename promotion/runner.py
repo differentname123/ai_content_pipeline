@@ -9,7 +9,6 @@ import argparse
 import json
 import os
 from pathlib import Path
-import random
 import sys
 import threading
 import time
@@ -37,16 +36,15 @@ from common.daemon import interruptible_sleep
 from platforms.xhs_actions import XhsBrowserSession, XhsClient
 from promotion.config import (
     ACCOUNTS,
-    AUTO_RESTART_BROWSER,
-    BROWSE_COMMENT_INTERVAL_RANGE,
+    BROWSE_COMMENT_INTERVAL_SEC,
     CONSECUTIVE_FOLDED_LIMIT,
-    CROSS_ACCOUNT_GAP_RANGE,
+    DAEMON_POLL_INTERVAL_SEC,
     DAILY_COMMENT_LIMIT_PER_ACCOUNT,
-    FOLLOWUP_INTERVAL_RANGE,
+    FOLLOWUP_INTERVAL_SEC,
     HEADLESS,
     MAX_CONSECUTIVE_BROWSER_CRASHES,
     PLATFORM,
-    VERIFY_INTERVAL_RANGE,
+    VERIFY_INTERVAL_SEC,
     VERIFY_MAX_PER_ROUND,
     VERIFY_MIN_AGE_SEC,
 )
@@ -78,10 +76,10 @@ TARGET_ACCOUNT = ""      # login / check_account 的目标 account_id（留空�
 
 # ==============================================================================
 
-_INTERVAL_RANGES: Dict[str, Tuple[int, int]] = {
-    "browse_comment": BROWSE_COMMENT_INTERVAL_RANGE,
-    "reply_followup": FOLLOWUP_INTERVAL_RANGE,
-    "verify_others": VERIFY_INTERVAL_RANGE,
+_TASK_INTERVALS: Dict[str, int] = {
+    "browse_comment": BROWSE_COMMENT_INTERVAL_SEC,
+    "reply_followup": FOLLOWUP_INTERVAL_SEC,
+    "verify_others": VERIFY_INTERVAL_SEC,
 }
 
 _TASK_LABELS: Dict[str, Tuple[str, str]] = {
@@ -120,43 +118,6 @@ def _resolve_account_entry(arg_val: str, accounts: Sequence[Dict[str, Any]] = tu
     if p.is_absolute() or os.sep in raw or "/" in raw:
         return p.name, raw
     return raw, str(DEFAULT_SESSION_ROOT / raw)
-
-
-def _should_skip_before_browser(
-    store: PromoStore,
-    account: Dict[str, Any],
-    task_name: str,
-    *,
-    platform: str,
-    daily_limit: int,
-    consecutive_folded_limit: int,
-    verify_min_age_sec: int,
-    now_ts: int,
-) -> Tuple[bool, str]:
-    aid = str(account.get("account_id") or "").strip()
-    require_quota = task_name in ("browse_comment", "reply_followup")
-    st = store.check_account_available(
-        account,
-        consecutive_folded_limit=consecutive_folded_limit,
-        daily_limit=daily_limit,
-        now_ts=now_ts,
-        require_comment_quota=require_quota,
-    )
-    if not st["allowed"]:
-        return True, st["reason"]
-    if task_name == "reply_followup" and store.count_sent_actions_by_account(aid, source=platform) == 0:
-        return True, "暂无历史已发评论"
-    if task_name == "verify_others":
-        pending = store.find_actions_to_verify_once(
-            aid,
-            source=platform,
-            min_age_sec=verify_min_age_sec,
-            limit=1,
-            now_ts=now_ts,
-        )
-        if not pending:
-            return True, "暂无待抽检他号评论"
-    return False, ""
 
 
 def _format_job_summary(task_name: str, aid: str, res: Dict[str, Any], elapsed_s: float) -> str:
@@ -201,9 +162,8 @@ def format_status_report(report: Dict[str, Any]) -> str:
         ),
         (
             "3. 评论动作统计: "
-            f"锁定待发={act_st.get('claimed', 0)} | "
             f"已发送={act_st.get('sent', 0)} | "
-            f"已失败停发={act_st.get('failed', 0)}"
+            f"已失败={act_st.get('failed', 0)}"
         ),
         (
             "4. 他号一次性抽检结果: "
@@ -318,22 +278,6 @@ def run_once(
             aid = acc["account_id"]
             kw = active_kws[acc_idx % len(active_kws)] if active_kws else ""
             for task_name in eff_tasks:
-                skip, skip_reason = _should_skip_before_browser(
-                    store,
-                    acc,
-                    task_name,
-                    platform=plat,
-                    daily_limit=daily_limit,
-                    consecutive_folded_limit=consecutive_folded_limit,
-                    verify_min_age_sec=verify_min_age_sec,
-                    now_ts=now,
-                )
-                if skip:
-                    res = {"ok": True, "task": task_name, "account_id": aid, "skipped": True, "skip_reason": "precheck", "message": skip_reason}
-                    results.append(res)
-                    logger.info(_format_job_summary(task_name, aid, res, 0.0))
-                    continue
-
                 if aid not in sessions:
                     sessions[aid] = (
                         session_factory(acc, headless=headless, playwright=pw_obj)
@@ -341,7 +285,6 @@ def run_once(
                         else XhsBrowserSession(acc["user_data_dir"], headless=headless, playwright=pw_obj)
                     )
                 t0 = time.monotonic()
-                sessions[aid].ensure_alive()
                 res = _execute_single_job(
                     task_name=task_name,
                     account=acc,
@@ -380,15 +323,13 @@ def run_serial_daemon(
     accounts: Sequence[Dict[str, Any]] = tuple(ACCOUNTS),
     dry_run: bool = False,
     headless: bool = HEADLESS,
-    auto_restart_browser: bool = AUTO_RESTART_BROWSER,
     max_consecutive_crashes: int = MAX_CONSECUTIVE_BROWSER_CRASHES,
-    interval_ranges: Optional[Dict[str, Tuple[int, int]]] = None,
-    cross_account_gap_range: Tuple[int, int] = CROSS_ACCOUNT_GAP_RANGE,
+    intervals: Optional[Dict[str, int]] = None,
     daily_limit: int = DAILY_COMMENT_LIMIT_PER_ACCOUNT,
     consecutive_folded_limit: int = CONSECUTIVE_FOLDED_LIMIT,
     verify_min_age_sec: int = VERIFY_MIN_AGE_SEC,
     verify_limit: int = VERIFY_MAX_PER_ROUND,
-    poll_sleep_sec: float = 10.0,
+    poll_sleep_sec: float = float(DAEMON_POLL_INTERVAL_SEC),
     max_ticks: int = 0,
     stop_event: Optional[threading.Event] = None,
     store: Optional[PromoStore] = None,
@@ -399,10 +340,10 @@ def run_serial_daemon(
     clock_fn: Callable[[], float] = time.time,
 ) -> Dict[str, Any]:
     """
-    单线程扁平串行守护调度：
-    - 把 N 个账号 × 3 个独立微流程展开为扁平定时任务列表；
-    - 每轮只执行最早到期且前置门禁通过的 1 个任务；
-    - 跨号切换自动留出呼吸间隙；浏览器异常崩溃支持有限次自动拉起自愈。
+    单线程极简扁平串行守护调度：
+    - N 个对等账号 × 3 个独立微流程展开为平铺任务列表；
+    - 每次轮询按顺序挑第 1 个到期且可执行的任务运行，跳过项直接顺延到下一项；
+    - 固定间隔重排，浏览器异常崩溃时自动按需重连（连续多次失败后暂停该号防死循环）。
     """
     logger = _get_logger()
     plat = str(platform or PLATFORM).strip().lower()
@@ -411,14 +352,13 @@ def run_serial_daemon(
         logger.warning(f"🚀 [推广守护] 平台 `{plat}` 没有启用账号，退出")
         return {"ok": False, "executed": 0}
 
-    eff_ranges = dict(_INTERVAL_RANGES)
-    if interval_ranges:
-        eff_ranges.update(interval_ranges)
+    eff_intervals = dict(_TASK_INTERVALS)
+    if intervals:
+        eff_intervals.update({k: int(v) for k, v in intervals.items()})
     eff_stop = stop_event or threading.Event()
     own_store = store is None
     eff_store = store or PromoStore()
 
-    base_now = float(clock_fn())
     jobs: List[Dict[str, Any]] = []
     kw_cursor: Dict[str, int] = {}
     crash_counts: Dict[str, int] = {}
@@ -429,27 +369,24 @@ def run_serial_daemon(
         kw_cursor[aid] = acc_idx
         crash_counts[aid] = 0
         browser_paused[aid] = False
-        for task_idx, task_name in enumerate(ALL_TASKS):
-            stagger_sec = acc_idx * 180 + task_idx * 45
+        for task_name in ALL_TASKS:
             jobs.append(
                 {
                     "account": acc,
                     "account_id": aid,
                     "task_name": task_name,
-                    "next_run_at": base_now + stagger_sec,
+                    "next_run_at": 0.0,
                 }
             )
 
     pw_cm = sync_playwright() if (session_factory is None and sync_playwright is not None) else None
     pw_obj = pw_cm.__enter__() if pw_cm is not None else None
     sessions: Dict[str, Any] = {}
-    last_browser_account = ""
-    last_browser_op_at = 0.0
     executed_count = 0
     ticks = 0
 
     logger.info(
-        f"🚀 [推广守护] 启动扁平串行调度 | 账号={len(enabled)}个 ({', '.join(a['account_id'] for a in enabled)}) "
+        f"🚀 [推广守护] 启动极简串行调度 | 账号={len(enabled)}个 ({', '.join(a['account_id'] for a in enabled)}) "
         f"| 任务数={len(jobs)} | headless={headless} | dry_run={dry_run}"
     )
 
@@ -459,108 +396,86 @@ def run_serial_daemon(
                 break
             ticks += 1
             now = float(clock_fn())
-            due = [j for j in jobs if now >= j["next_run_at"]]
-            if not due:
-                if not interruptible_sleep(poll_sleep_sec, stop_event=eff_stop, step=1.0):
-                    break
-                continue
+            ran_any = False
 
-            due.sort(key=lambda j: j["next_run_at"])
-            job = due[0]
-            aid = job["account_id"]
-            acc = job["account"]
-            task_name = job["task_name"]
-            rng = eff_ranges[task_name]
+            for job in jobs:
+                if now < job["next_run_at"]:
+                    continue
+                aid = job["account_id"]
+                acc = job["account"]
+                task_name = job["task_name"]
+                interval = max(1, int(eff_intervals[task_name]))
 
-            if browser_paused.get(aid):
-                job["next_run_at"] = now + random.uniform(rng[0], rng[1])
-                continue
-
-            skip, _skip_reason = _should_skip_before_browser(
-                eff_store,
-                acc,
-                task_name,
-                platform=plat,
-                daily_limit=daily_limit,
-                consecutive_folded_limit=consecutive_folded_limit,
-                verify_min_age_sec=verify_min_age_sec,
-                now_ts=int(now),
-            )
-            if skip:
-                job["next_run_at"] = now + random.uniform(rng[0], rng[1])
-                continue
-
-            if last_browser_account and last_browser_account != aid:
-                min_gap = random.uniform(cross_account_gap_range[0], cross_account_gap_range[1])
-                if now - last_browser_op_at < min_gap:
-                    job["next_run_at"] = last_browser_op_at + min_gap
+                if browser_paused.get(aid):
+                    job["next_run_at"] = now + interval
                     continue
 
-            try:
-                sess = sessions.get(aid)
-                if sess is not None and not sess.is_alive():
-                    if not auto_restart_browser:
-                        browser_paused[aid] = True
-                        logger.error(f"🛑 [{aid}] 浏览器被异常关闭且未开启自动拉起，已暂停该账号调度")
-                        job["next_run_at"] = now + random.uniform(rng[0], rng[1])
-                        continue
-                    crash_counts[aid] += 1
-                    if crash_counts[aid] > max(1, int(max_consecutive_crashes)):
-                        browser_paused[aid] = True
-                        logger.error(
-                            f"🛑 [{aid}] 浏览器连续异常重启超过 {max_consecutive_crashes} 次，"
-                            "为防止反复弹窗已熔断暂停该账号"
-                        )
-                        job["next_run_at"] = now + random.uniform(rng[0], rng[1])
-                        continue
-                    logger.warning(f"♻️ [{aid}] 检测到常驻浏览器已关闭/崩溃，正在自动拉起恢复 (第 {crash_counts[aid]} 次)...")
-
-                if sess is None:
-                    sess = (
+                if aid not in sessions:
+                    sessions[aid] = (
                         session_factory(acc, headless=headless, playwright=pw_obj)
                         if session_factory is not None
                         else XhsBrowserSession(acc["user_data_dir"], headless=headless, playwright=pw_obj)
                     )
-                    sessions[aid] = sess
-
-                sess.ensure_alive()
 
                 kw = ""
                 if task_name == "browse_comment":
                     active_kws = eff_store.get_active_keywords()
                     if active_kws:
                         kw = active_kws[kw_cursor[aid] % len(active_kws)]
-                        kw_cursor[aid] += 1
 
                 t0 = time.monotonic()
-                res = _execute_single_job(
-                    task_name=task_name,
-                    account=acc,
-                    session=sess,
-                    store=eff_store,
-                    keyword=kw,
-                    dry_run=dry_run,
-                    daily_limit=daily_limit,
-                    consecutive_folded_limit=consecutive_folded_limit,
-                    verify_min_age_sec=verify_min_age_sec,
-                    verify_limit=verify_limit,
-                    card_llm_fn=card_llm_fn,
-                    reply_llm_fn=reply_llm_fn,
-                    followup_llm_fn=followup_llm_fn,
-                    now_ts=int(now),
-                )
+                try:
+                    res = _execute_single_job(
+                        task_name=task_name,
+                        account=acc,
+                        session=sessions[aid],
+                        store=eff_store,
+                        keyword=kw,
+                        dry_run=dry_run,
+                        daily_limit=daily_limit,
+                        consecutive_folded_limit=consecutive_folded_limit,
+                        verify_min_age_sec=verify_min_age_sec,
+                        verify_limit=verify_limit,
+                        card_llm_fn=card_llm_fn,
+                        reply_llm_fn=reply_llm_fn,
+                        followup_llm_fn=followup_llm_fn,
+                        now_ts=int(now),
+                    )
+                except KeyboardInterrupt:
+                    raise
+                except Exception as exc:
+                    crash_counts[aid] += 1
+                    if crash_counts[aid] >= max(1, int(max_consecutive_crashes)):
+                        browser_paused[aid] = True
+                        logger.error(f"🛑 [{aid}] 连续异常 {crash_counts[aid]} 次，已暂停该账号调度: {exc}")
+                    else:
+                        logger.exception(f"❌ [串行调度] 任务 ({aid}, {task_name}) 异常（第 {crash_counts[aid]} 次）: {exc}")
+                    job["next_run_at"] = float(clock_fn()) + interval
+                    continue
+
+                if res.get("skipped"):
+                    job["next_run_at"] = now + interval
+                    continue
+
+                if task_name == "browse_comment" and kw:
+                    kw_cursor[aid] += 1
                 executed_count += 1
-                last_browser_account = aid
-                last_browser_op_at = float(clock_fn())
-                if res.get("error_code") not in ("BROWSER_ERROR", "LOCK_TIMEOUT"):
+                if res.get("error_code") == "BROWSER_ERROR":
+                    crash_counts[aid] += 1
+                    if crash_counts[aid] >= max(1, int(max_consecutive_crashes)):
+                        browser_paused[aid] = True
+                        logger.error(f"🛑 [{aid}] 浏览器连续错误 {crash_counts[aid]} 次，已暂停该账号调度")
+                else:
                     crash_counts[aid] = 0
+
+                job["next_run_at"] = float(clock_fn()) + interval
                 logger.info(_format_job_summary(task_name, aid, res, time.monotonic() - t0))
-            except KeyboardInterrupt:
+                ran_any = True
                 break
-            except Exception as exc:
-                logger.exception(f"❌ [串行调度] 任务 ({aid}, {task_name}) 发生未预期异常（已隔离保护）: {exc}")
-            finally:
-                job["next_run_at"] = float(clock_fn()) + random.uniform(rng[0], rng[1])
+
+            if not ran_any:
+                if not interruptible_sleep(poll_sleep_sec, stop_event=eff_stop, step=1.0):
+                    break
 
         return {"ok": True, "executed": executed_count}
     except KeyboardInterrupt:

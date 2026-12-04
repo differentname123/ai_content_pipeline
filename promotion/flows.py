@@ -11,13 +11,11 @@ import time
 from typing import Any, Callable, Dict, Optional
 
 from common.common_utils import setup_logger
-from common.post_utils import get_unified_post_text
 from platforms.xhs_actions import build_xhs_note_url, parse_xhs_note_url
 from promotion.brain import decide_followup_reply, decide_note_comment, pick_cards_to_open
 from promotion.config import (
     CONSECUTIVE_FOLDED_LIMIT,
     DAILY_COMMENT_LIMIT_PER_ACCOUNT,
-    INCREMENTAL_COMMENT_MIN_DELTA,
     OPEN_NOTES_PER_ROUND,
     PLATFORM,
     READ_COMMENTS_LIMIT,
@@ -71,7 +69,6 @@ def run_browse_comment_flow(
     max_comments: int = READ_COMMENTS_LIMIT,
     daily_limit: int = DAILY_COMMENT_LIMIT_PER_ACCOUNT,
     consecutive_folded_limit: int = CONSECUTIVE_FOLDED_LIMIT,
-    incremental_min_delta: int = INCREMENTAL_COMMENT_MIN_DELTA,
     card_llm_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
     reply_llm_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
     now_ts: Optional[int] = None,
@@ -134,19 +131,12 @@ def run_browse_comment_flow(
         }
 
     cards = list(s_res.get("items") or [])
-    kw_map = {str(c.get("note_id") or ""): [eff_kw] for c in cards if c.get("note_id")}
-    store.save_search_cards_to_raw_posts(cards, kw_map, source=plat)
-
     candidates = []
     for c in cards:
         nid = str(c.get("note_id") or "").strip()
         if not nid:
             continue
-        skip, _why = store.should_skip_card(
-            f"{plat}:{nid}",
-            current_comment_count=int(c.get("comment_count") or 0),
-            incremental_min_delta=incremental_min_delta,
-        )
+        skip, _why = store.should_skip_card(f"{plat}:{nid}")
         if not skip:
             candidates.append(c)
 
@@ -216,7 +206,6 @@ def run_browse_comment_flow(
             summary["opened"] += 1
             detail = det_res["detail"]
             visible_cids = det_res.get("visible_comment_ids")
-            store.save_note_detail_to_raw_posts(detail, search_keywords=[eff_kw], source=plat)
 
             dec = decide_note_comment(
                 detail,
@@ -238,30 +227,18 @@ def run_browse_comment_flow(
                 "post_key": pk,
                 "post_url": str(detail.get("note_url") or card.get("note_url") or ""),
                 "post_title": str(detail.get("title") or card.get("title") or "").strip(),
+                "post_body": str(detail.get("desc") or "").strip(),
                 "platform_extra": {
                     "xsec_token": str(detail.get("xsec_token") or card.get("xsec_token") or "").strip(),
                     "xsec_source": str(detail.get("xsec_source") or "pc_search").strip(),
                     "search_keywords": [eff_kw],
                 },
             }
-            cmt_count = len(detail.get("comments") or [])
             chosen = dec.get("reply")
             if chosen is None:
                 store.record_post_skipped(
                     post_meta,
-                    comments_count=cmt_count,
                     reason=dec.get("post_decision_reason") or "大模型判断暂不回复",
-                    skipped_target_ids=list(dec.get("judge_cids") or []) + ["__post__"],
-                    decision_logs=[
-                        {
-                            "at": now,
-                            "stage": "deep_gen_summary",
-                            "target_type": "post",
-                            "target_comment_id": "",
-                            "passed": False,
-                            "reason": dec.get("post_decision_reason") or "大模型判断暂不回复",
-                        }
-                    ],
                     now_ts=now,
                 )
                 continue
@@ -280,28 +257,6 @@ def run_browse_comment_flow(
                     _mark_session_cooldown_if_needed(store, aid, c_res)
                 break
 
-            claimed = store.claim_proactive_action(
-                post_meta,
-                chosen,
-                aid,
-                comments_count=cmt_count,
-                decision_logs=[
-                    {
-                        "at": now,
-                        "stage": "deep_gen",
-                        "target_type": chosen["target_type"],
-                        "target_comment_id": chosen["target_comment_id"],
-                        "passed": True,
-                        "template_id": chosen.get("template_id", ""),
-                        "reason": chosen.get("reason", ""),
-                    }
-                ],
-                scan_note=dec.get("post_decision_reason") or chosen.get("reason", ""),
-                now_ts=now,
-            )
-            if claimed is None:
-                continue
-
             c_res = session.comment_on_current_note(
                 chosen["text"],
                 note_id=nid,
@@ -309,21 +264,24 @@ def run_browse_comment_flow(
                 dry_run=False,
             )
             after_ts = int(now_ts) if now_ts is not None else int(time.time())
-            if c_res.get("ok"):
-                cid = str(c_res.get("comment_id") or "")
-                store.mark_action_sent(pk, claimed["action_id"], account_id=aid, comment_id=cid, sent_at=after_ts)
+            ok_sent = bool(c_res.get("ok"))
+            cid = str(c_res.get("comment_id") or "")
+            store.record_comment_action(
+                post_meta,
+                chosen,
+                aid,
+                ok=ok_sent,
+                comment_id=cid,
+                error_code=str(c_res.get("error_code") or ""),
+                error_message=str(c_res.get("message") or ""),
+                scan_note=dec.get("post_decision_reason") or chosen.get("reason", ""),
+                now_ts=after_ts,
+            )
+            if ok_sent:
                 summary["sent"] += 1
                 tag = "主帖" if chosen["target_type"] == "post" else "指定评"
                 logger.info(f'📤 [搜看评] ✅ [{aid}|{tag}] 《{post_meta["post_title"] or pk}》 -> "{chosen["text"]}" (cid={cid})')
             else:
-                store.mark_action_failed(
-                    pk,
-                    claimed["action_id"],
-                    account_id=aid,
-                    error_code=str(c_res.get("error_code") or ""),
-                    error_message=str(c_res.get("message") or ""),
-                    now_ts=after_ts,
-                )
                 if _mark_session_cooldown_if_needed(store, aid, c_res):
                     summary["ok"] = False
                     summary["message"] = c_res.get("message", "")
@@ -373,7 +331,7 @@ def run_followup_flow(
             "failed": 0,
         }
 
-    if store.count_sent_actions_by_account(aid, source=plat) == 0:
+    if st.get("total_sent", 0) == 0:
         return {
             "ok": True,
             "task": "reply_followup",
@@ -433,9 +391,8 @@ def run_followup_flow(
         summary["checked"] += 1
         orig_item_id = str(parent_action.get("item_id") or "").strip()
         orig_item = store.get_item(orig_item_id) if orig_item_id else None
-        raw_post = store.get_raw_post(plat, promo_post.get("post_id", ""))
         post_title = str(promo_post.get("post_title") or notif.get("note_title") or "")
-        post_body = get_unified_post_text(raw_post, include_comments=False).strip() if raw_post else ""
+        post_body = str(promo_post.get("post_body") or "").strip()
 
         dec = decide_followup_reply(
             notif,
@@ -455,14 +412,6 @@ def run_followup_flow(
             store.record_followup_skipped(
                 pk,
                 handled_comment_id=reply_cid,
-                decision_log={
-                    "at": now,
-                    "stage": "followup",
-                    "target_type": "comment",
-                    "target_comment_id": reply_cid,
-                    "passed": False,
-                    "reason": dec.get("reason") or "无需继续回复",
-                },
                 now_ts=now,
             )
             continue
@@ -483,7 +432,18 @@ def run_followup_flow(
                 _mark_session_cooldown_if_needed(store, aid, r_res)
             break
 
-        claimed = store.claim_followup_action(
+        r_res = session.reply_notification_row(
+            int(notif.get("row_index") or 0),
+            str(notif.get("from_nickname") or ""),
+            dec["text"],
+            note_id=str(notif.get("note_id") or promo_post.get("post_id") or ""),
+            reply_to_comment_id=reply_cid,
+            dry_run=False,
+        )
+        after_ts = int(now_ts) if now_ts is not None else int(time.time())
+        ok_sent = bool(r_res.get("ok"))
+        cid = str(r_res.get("comment_id") or "")
+        store.record_followup_action(
             pk,
             handled_comment_id=reply_cid,
             action_dict={
@@ -496,42 +456,16 @@ def run_followup_flow(
                 "reason": dec.get("reason", ""),
             },
             account_id=aid,
-            decision_log={
-                "at": now,
-                "stage": "followup",
-                "target_type": "comment",
-                "target_comment_id": reply_cid,
-                "passed": True,
-                "reason": dec.get("reason", ""),
-            },
-            now_ts=now,
+            ok=ok_sent,
+            comment_id=cid,
+            error_code=str(r_res.get("error_code") or ""),
+            error_message=str(r_res.get("message") or ""),
+            now_ts=after_ts,
         )
-        if claimed is None:
-            continue
-
-        r_res = session.reply_notification_row(
-            int(notif.get("row_index") or 0),
-            str(notif.get("from_nickname") or ""),
-            dec["text"],
-            note_id=str(notif.get("note_id") or promo_post.get("post_id") or ""),
-            reply_to_comment_id=reply_cid,
-            dry_run=False,
-        )
-        after_ts = int(now_ts) if now_ts is not None else int(time.time())
-        if r_res.get("ok"):
-            cid = str(r_res.get("comment_id") or "")
-            store.mark_action_sent(pk, claimed["action_id"], account_id=aid, comment_id=cid, sent_at=after_ts)
+        if ok_sent:
             summary["sent"] += 1
             logger.info(f'💬 [通知追问] ✅ [{aid}] 回复「{notif.get("from_nickname") or "网友"}」 -> "{dec["text"]}" (cid={cid})')
         else:
-            store.mark_action_failed(
-                pk,
-                claimed["action_id"],
-                account_id=aid,
-                error_code=str(r_res.get("error_code") or ""),
-                error_message=str(r_res.get("message") or ""),
-                now_ts=after_ts,
-            )
             if _mark_session_cooldown_if_needed(store, aid, r_res):
                 summary["ok"] = False
                 summary["message"] = r_res.get("message", "")

@@ -2,12 +2,9 @@
 """
 推广工作台极简 2 表仓储 (`promotion/store.py`)
 ==============================================
-仅维护 2 张推广专属集合 + 统一账号冷却护栏：
+仅维护 2 张推广专属集合 + 统一账号冷却护栏（完全独立，不写公共原帖库）：
 1. `promo_items` : 待推广商品/服务选品库（`keywords` 由上游直接提供）
-2. `promo_posts` : 一帖一行推广总台账（卡面筛选、决策留因、动作状态与一次性抽检可见性）
-
-公共原帖库 `harvested_social_posts` 仅保留客观原帖与评论数据（通过
-`HarvestedPostManager.upsert_posts` 非破坏性回写合并，绝不写入任何推广专属字段）。
+2. `promo_posts` : 一帖一行推广总台账（卡面筛选、正文字段、动作记录与一次性抽检）
 """
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -16,20 +13,16 @@ import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import uuid
 
-from pymongo import ASCENDING, DESCENDING, UpdateOne
+from pymongo import ASCENDING, DESCENDING
 
-from common.common_utils import PROJECT_ROOT, normalize_and_enrich_post_schema
+from common.common_utils import PROJECT_ROOT
 from common.mongo_db.mongo_base import gen_db_object
-from common.mongo_db.mongo_manager import HarvestedPostManager
-from platforms.harvesters.base_harvester import NEW_HARVESTED_COLLECTION_NAME
 from platforms.harvesters.runtime_guards import BurnerHealthGuard
-from platforms.xhs_actions import to_standard_post
 from promotion.config import CONSECUTIVE_FOLDED_LIMIT, RISK_COOLDOWN_SEC
 
 DEFAULT_IMAGE_STORE_DIR = PROJECT_ROOT / "promotion" / "data" / "item_images"
 
 _BJ_TZ = timezone(timedelta(hours=8))
-_ACTIVE_ACTION_STATUSES = frozenset({"ready", "claimed", "sent"})
 
 
 def create_promo_account_guard(
@@ -196,37 +189,6 @@ def make_action(
     }
 
 
-class _PyMongoDbAdapter:
-    """将 PyMongo Database 最小适配给 `HarvestedPostManager` 复用，消除双套合并逻辑。"""
-
-    def __init__(self, pymongo_db: Any) -> None:
-        self.db = pymongo_db
-
-    def get_collection(self, name: str) -> Any:
-        return self.db[name]
-
-    def create_index(self, name: str, keys: Any, unique: bool = False) -> None:
-        self.db[name].create_index(keys, unique=unique)
-
-    def find_many(self, name: str, query: Any = None, projection: Any = None, limit: int = 0, sort: Any = None) -> List[Dict[str, Any]]:
-        cur = self.db[name].find(query or {}, projection)
-        if sort:
-            cur = cur.sort(sort)
-        if limit and limit > 0:
-            cur = cur.limit(limit)
-        return list(cur)
-
-    def bulk_upsert(self, name: str, data_list: Sequence[Dict[str, Any]], unique_key_field: Any) -> None:
-        keys = unique_key_field if isinstance(unique_key_field, list) else [unique_key_field]
-        ops = []
-        for item in data_list:
-            upd = dict(item)
-            q = {k: upd.pop(k) for k in keys}
-            ops.append(UpdateOne(q, {"$set": upd}, upsert=True))
-        if ops:
-            self.db[name].bulk_write(ops, ordered=False)
-
-
 class PromoStore:
     """推广工作台极简 2 表仓储（`promo_items` + `promo_posts`）。"""
 
@@ -235,16 +197,12 @@ class PromoStore:
         db: Optional[Any] = None,
         *,
         collection_prefix: str = "promo_",
-        posts_collection: str = NEW_HARVESTED_COLLECTION_NAME,
         cooldown_guard: Optional[BurnerHealthGuard] = None,
     ) -> None:
         self.db = db if db is not None else gen_db_object().db
         self.collection_prefix = str(collection_prefix or "promo_")
-        self.raw_posts_name = str(posts_collection or NEW_HARVESTED_COLLECTION_NAME)
-        self.raw_posts = self.db[self.raw_posts_name]
         self.items = self.db[f"{self.collection_prefix}items"]
         self.posts = self.db[f"{self.collection_prefix}posts"]
-        self._harvest_mgr = HarvestedPostManager(_PyMongoDbAdapter(self.db), collection_name=self.raw_posts_name)
         self.cooldown_guard = cooldown_guard or create_promo_account_guard()
         self._ensure_indexes()
 
@@ -379,14 +337,8 @@ class PromoStore:
         return kws
 
     # ------------------------------------------------------------------
-    # 2. 公共原帖库读写与台账去重
+    # 2. 推广台账读写与去重
     # ------------------------------------------------------------------
-    def get_raw_post(self, source: str, post_id: str) -> Optional[Dict[str, Any]]:
-        return self.raw_posts.find_one(
-            {"source": str(source).strip().lower(), "post_id": str(post_id).strip()},
-            {"_id": 0},
-        )
-
     def get_promo_post(self, post_key: str) -> Optional[Dict[str, Any]]:
         return self.posts.find_one({"post_key": str(post_key).strip()}, {"_id": 0})
 
@@ -400,13 +352,11 @@ class PromoStore:
             "post_id": pid,
             "post_url": str(post_meta.get("post_url") or "").strip(),
             "post_title": str(post_meta.get("post_title") or "").strip(),
+            "post_body": str(post_meta.get("post_body") or "").strip(),
             "platform_extra": dict(post_meta.get("platform_extra") or {}),
             "scan_status": "skipped",
             "scan_note": "",
-            "comments_count_at_scan": 0,
-            "decision_logs": [],
             "actions": [],
-            "skipped_target_ids": [],
             "followup_handled_ids": [],
             "created_at": now,
             "updated_at": now,
@@ -416,101 +366,28 @@ class PromoStore:
         return pk, existing
 
     def has_proactive_comment(self, post_key: str) -> bool:
-        """只要任意账号已占坑(claimed)或已发出(sent)主动评论，全系统不再对该帖主动评论。"""
+        """只要任意账号已尝试或发出主动评论，全系统不再对该帖主动评论。"""
         doc = self.get_promo_post(post_key)
         if not doc:
             return False
         for act in doc.get("actions") or []:
             if not isinstance(act, dict):
                 continue
-            if not str(act.get("parent_action_id") or "").strip() and act.get("status") in ("claimed", "sent"):
+            if not str(act.get("parent_action_id") or "").strip() and act.get("status") in ("sent", "failed", "claimed"):
                 return True
         return False
 
-    def should_skip_card(
-        self,
-        post_key: str,
-        current_comment_count: int = 0,
-        *,
-        incremental_min_delta: int = 5,
-    ) -> Tuple[bool, str]:
-        if self.has_proactive_comment(post_key):
-            return True, "已有主动评论记录"
+    def should_skip_card(self, post_key: str) -> Tuple[bool, str]:
         doc = self.get_promo_post(post_key)
         if doc is None:
             return False, ""
+        if self.has_proactive_comment(post_key):
+            return True, "已有主动评论记录"
         if doc.get("card_screen_passed") is False:
             return True, "卡面历史判定无潜力"
         if doc.get("scan_status") == "skipped":
-            prev_cnt = int(doc.get("comments_count_at_scan") or 0)
-            if int(current_comment_count or 0) - prev_cnt < max(1, int(incremental_min_delta)):
-                return True, "此前已跳过且评论无显著增量"
+            return True, "此前已跳过"
         return False, ""
-
-    def save_search_cards_to_raw_posts(
-        self,
-        cards: Sequence[Dict[str, Any]],
-        kw_by_note_id: Dict[str, List[str]],
-        *,
-        source: str = "xiaohongshu",
-    ) -> Dict[str, int]:
-        """将搜索列表卡片非破坏性写入公共原帖库（标为 detail_fetched=False，绝不覆盖已有正文和评论）。"""
-        src = str(source or "xiaohongshu").strip().lower()
-        std_cards: List[Dict[str, Any]] = []
-        for c in cards or []:
-            if not isinstance(c, dict):
-                continue
-            nid = str(c.get("note_id") or c.get("post_id") or "").strip()
-            if not nid:
-                continue
-            raw_note = dict(c)
-            raw_note["detail_fetched"] = False
-            std = normalize_and_enrich_post_schema(
-                to_standard_post(
-                    raw_note,
-                    search_keywords=kw_by_note_id.get(nid, []),
-                    sub_source_id=src,
-                    sub_source_name="小红书" if src == "xiaohongshu" else src,
-                ),
-                download_media=False,
-            )
-            std_cards.append(std)
-        if not std_cards:
-            return {"total": 0, "new": 0, "updated": 0}
-        res = self._harvest_mgr.upsert_posts(std_cards)
-        return {
-            "total": int((res or {}).get("total") or len(std_cards)),
-            "new": int((res or {}).get("new_count") or (res or {}).get("new") or 0),
-            "updated": int((res or {}).get("updated_count") or (res or {}).get("updated") or 0),
-        }
-
-    def save_note_detail_to_raw_posts(
-        self,
-        raw_note: Dict[str, Any],
-        *,
-        search_keywords: Sequence[str] = (),
-        source: str = "xiaohongshu",
-    ) -> bool:
-        """将点开弹窗读到的完整正文与评论非破坏性写入公共原帖库。"""
-        if not isinstance(raw_note, dict):
-            return False
-        nid = str(raw_note.get("note_id") or "").strip()
-        if not nid:
-            return False
-        src = str(source or "xiaohongshu").strip().lower()
-        payload = dict(raw_note)
-        payload["detail_fetched"] = True
-        std = normalize_and_enrich_post_schema(
-            to_standard_post(
-                payload,
-                search_keywords=list(search_keywords or ()),
-                sub_source_id=src,
-                sub_source_name="小红书" if src == "xiaohongshu" else src,
-            ),
-            download_media=False,
-        )
-        res = self._harvest_mgr.upsert_posts([std])
-        return bool(res and int(res.get("total") or 0) > 0)
 
     def save_card_screen_result(
         self,
@@ -530,24 +407,6 @@ class PromoStore:
         passed = clean_dec != "reject"
         eff_priority = int(priority) if (passed and isinstance(priority, int) and priority > 0) else None
         clean_reason = str(reason or "").strip()
-
-        card_entry = {
-            "at": now,
-            "decision": clean_dec,
-            "passed": passed,
-            "priority": eff_priority,
-            "reason": clean_reason,
-        }
-        decision_entry = {
-            "at": now,
-            "stage": "card_screen",
-            "target_type": "post",
-            "target_comment_id": "",
-            "decision": clean_dec,
-            "passed": passed,
-            "priority": eff_priority,
-            "reason": clean_reason,
-        }
 
         sets: Dict[str, Any] = {
             "card_screen_decision": clean_dec,
@@ -572,165 +431,83 @@ class PromoStore:
                 sets["scan_status"] = "card_kept"
                 sets["scan_note"] = clean_reason or ("卡面预筛保留" if clean_dec == "keep" else "卡面无法判定默认保留")
 
-        self.posts.update_one(
-            {"post_key": pk},
-            {
-                "$set": sets,
-                "$push": {
-                    "card_screen_history": card_entry,
-                    "decision_logs": decision_entry,
-                },
-            },
-        )
+        self.posts.update_one({"post_key": pk}, {"$set": sets})
         return self.get_promo_post(pk) or existing
 
     # ------------------------------------------------------------------
-    # 3. 发评占坑（领即不可逆）与跳过留因
+    # 3. 评论结果直记与跳过留因
     # ------------------------------------------------------------------
-    def claim_proactive_action(
+    def record_comment_action(
         self,
         post_meta: Dict[str, Any],
         action_dict: Dict[str, Any],
         account_id: str,
         *,
-        comments_count: int = 0,
-        decision_logs: Sequence[Dict[str, Any]] = (),
-        skipped_target_ids: Sequence[str] = (),
+        ok: bool,
+        comment_id: str = "",
+        error_code: str = "",
+        error_message: str = "",
         scan_note: str = "",
         now_ts: Optional[int] = None,
-    ) -> Optional[Dict[str, Any]]:
-        """发送主动评论前立即锁定为 `claimed`；若该帖已被任何账号占坑或发出则返回 `None`。"""
+    ) -> Dict[str, Any]:
+        """直接落库一次主动评论或指定回复结果（成功记 sent，失败记 failed）。"""
         now = int(now_ts if now_ts is not None else time.time())
         pk, existing = self._ensure_post_skeleton(post_meta, now)
-        if self.has_proactive_comment(pk):
-            return None
-
         act = make_action(
             **{
                 **dict(action_dict),
                 "parent_action_id": "",
-                "status": "claimed",
+                "status": "sent" if ok else "failed",
                 "sent_by_account": str(account_id),
+                "sent_at": now if ok else 0,
+                "sent_comment_id": str(comment_id or "") if ok else "",
+                "error_code": "" if ok else str(error_code or ""),
+                "error_message": "" if ok else str(error_message or ""),
+                "visibility": "unchecked",
                 "created_at": now,
                 "updated_at": now,
             }
         )
+        new_status = "matched" if ok else ("matched" if existing.get("scan_status") == "matched" else "skipped")
         sets: Dict[str, Any] = {
-            "scan_status": "matched",
-            "scan_note": str(scan_note or act.get("reason") or "已锁定待发"),
-            "comments_count_at_scan": max(int(comments_count or 0), int(existing.get("comments_count_at_scan") or 0)),
+            "scan_status": new_status,
+            "scan_note": str(scan_note or act.get("reason") or ("已发送" if ok else error_message or "发送失败")),
             "updated_at": now,
         }
         if post_meta.get("post_url"):
             sets["post_url"] = str(post_meta["post_url"])
         if post_meta.get("post_title"):
             sets["post_title"] = str(post_meta["post_title"])
+        if post_meta.get("post_body"):
+            sets["post_body"] = str(post_meta["post_body"])
         if post_meta.get("platform_extra"):
             sets["platform_extra"] = dict(post_meta["platform_extra"])
 
-        push_ops: Dict[str, Any] = {"actions": act}
-        clean_logs = [dict(lg) for lg in decision_logs if isinstance(lg, dict)]
-        if clean_logs:
-            push_ops["decision_logs"] = {"$each": clean_logs}
-
-        upd: Dict[str, Any] = {"$set": sets, "$push": push_ops}
-        clean_skips = clean_str_list(skipped_target_ids)
-        if clean_skips:
-            upd["$addToSet"] = {"skipped_target_ids": {"$each": clean_skips}}
-
-        res = self.posts.update_one(
-            {
-                "post_key": pk,
-                "actions": {"$not": {"$elemMatch": {"parent_action_id": "", "status": {"$in": ["claimed", "sent"]}}}},
-            },
-            upd,
-        )
-        return act if res.matched_count > 0 else None
+        self.posts.update_one({"post_key": pk}, {"$set": sets, "$push": {"actions": act}})
+        return act
 
     def record_post_skipped(
         self,
         post_meta: Dict[str, Any],
         *,
-        comments_count: int = 0,
         reason: str = "",
-        skipped_target_ids: Sequence[str] = (),
-        decision_logs: Sequence[Dict[str, Any]] = (),
         now_ts: Optional[int] = None,
     ) -> None:
         now = int(now_ts if now_ts is not None else time.time())
         pk, existing = self._ensure_post_skeleton(post_meta, now)
-        has_valid = any(a.get("status") in ("claimed", "sent") for a in (existing.get("actions") or []))
+        has_valid = any(a.get("status") in ("sent", "claimed") for a in (existing.get("actions") or []))
         sets: Dict[str, Any] = {
             "scan_status": "matched" if has_valid else "skipped",
             "scan_note": str(reason or "暂不评论"),
-            "comments_count_at_scan": max(int(comments_count or 0), int(existing.get("comments_count_at_scan") or 0)),
             "updated_at": now,
         }
         if post_meta.get("post_url"):
             sets["post_url"] = str(post_meta["post_url"])
         if post_meta.get("post_title"):
             sets["post_title"] = str(post_meta["post_title"])
-
-        upd: Dict[str, Any] = {"$set": sets}
-        clean_logs = [dict(lg) for lg in decision_logs if isinstance(lg, dict)]
-        if clean_logs:
-            upd["$push"] = {"decision_logs": {"$each": clean_logs}}
-        clean_skips = clean_str_list(skipped_target_ids)
-        if clean_skips:
-            upd["$addToSet"] = {"skipped_target_ids": {"$each": clean_skips}}
-        self.posts.update_one({"post_key": pk}, upd)
-
-    def mark_action_sent(
-        self,
-        post_key: str,
-        action_id: str,
-        *,
-        account_id: str,
-        comment_id: str = "",
-        sent_at: Optional[int] = None,
-    ) -> None:
-        ts = int(sent_at if sent_at is not None else time.time())
-        self.posts.update_one(
-            {"post_key": str(post_key), "actions.action_id": str(action_id)},
-            {
-                "$set": {
-                    "actions.$.status": "sent",
-                    "actions.$.sent_by_account": str(account_id),
-                    "actions.$.sent_comment_id": str(comment_id or ""),
-                    "actions.$.sent_at": ts,
-                    "actions.$.error_code": "",
-                    "actions.$.error_message": "",
-                    "actions.$.visibility": "unchecked",
-                    "actions.$.updated_at": ts,
-                    "updated_at": ts,
-                }
-            },
-        )
-
-    def mark_action_failed(
-        self,
-        post_key: str,
-        action_id: str,
-        *,
-        account_id: str = "",
-        error_code: str = "",
-        error_message: str = "",
-        now_ts: Optional[int] = None,
-    ) -> None:
-        now = int(now_ts if now_ts is not None else time.time())
-        sets: Dict[str, Any] = {
-            "actions.$.status": "failed",
-            "actions.$.error_code": str(error_code or ""),
-            "actions.$.error_message": str(error_message or ""),
-            "actions.$.updated_at": now,
-            "updated_at": now,
-        }
-        if account_id:
-            sets["actions.$.sent_by_account"] = str(account_id)
-        self.posts.update_one(
-            {"post_key": str(post_key), "actions.action_id": str(action_id)},
-            {"$set": sets},
-        )
+        if post_meta.get("post_body"):
+            sets["post_body"] = str(post_meta["post_body"])
+        self.posts.update_one({"post_key": pk}, {"$set": sets})
 
     def get_recent_template_usage(self, *, source: str = "", limit_posts: int = 100) -> Dict[str, int]:
         query: Dict[str, Any] = {}
@@ -755,18 +532,6 @@ class PromoStore:
     # ------------------------------------------------------------------
     # 4. 通知追问匹配与记录
     # ------------------------------------------------------------------
-    def count_sent_actions_by_account(self, account_id: str, *, source: str = "xiaohongshu") -> int:
-        src = str(source or "xiaohongshu").strip().lower()
-        aid = str(account_id or "").strip()
-        if not aid:
-            return 0
-        cnt = 0
-        for doc in self.posts.find({"source": src, "actions.sent_by_account": aid}, {"_id": 0, "actions": 1}):
-            for act in doc.get("actions") or []:
-                if act.get("sent_by_account") == aid and act.get("status") == "sent":
-                    cnt += 1
-        return cnt
-
     def find_parent_action_by_comment_id(
         self,
         account_id: str,
@@ -803,70 +568,70 @@ class PromoStore:
         if cid in set(doc.get("followup_handled_ids") or []):
             return True
         for act in doc.get("actions") or []:
-            if act.get("target_comment_id") == cid and act.get("status") in ("claimed", "sent"):
+            if act.get("target_comment_id") == cid and act.get("status") in ("sent", "failed", "claimed"):
                 return True
         return False
 
-    def claim_followup_action(
+    def record_followup_action(
         self,
         post_key: str,
         *,
         handled_comment_id: str,
         action_dict: Dict[str, Any],
         account_id: str,
-        decision_log: Optional[Dict[str, Any]] = None,
+        ok: bool,
+        comment_id: str = "",
+        error_code: str = "",
+        error_message: str = "",
         now_ts: Optional[int] = None,
-    ) -> Optional[Dict[str, Any]]:
+    ) -> Dict[str, Any]:
+        """直接落库通知行内回复结果，并标记该追问已处理。"""
         now = int(now_ts if now_ts is not None else time.time())
         pk = str(post_key).strip()
         cid = str(handled_comment_id or "").strip()
-        if not cid or self.is_followup_handled(pk, cid):
-            return None
-
         act = make_action(
             **{
                 **dict(action_dict),
                 "target_type": "comment",
                 "target_comment_id": cid,
-                "status": "claimed",
+                "status": "sent" if ok else "failed",
                 "sent_by_account": str(account_id),
+                "sent_at": now if ok else 0,
+                "sent_comment_id": str(comment_id or "") if ok else "",
+                "error_code": "" if ok else str(error_code or ""),
+                "error_message": "" if ok else str(error_message or ""),
+                "visibility": "unchecked",
                 "created_at": now,
                 "updated_at": now,
             }
         )
-        push_ops: Dict[str, Any] = {"actions": act}
-        if decision_log:
-            push_ops["decision_logs"] = dict(decision_log)
-
-        res = self.posts.update_one(
-            {"post_key": pk, "followup_handled_ids": {"$ne": cid}},
-            {
-                "$set": {"scan_status": "matched", "updated_at": now},
-                "$addToSet": {"followup_handled_ids": cid},
-                "$push": push_ops,
-            },
-        )
-        return act if res.matched_count > 0 else None
+        upd: Dict[str, Any] = {
+            "$set": {"updated_at": now},
+            "$push": {"actions": act},
+        }
+        if cid:
+            upd["$addToSet"] = {"followup_handled_ids": cid}
+        self.posts.update_one({"post_key": pk}, upd)
+        return act
 
     def record_followup_skipped(
         self,
         post_key: str,
         *,
         handled_comment_id: str,
-        decision_log: Optional[Dict[str, Any]] = None,
         now_ts: Optional[int] = None,
     ) -> None:
         now = int(now_ts if now_ts is not None else time.time())
         cid = str(handled_comment_id or "").strip()
         if not cid:
             return
-        upd: Dict[str, Any] = {
-            "$set": {"updated_at": now},
-            "$addToSet": {"followup_handled_ids": cid},
-        }
-        if decision_log:
-            upd["$push"] = {"decision_logs": dict(decision_log)}
-        self.posts.update_one({"post_key": str(post_key).strip()}, upd)
+        self.posts.update_one(
+            {"post_key": str(post_key).strip()},
+            {
+                "$set": {"updated_at": now},
+                "$addToSet": {"followup_handled_ids": cid},
+            },
+        )
 
     # ------------------------------------------------------------------
     # 5. 他号一次性抽检读写（每条一生只查 1 次）
@@ -1005,6 +770,7 @@ class PromoStore:
                 "allowed": False,
                 "state": "disabled",
                 "reason": "账号已在配置中停用",
+                "total_sent": len(sent_actions),
                 "posts_24h": posts_24h,
                 "recent_folded_streak": folded_streak,
                 "cooldown_left_sec": left_sec,
@@ -1017,6 +783,7 @@ class PromoStore:
                 "allowed": False,
                 "state": "risk_cooldown",
                 "reason": f"风控/掉线冷却保护期（剩余 {left_sec // 60 + 1} 分钟）: {cd_reason}",
+                "total_sent": len(sent_actions),
                 "posts_24h": posts_24h,
                 "recent_folded_streak": folded_streak,
                 "cooldown_left_sec": left_sec,
@@ -1031,6 +798,7 @@ class PromoStore:
                     "allowed": False,
                     "state": "folded_paused",
                     "reason": f"最近连续 {folded_streak} 条评论被折叠，已暂停该账号发评",
+                    "total_sent": len(sent_actions),
                     "posts_24h": posts_24h,
                     "recent_folded_streak": folded_streak,
                     "cooldown_left_sec": 0,
@@ -1044,6 +812,7 @@ class PromoStore:
                     "allowed": False,
                     "state": "daily_limit_reached",
                     "reason": f"近 24 小时已发 {posts_24h} 条，已达单号日上限 ({day_cap})，等待窗口释放",
+                    "total_sent": len(sent_actions),
                     "posts_24h": posts_24h,
                     "recent_folded_streak": folded_streak,
                     "cooldown_left_sec": 0,
@@ -1055,6 +824,7 @@ class PromoStore:
             "allowed": True,
             "state": "available",
             "reason": "账号可用",
+            "total_sent": len(sent_actions),
             "posts_24h": posts_24h,
             "recent_folded_streak": folded_streak,
             "cooldown_left_sec": 0,
