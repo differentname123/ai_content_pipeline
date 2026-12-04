@@ -45,10 +45,41 @@ def _invoke_llm(
     return llm_fn(prompt, prompt_meta) if param_count >= 2 else llm_fn(prompt)
 
 
+def _format_templates_pool(
+    raw_list: Any,
+    usage: Dict[str, int],
+    rotate_offset: int,
+) -> List[Dict[str, str]]:
+    raw_tpls = [
+        t
+        for t in (raw_list or [])
+        if isinstance(t, dict) and str(t.get("text") or "").strip()
+    ]
+    if not raw_tpls:
+        return []
+    n = len(raw_tpls)
+    ordered = sorted(
+        enumerate(raw_tpls),
+        key=lambda pair: (
+            int(usage.get(str(pair[1].get("id") or ""), 0)),
+            (pair[0] - rotate_offset) % n,
+        ),
+    )
+    return [
+        {
+            "id": str(t.get("id") or ""),
+            "适用场景": str(t.get("scene") or ""),
+            "母句": str(t.get("text") or ""),
+        }
+        for _, t in ordered
+    ]
+
+
 def build_item_cards_view(
     items: Sequence[Dict[str, Any]],
     *,
     include_templates: bool = False,
+    include_followup_templates: bool = False,
     template_usage: Optional[Dict[str, int]] = None,
     rotate_offset: int = 0,
 ) -> List[Dict[str, Any]]:
@@ -67,28 +98,13 @@ def build_item_cards_view(
             "当前是否启用": bool(it.get("enabled", True)),
         }
         if include_templates:
-            raw_tpls = [
-                t
-                for t in (it.get("comment_templates") or [])
-                if isinstance(t, dict) and str(t.get("text") or "").strip()
-            ]
-            if raw_tpls:
-                n = len(raw_tpls)
-                ordered = sorted(
-                    enumerate(raw_tpls),
-                    key=lambda pair: (
-                        int(usage.get(str(pair[1].get("id") or ""), 0)),
-                        (pair[0] - rotate_offset) % n,
-                    ),
-                )
-                card["预制评论母句池"] = [
-                    {
-                        "id": str(t.get("id") or ""),
-                        "适用场景": str(t.get("scene") or ""),
-                        "母句": str(t.get("text") or ""),
-                    }
-                    for _, t in ordered
-                ]
+            pool = _format_templates_pool(it.get("comment_templates"), usage, rotate_offset)
+            if pool:
+                card["预制评论母句池"] = pool
+        if include_followup_templates:
+            fpool = _format_templates_pool(it.get("followup_templates"), usage, rotate_offset)
+            if fpool:
+                card["追问预制回复母句池"] = fpool
         cards.append(card)
     return cards
 
@@ -323,15 +339,45 @@ def decide_followup_reply(
     enabled_items: Sequence[Dict[str, Any]],
     post_title: str = "",
     post_body: str = "",
+    template_usage: Optional[Dict[str, int]] = None,
+    rotate_offset: int = 0,
     platform: str = "xiaohongshu",
     llm_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
 ) -> Dict[str, Any]:
-    """针对「通知->评论和@」收到的网友新追问，判断是否回复及生成简短口语回复。"""
+    """针对「通知->评论和@」收到的网友新追问，严格按追问预制母句池匹配决定是否回复。"""
     plat = str(platform or "xiaohongshu").strip().lower()
     plat_name = _PLATFORM_LABELS.get(plat, plat or "社区平台")
 
-    orig_item_view = build_item_cards_view([orig_item])[0] if orig_item else None
-    items_catalog_json = json.dumps(build_item_cards_view(enabled_items), ensure_ascii=False, indent=2)
+    orig_item_view = (
+        build_item_cards_view(
+            [orig_item],
+            include_followup_templates=True,
+            template_usage=template_usage,
+            rotate_offset=rotate_offset,
+        )[0]
+        if orig_item
+        else None
+    )
+    items_catalog_json = json.dumps(
+        build_item_cards_view(
+            enabled_items,
+            include_followup_templates=True,
+            template_usage=template_usage,
+            rotate_offset=rotate_offset,
+        ),
+        ensure_ascii=False,
+        indent=2,
+    )
+
+    valid_ftpl_ids: Set[str] = set()
+    for item_obj in ([orig_item] if orig_item else []) + list(enabled_items):
+        if not isinstance(item_obj, dict):
+            continue
+        for t in item_obj.get("followup_templates") or []:
+            if isinstance(t, dict):
+                tid = str(t.get("id") or "").strip()
+                if tid and str(t.get("text") or "").strip():
+                    valid_ftpl_ids.add(tid)
 
     conversation_view: List[Dict[str, Any]] = [
         {
@@ -390,14 +436,31 @@ def decide_followup_reply(
         task_label="promo_followup_reply",
     )
     if not isinstance(parsed, dict) or "should_reply" not in parsed:
-        return {"ok": False, "should_reply": False, "item_id": "", "text": "", "reason": "大模型返回异常"}
+        return {"ok": False, "should_reply": False, "item_id": "", "template_id": "", "text": "", "reason": "大模型返回异常"}
 
     should_reply = bool(parsed.get("should_reply"))
+    template_id = str(parsed.get("template_id") or "").strip()
     text = str(parsed.get("text") or "").strip()
+    reason = str(parsed.get("reason") or "").strip()
+
+    if should_reply and valid_ftpl_ids and template_id not in valid_ftpl_ids:
+        should_reply = False
+        text = ""
+        reason = f"未命中有效追问预制模板 ({template_id or '空'})，按规则不回复" + (f" | 原说明: {reason}" if reason else "")
+        template_id = ""
+
+    if should_reply and any(tok in text.lower() for tok in ("http://", "https://", "www.")):
+        should_reply = False
+        text = ""
+        template_id = ""
+        reason = "回复包含网址链接，已按安全规则拦截跳过"
+
+    eff_reply = bool(should_reply and text)
     return {
         "ok": True,
-        "should_reply": bool(should_reply and text),
+        "should_reply": eff_reply,
         "item_id": str(parsed.get("item_id") or "").strip(),
-        "text": text if should_reply else "",
-        "reason": str(parsed.get("reason") or "").strip(),
+        "template_id": template_id if eff_reply else "",
+        "text": text if eff_reply else "",
+        "reason": reason,
     }

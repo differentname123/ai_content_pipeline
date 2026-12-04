@@ -1183,10 +1183,12 @@ class TestPromotionDecoupledModules(unittest.TestCase):
                 "item_id": "it_group",
                 "title": "互助拼团工具",
                 "keywords": ["三人团"],
-                "comment_templates": [{"id": "tpl_1", "scene": "凑团", "text": "差一人我都在互拼网站凑"}],
+                "comment_templates": [{"id": "tpl_1", "scene": "凑团", "text": "差一人我都在专门互拼的地方凑"}],
+                "followup_templates": [{"id": "ftpl_1", "scene": "问入口", "text": "公重号就叫“好价商品”，里面就有拼团"}],
             }
         )
         items = self.store.list_items(enabled_only=True)
+        self.assertEqual(len(self.store.get_item("it_group")["followup_templates"]), 1)
 
         cards = [
             {"note_id": "n1", "title": "闲聊"},
@@ -1245,13 +1247,69 @@ class TestPromotionDecoupledModules(unittest.TestCase):
         self.assertIn("c_vis", captured_prompts[0])
         self.assertNotIn("c_hidden", captured_prompts[0].split("本次待判断的原帖网友评论列表")[1])
 
+        # decide_followup_reply 必须严格命中追问预制母句池且禁止任何 URL
+        fw_prompts = []
+        notif_sample = {"comment_id": "c_ask", "from_nickname": "甲", "comment_content": "在哪里找呀", "note_title": "三人团"}
+        parent_sample = {"sent_comment_id": "c_ours", "text": "我在专门互拼的号里凑团", "sent_at": 1000}
+
+        res_fw_ok = decide_followup_reply(
+            notif_sample,
+            parent_action=parent_sample,
+            orig_item=items[0],
+            enabled_items=items,
+            llm_fn=lambda p, _m: (fw_prompts.append(p) or {
+                "should_reply": True,
+                "item_id": "it_group",
+                "template_id": "ftpl_1",
+                "text": "公重号就叫“好价商品”，里面就能拼",
+                "reason": "命中问入口场景",
+            }),
+        )
+        self.assertTrue(res_fw_ok["ok"])
+        self.assertTrue(res_fw_ok["should_reply"])
+        self.assertEqual(res_fw_ok["template_id"], "ftpl_1")
+        self.assertIn("追问预制回复母句池", fw_prompts[0])
+
+        res_fw_miss = decide_followup_reply(
+            notif_sample,
+            parent_action=parent_sample,
+            orig_item=items[0],
+            enabled_items=items,
+            llm_fn=lambda _p, _m: {
+                "should_reply": True,
+                "item_id": "it_group",
+                "template_id": "",
+                "text": "自由发挥内容",
+                "reason": "未套模板",
+            },
+        )
+        self.assertFalse(res_fw_miss["should_reply"])
+        self.assertEqual(res_fw_miss["text"], "")
+
+        res_fw_url = decide_followup_reply(
+            notif_sample,
+            parent_action=parent_sample,
+            orig_item=items[0],
+            enabled_items=items,
+            llm_fn=lambda _p, _m: {
+                "should_reply": True,
+                "item_id": "it_group",
+                "template_id": "ftpl_1",
+                "text": "点这里 https://example.com 拼",
+                "reason": "含网址",
+            },
+        )
+        self.assertFalse(res_fw_url["should_reply"])
+        self.assertEqual(res_fw_url["text"], "")
+
     def test_three_independent_flows_and_prechecks(self) -> None:
         self.store.save_item(
             {
                 "item_id": "it_main",
                 "title": "互助拼团工具",
                 "keywords": ["三人团", "好价"],
-                "comment_templates": [{"id": "tpl_1", "scene": "凑团", "text": "差一人我都在互拼网站凑"}],
+                "comment_templates": [{"id": "tpl_1", "scene": "凑团", "text": "差一人我都在专门互拼的地方凑"}],
+                "followup_templates": [{"id": "ftpl_1", "scene": "问入口", "text": "公重号就叫“好价商品”，里面就有拼团"}],
             }
         )
         acc_a = {"account_id": "xhs_post_1", "platform": "xiaohongshu", "user_data_dir": str(Path(self.tmp_dir.name) / "a"), "enabled": True}
@@ -1328,11 +1386,19 @@ class TestPromotionDecoupledModules(unittest.TestCase):
             sess_a,
             self.store,
             acc_a,
-            followup_llm_fn=lambda _p, _m: {"should_reply": True, "item_id": "it_main", "text": "叫内部捡漏", "reason": "对方问了名字"},
+            followup_llm_fn=lambda _p, _m: {
+                "should_reply": True,
+                "item_id": "it_main",
+                "template_id": "ftpl_1",
+                "text": "公重号就叫“好价商品”，里面就能拼",
+                "reason": "对方问了名字",
+            },
             now_ts=1300,
         )
         self.assertTrue(res_fw["ok"])
         self.assertEqual(res_fw["sent"], 1)
+        after_fw_doc = self.store.get_promo_post("xiaohongshu:n_hit")
+        self.assertEqual(after_fw_doc["actions"][-1]["template_id"], "ftpl_1")
 
         # 微流程 3：另一对等号 xhs_pull 在 30 分钟后一次性抽检折叠；连折 2 条后暂停 xhs_post_1 发评
         sess_b = _FakeXhsSession("xhs_pull")

@@ -360,6 +360,7 @@ def run_followup_flow(
 
     enabled_items = store.list_items(enabled_only=True, limit=200)
     notifications = list(n_res.get("items") or [])
+    template_usage = store.get_recent_template_usage(source=plat, limit_posts=100)
     summary: Dict[str, Any] = {
         "ok": True,
         "task": "reply_followup",
@@ -401,6 +402,8 @@ def run_followup_flow(
             enabled_items=enabled_items,
             post_title=post_title,
             post_body=post_body,
+            template_usage=template_usage,
+            rotate_offset=summary["checked"],
             platform=plat,
             llm_fn=followup_llm_fn,
         )
@@ -448,6 +451,7 @@ def run_followup_flow(
             handled_comment_id=reply_cid,
             action_dict={
                 "item_id": dec.get("item_id", ""),
+                "template_id": dec.get("template_id", ""),
                 "target_comment_author": str(notif.get("from_nickname") or ""),
                 "target_comment_text": content,
                 "parent_action_id": str(parent_action.get("action_id") or ""),

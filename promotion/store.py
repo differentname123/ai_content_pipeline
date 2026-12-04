@@ -123,6 +123,7 @@ def normalize_item(data: Dict[str, Any]) -> Dict[str, Any]:
         "detail": str(data.get("detail") or "").strip(),
         "keywords": clean_str_list(data.get("keywords")),
         "comment_templates": clean_comment_templates(data.get("comment_templates")),
+        "followup_templates": clean_comment_templates(data.get("followup_templates")),
         "images": clean_str_list(data.get("images")),
         "enabled": bool(data.get("enabled", True)),
         "created_at": int(data.get("created_at") or 0),
