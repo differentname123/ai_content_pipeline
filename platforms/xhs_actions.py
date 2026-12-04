@@ -831,6 +831,7 @@ class XhsClient:
             "comment_payloads": [],
             "top_comment_payloads": [],
             "post_comment_payloads": [],
+            "post_comment_events": [],
             "api_events": [],
         }
 
@@ -866,6 +867,20 @@ class XhsClient:
                     "body": body or {},
                 }
             )
+
+            if "/comment/post" in endpoint:
+                try:
+                    raw_hdrs = getattr(resp, "headers", None) or {}
+                    resp_headers = {str(k).lower(): str(v) for k, v in raw_hdrs.items()}
+                except Exception:
+                    resp_headers = {}
+                tracker["post_comment_events"].append(
+                    {
+                        "status": status,
+                        "verify_type": resp_headers.get("verifytype", ""),
+                        "body": body or {},
+                    }
+                )
 
             if not isinstance(body, dict):
                 return
@@ -2014,11 +2029,11 @@ class XhsClient:
                 page.evaluate(
                     """() => {
                         const scroller = document.querySelector('.note-scroller, .comments-container, .interaction-container');
-                        if (scroller) { scroller.scrollTop += 900; } else { window.scrollBy(0, 900); }
+                        if (scroller) { scroller.scrollTop = scroller.scrollHeight; } else { window.scrollBy(0, 1200); }
                     }"""
                 )
             except Exception:
-                page.mouse.wheel(0, 900)
+                page.mouse.wheel(0, 1200)
             human_pause(0.8, 1.4)
             wait_end = time.monotonic() + 3.5
             while time.monotonic() < wait_end and len(tracker["comment_payloads"]) == before_pl:
@@ -2263,12 +2278,12 @@ class XhsClient:
 
     def _activate_comment_input(self, page: Any, wait_sec: float = 12.0) -> Any:
         triggers = (
-            ".input-box .content-edit",
-            ".engage-bar-style .content-edit",
-            ".content-edit",
             ".inner-when-not-active",
             "span:has-text('说点什么')",
-            "div:has-text('说点什么')",
+            ".not-active",
+            ".engage-bar-style .content-edit",
+            ".input-box .content-edit",
+            ".content-edit",
         )
         editors = (
             "#content-textarea",
@@ -2276,8 +2291,41 @@ class XhsClient:
             ".comment-input [contenteditable='true']",
             "[contenteditable='true']",
         )
+
+        def _find_active_editor() -> Any:
+            try:
+                inactive = page.locator(".inner-when-not-active").first
+                if inactive.count() > 0 and inactive.is_visible():
+                    return None
+            except Exception:
+                pass
+            for sel in editors:
+                loc = page.locator(sel).first
+                try:
+                    if loc.count() > 0 and loc.is_visible():
+                        try:
+                            unblocked = loc.evaluate(
+                                """(el) => {
+                                    const r = el.getBoundingClientRect();
+                                    if (r.width <= 0 || r.height <= 0) return false;
+                                    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                                    return !hit || el === hit || el.contains(hit);
+                                }"""
+                            )
+                            if not unblocked:
+                                continue
+                        except Exception:
+                            pass
+                        return loc
+                except Exception:
+                    continue
+            return None
+
         deadline = time.monotonic() + max(0.5, float(wait_sec))
         while time.monotonic() < deadline:
+            active = _find_active_editor()
+            if active is not None:
+                return active
             for sel in triggers:
                 loc = page.locator(sel).first
                 try:
@@ -2287,27 +2335,21 @@ class XhsClient:
                         break
                 except Exception:
                     continue
-            for sel in editors:
-                loc = page.locator(sel).first
-                try:
-                    if loc.count() > 0 and loc.is_visible():
-                        for inactive_sel in (".inner-when-not-active", ".content-edit"):
-                            inactive_loc = page.locator(inactive_sel).first
-                            try:
-                                if inactive_loc.count() > 0 and inactive_loc.is_visible():
-                                    inactive_loc.click(timeout=2000)
-                                    page.wait_for_timeout(250)
-                                    break
-                            except Exception:
-                                continue
-                        return loc
-                except Exception:
-                    continue
+            active = _find_active_editor()
+            if active is not None:
+                return active
             page.wait_for_timeout(300)
         return None
 
-    def _click_reply_button(self, page: Any, reply_to_comment_id: str) -> bool:
-        for _ in range(8):
+    def _click_reply_button(
+        self,
+        page: Any,
+        reply_to_comment_id: str,
+        *,
+        tracker: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        no_more_rounds = 0
+        for _ in range(12):
             target = page.locator(f"#comment-{reply_to_comment_id}, [data-id='{reply_to_comment_id}']").first
             try:
                 if target.count() > 0:
@@ -2318,20 +2360,37 @@ class XhsClient:
                     ).first
                     if reply_btn.count() > 0 and reply_btn.is_visible():
                         reply_btn.click()
-                        page.wait_for_timeout(300)
+                        page.wait_for_timeout(400)
                         return True
             except Exception:
                 pass
+
+            before_pl = len((tracker or {}).get("comment_payloads") or [])
             try:
                 page.evaluate(
                     """() => {
                         const scroller = document.querySelector('.note-scroller, .comments-container, .interaction-container');
-                        if (scroller) { scroller.scrollTop += 700; } else { window.scrollBy(0, 700); }
+                        if (scroller) { scroller.scrollTop = scroller.scrollHeight; } else { window.scrollBy(0, 1200); }
                     }"""
                 )
             except Exception:
-                page.mouse.wheel(0, 700)
-            page.wait_for_timeout(600)
+                page.mouse.wheel(0, 1200)
+
+            if tracker is not None:
+                wait_end = time.monotonic() + 2.5
+                while time.monotonic() < wait_end and len(tracker.get("comment_payloads") or []) == before_pl:
+                    page.wait_for_timeout(200)
+                if len(tracker.get("comment_payloads") or []) == before_pl:
+                    top_pls = tracker.get("top_comment_payloads") or []
+                    last_data = (top_pls[-1].get("data") if top_pls and isinstance(top_pls[-1], dict) else {}) or {}
+                    if isinstance(last_data, dict) and last_data.get("has_more") is False:
+                        no_more_rounds += 1
+                        if no_more_rounds >= 2:
+                            break
+                else:
+                    no_more_rounds = 0
+            else:
+                page.wait_for_timeout(800)
         return False
 
     def post_comment(
@@ -2385,7 +2444,13 @@ class XhsClient:
                     return {"ok": False, "platform": self.platform_code, "url": target_url, "post_id": note_id, "dry_run": dry_run, "error_code": "ACCOUNT_OFFLINE", "message": reason or f"发评账号 ({resolved_dir}) 未登录或已掉线", "is_offline": True}
 
                 if reply_to_comment_id:
-                    found_reply = self._click_reply_button(page, reply_to_comment_id)
+                    cmt_dl = time.monotonic() + 8.0
+                    while time.monotonic() < cmt_dl:
+                        if tracker.get("comment_payloads") or page.locator("[id^='comment-']").count() > 0:
+                            break
+                        page.wait_for_timeout(200)
+                    page.wait_for_timeout(400)
+                    found_reply = self._click_reply_button(page, reply_to_comment_id, tracker=tracker)
                     if not found_reply:
                         return {"ok": False, "platform": self.platform_code, "url": target_url, "post_id": note_id, "reply_to_comment_id": reply_to_comment_id, "dry_run": dry_run, "error_code": "REPLY_TARGET_NOT_FOUND", "message": f"未在评论区找到目标评论 {reply_to_comment_id}，为防止错发主评已中止"}
 
@@ -2424,15 +2489,45 @@ class XhsClient:
                     return {"ok": False, "platform": self.platform_code, "url": target_url, "post_id": note_id, "text": clean_text, "reply_to_comment_id": reply_to_comment_id, "error_code": "SUBMIT_BUTTON_NOT_FOUND", "message": "未能找到评论发送按钮"}
 
                 before_posts = len(tracker["post_comment_payloads"])
+                before_events = len(tracker.get("post_comment_events") or [])
                 submit_btn.click()
 
                 deadline = time.monotonic() + 12.0
-                while time.monotonic() < deadline and len(tracker["post_comment_payloads"]) == before_posts:
+                while (
+                    time.monotonic() < deadline
+                    and len(tracker["post_comment_payloads"]) == before_posts
+                    and len(tracker.get("post_comment_events") or []) == before_events
+                ):
                     err_code, reason = self._check_risk_or_offline(page, tracker)
                     if err_code:
                         toast = self._collect_page_toasts(page)
                         return {"ok": False, "platform": self.platform_code, "url": target_url, "post_id": note_id, "text": clean_text, "reply_to_comment_id": reply_to_comment_id, "error_code": err_code, "message": f"{reason} | Toast: {toast}" if toast else reason, "is_offline": (err_code == "ACCOUNT_OFFLINE"), "is_risk_blocked": (err_code == "RISK_CONTROL_BLOCKED")}
                     page.wait_for_timeout(250)
+
+                post_events = tracker.get("post_comment_events") or []
+                latest_ev = post_events[-1] if len(post_events) > before_events else None
+                if latest_ev is not None:
+                    ev_status = safe_int(latest_ev.get("status"), 200)
+                    ev_verify = str(latest_ev.get("verify_type") or "").strip()
+                    if ev_status in (461, 471) or ev_verify:
+                        toast = self._collect_page_toasts(page)
+                        vtag = f" (VerifyType={ev_verify})" if ev_verify else ""
+                        return {
+                            "ok": False,
+                            "platform": self.platform_code,
+                            "url": target_url,
+                            "post_id": note_id,
+                            "text": clean_text,
+                            "reply_to_comment_id": reply_to_comment_id,
+                            "error_code": "RISK_CONTROL_BLOCKED",
+                            "message": f"发评接口返回 HTTP {ev_status} 风控拦截{vtag}{f' | Toast: {toast}' if toast else ''}",
+                            "is_risk_blocked": True,
+                        }
+
+                err_code, reason = self._check_risk_or_offline(page, tracker)
+                if err_code:
+                    toast = self._collect_page_toasts(page)
+                    return {"ok": False, "platform": self.platform_code, "url": target_url, "post_id": note_id, "text": clean_text, "reply_to_comment_id": reply_to_comment_id, "error_code": err_code, "message": f"{reason} | Toast: {toast}" if toast else reason, "is_offline": (err_code == "ACCOUNT_OFFLINE"), "is_risk_blocked": (err_code == "RISK_CONTROL_BLOCKED")}
 
                 if len(tracker["post_comment_payloads"]) == before_posts:
                     toast = self._collect_page_toasts(page)
@@ -2448,8 +2543,36 @@ class XhsClient:
                     is_risk = code in _RISK_API_CODES or any(w in full_msg for w in ("验证", "禁言", "违规", "异常"))
                     return {"ok": False, "platform": self.platform_code, "url": target_url, "post_id": note_id, "text": clean_text, "reply_to_comment_id": reply_to_comment_id, "error_code": "RISK_CONTROL_BLOCKED" if is_risk else f"API_ERROR_{code}", "message": full_msg, "is_risk_blocked": is_risk}
 
-                comment_obj = ((resp_body.get("data") or {}).get("comment")) or {}
-                new_comment_id = str(comment_obj.get("id") or "").strip()
+                page.wait_for_timeout(600)
+                err_code, reason = self._check_risk_or_offline(page, tracker)
+                if err_code:
+                    toast = self._collect_page_toasts(page)
+                    return {"ok": False, "platform": self.platform_code, "url": target_url, "post_id": note_id, "text": clean_text, "reply_to_comment_id": reply_to_comment_id, "error_code": err_code, "message": f"{reason} | Toast: {toast}" if toast else reason, "is_offline": (err_code == "ACCOUNT_OFFLINE"), "is_risk_blocked": (err_code == "RISK_CONTROL_BLOCKED")}
+
+                data_obj = resp_body.get("data") if isinstance(resp_body.get("data"), dict) else {}
+                comment_obj = data_obj.get("comment") if isinstance(data_obj.get("comment"), dict) else {}
+                new_comment_id = str(
+                    comment_obj.get("id")
+                    or comment_obj.get("comment_id")
+                    or data_obj.get("comment_id")
+                    or data_obj.get("id")
+                    or ""
+                ).strip()
+                if not new_comment_id:
+                    toast = self._collect_page_toasts(page)
+                    data_keys = sorted(data_obj.keys())
+                    return {
+                        "ok": False,
+                        "platform": self.platform_code,
+                        "url": target_url,
+                        "post_id": note_id,
+                        "text": clean_text,
+                        "reply_to_comment_id": reply_to_comment_id,
+                        "error_code": "COMMENT_ID_MISSING",
+                        "message": f"发评接口未返回有效评论 ID (data_keys={data_keys})，按安全准则拒绝判定成功{f' | Toast: {toast}' if toast else ''}",
+                        "is_risk_blocked": False,
+                    }
+
                 return {
                     "ok": True,
                     "platform": self.platform_code,

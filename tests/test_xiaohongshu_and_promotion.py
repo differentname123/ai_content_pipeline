@@ -1374,6 +1374,7 @@ class TestPromotionDecoupledModules(unittest.TestCase):
             poster_accounts=[acc2, acc1],
             observer_user_data_dir=viewer_dir,
             patrol_window_hours=48,
+            dispatch_limit=0,
             now_ts=5000,
             harvest_fn=_fake_harvest,
             screen_llm_fn=_screen_llm,
@@ -1838,6 +1839,115 @@ class TestPromotionDecoupledModules(unittest.TestCase):
         self.assertIn("待发=0 | 账号: xhs_post_1✅(24h=0,折=0)", cases[3])
         self.assertIn("尝试4→成功4/失败0", cases[4])
         self.assertIn("查4→可见3/折叠0/未决1", cases[5])
+
+    def test_post_comment_rejects_http_461_and_missing_id_plus_daily_limit(self) -> None:
+        from contextlib import contextmanager
+
+        client = XhsClient()
+
+        class _FakeBtn:
+            def __init__(self, on_click):
+                self._on_click = on_click
+
+            def count(self):
+                return 1
+
+            def is_visible(self):
+                return True
+
+            def click(self):
+                self._on_click()
+
+        class _FakeLoc:
+            def __init__(self, first_obj):
+                self.first = first_obj
+
+        class _FakePage:
+            url = "https://www.xiaohongshu.com/explore/675a112233445566778899aa"
+
+            def __init__(self, on_click):
+                self._on_click = on_click
+
+            def wait_for_load_state(self, *_a, **_k):
+                pass
+
+            def wait_for_timeout(self, _ms):
+                pass
+
+            def locator(self, _sel):
+                return _FakeLoc(_FakeBtn(self._on_click))
+
+        @contextmanager
+        def _fake_ctx(page_obj):
+            yield object(), page_obj
+
+        # 1) HTTP 461 + 假成功 JSON body {code: 0, success: true, data: {}} -> 必须拒绝成功并判 RISK_CONTROL_BLOCKED
+        tracker_461 = {"post_comment_payloads": [], "post_comment_events": [], "api_events": []}
+
+        def _click_461():
+            tracker_461["api_events"].append({"endpoint": "/api/sns/web/v1/comment/post", "status": 461, "code": 0, "msg": "", "body": {}})
+            tracker_461["post_comment_events"].append({"status": 461, "verify_type": "209", "body": {"code": 0, "success": True, "data": {}}})
+            tracker_461["post_comment_payloads"].append({"code": 0, "success": True, "data": {}})
+
+        p461 = _FakePage(_click_461)
+        with (
+            mock.patch("platforms.xhs_actions.open_xhs_persistent_page", side_effect=lambda *_a, **_k: _fake_ctx(p461)),
+            mock.patch.object(client, "_attach_network_tracker", return_value=tracker_461),
+            mock.patch.object(client, "_goto_resilient"),
+            mock.patch.object(client, "_wait_user_me_online", return_value=(True, "u1", "nick")),
+            mock.patch.object(client, "_inspect_dom_flags", return_value=(False, False)),
+            mock.patch.object(client, "_activate_comment_input", return_value=object()),
+            mock.patch("platforms.xhs_actions.human_type"),
+            mock.patch("platforms.xhs_actions.human_pause"),
+            mock.patch.object(client, "_collect_page_toasts", return_value=""),
+        ):
+            res_461 = client.post_comment("https://www.xiaohongshu.com/explore/675a112233445566778899aa", "蹲一下", self.tmp_dir.name)
+        self.assertFalse(res_461["ok"])
+        self.assertEqual(res_461["error_code"], "RISK_CONTROL_BLOCKED")
+        self.assertTrue(res_461["is_risk_blocked"])
+
+        # 2) HTTP 200 但 data 缺少 comment_id -> 必须 Fail-Closed (COMMENT_ID_MISSING)
+        tracker_noid = {"post_comment_payloads": [], "post_comment_events": [], "api_events": []}
+
+        def _click_noid():
+            tracker_noid["api_events"].append({"endpoint": "/api/sns/web/v1/comment/post", "status": 200, "code": 0, "msg": "", "body": {}})
+            tracker_noid["post_comment_events"].append({"status": 200, "verify_type": "", "body": {"code": 0, "success": True, "data": {}}})
+            tracker_noid["post_comment_payloads"].append({"code": 0, "success": True, "data": {}})
+
+        p_noid = _FakePage(_click_noid)
+        with (
+            mock.patch("platforms.xhs_actions.open_xhs_persistent_page", side_effect=lambda *_a, **_k: _fake_ctx(p_noid)),
+            mock.patch.object(client, "_attach_network_tracker", return_value=tracker_noid),
+            mock.patch.object(client, "_goto_resilient"),
+            mock.patch.object(client, "_wait_user_me_online", return_value=(True, "u1", "nick")),
+            mock.patch.object(client, "_inspect_dom_flags", return_value=(False, False)),
+            mock.patch.object(client, "_activate_comment_input", return_value=object()),
+            mock.patch("platforms.xhs_actions.human_type"),
+            mock.patch("platforms.xhs_actions.human_pause"),
+            mock.patch.object(client, "_collect_page_toasts", return_value=""),
+        ):
+            res_noid = client.post_comment("https://www.xiaohongshu.com/explore/675a112233445566778899aa", "蹲一下", self.tmp_dir.name)
+        self.assertFalse(res_noid["ok"])
+        self.assertEqual(res_noid["error_code"], "COMMENT_ID_MISSING")
+
+        # 3) check_account_available 单号 24h 上限拦截
+        self.store.save_deep_gen_result(
+            {"source": "xiaohongshu", "post_id": "n_cap"},
+            scan_status="matched",
+            scan_note="cap",
+            comments_count=0,
+            new_actions=[
+                make_action(action_id="d1", status="sent", sent_by_account="acc_cap", sent_at=4800, sent_comment_id="c1"),
+                make_action(action_id="d2", target_type="comment", target_comment_id="u2", status="sent", sent_by_account="acc_cap", sent_at=4900, sent_comment_id="c2"),
+            ],
+            now_ts=4900,
+        )
+        acc_cap = {"account_id": "acc_cap", "platform": "xiaohongshu", "user_data_dir": str(Path(self.tmp_dir.name) / "pc"), "enabled": True}
+        st_blk = self.store.check_account_available(acc_cap, daily_limit=2, now_ts=5000)
+        self.assertFalse(st_blk["allowed"])
+        self.assertEqual(st_blk["state"], "daily_limit_reached")
+        st_ok = self.store.check_account_available(acc_cap, daily_limit=3, now_ts=5000)
+        self.assertTrue(st_ok["allowed"])
 
 
 if __name__ == "__main__":

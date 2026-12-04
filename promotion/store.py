@@ -1114,6 +1114,7 @@ class PromoStore:
         account: Dict[str, Any],
         *,
         consecutive_folded_limit: int = CONSECUTIVE_FOLDED_LIMIT,
+        daily_limit: int = 0,
         now_ts: Optional[int] = None,
     ) -> Dict[str, Any]:
         now = int(now_ts if now_ts is not None else time.time())
@@ -1166,6 +1167,18 @@ class PromoStore:
                 "recent_folded_streak": folded_streak,
             }
 
+        day_cap = max(0, int(daily_limit or 0))
+        if day_cap > 0 and posts_24h >= day_cap:
+            return {
+                "account_id": aid,
+                "platform": plat,
+                "allowed": False,
+                "state": "daily_limit_reached",
+                "reason": f"近 24 小时已发 {posts_24h} 条，已达单号日上限 ({day_cap})，等待窗口释放",
+                "posts_24h": posts_24h,
+                "recent_folded_streak": folded_streak,
+            }
+
         return {
             "account_id": aid,
             "platform": plat,
@@ -1185,6 +1198,7 @@ class PromoStore:
         *,
         source: str = "",
         consecutive_folded_limit: int = CONSECUTIVE_FOLDED_LIMIT,
+        daily_limit: int = 0,
         now_ts: Optional[int] = None,
     ) -> Dict[str, Any]:
         now = int(now_ts if now_ts is not None else time.time())
@@ -1230,7 +1244,12 @@ class PromoStore:
 
         pending_followups = self.find_followups_for_branch_b(source=src_filter)
         account_statuses = [
-            self.check_account_available(acc, consecutive_folded_limit=consecutive_folded_limit, now_ts=now)
+            self.check_account_available(
+                acc,
+                consecutive_folded_limit=consecutive_folded_limit,
+                daily_limit=daily_limit,
+                now_ts=now,
+            )
             for acc in accounts
             if not src_filter or str(acc.get("platform") or "").strip().lower() == src_filter
         ]

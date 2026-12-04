@@ -29,6 +29,7 @@ from promotion.config import (
     COLLECT_HEADLESS,
     COLLECT_TARGET_COMMENTS,
     CONSECUTIVE_FOLDED_LIMIT,
+    DISPATCH_DAILY_LIMIT_PER_ACCOUNT,
     DISPATCH_HEADLESS,
     DISPATCH_LIMIT,
     INCREMENTAL_COMMENT_MIN_DELTA,
@@ -1229,6 +1230,7 @@ def dispatch_replies(
     platform: str = PLATFORM,
     poster_accounts: Sequence[Dict[str, Any]] = tuple(POSTER_ACCOUNTS),
     limit: int = DISPATCH_LIMIT,
+    daily_limit: int = DISPATCH_DAILY_LIMIT_PER_ACCOUNT,
     consecutive_folded_limit: int = CONSECUTIVE_FOLDED_LIMIT,
     dry_run: bool = False,
     headless: bool = DISPATCH_HEADLESS,
@@ -1271,7 +1273,12 @@ def dispatch_replies(
 
     healthy_pool: List[Dict[str, Any]] = []
     for acc in enabled_accounts:
-        st = store.check_account_available(acc, consecutive_folded_limit=consecutive_folded_limit, now_ts=_now())
+        st = store.check_account_available(
+            acc,
+            consecutive_folded_limit=consecutive_folded_limit,
+            daily_limit=daily_limit,
+            now_ts=_now(),
+        )
         summary["account_statuses"][acc["account_id"]] = st
         if st["allowed"]:
             healthy_pool.append(acc)
@@ -1343,7 +1350,12 @@ def dispatch_replies(
     while healthy_pool and (budget == 0 or summary["sent"] < budget):
         cur_ts = _now()
         acc = healthy_pool[idx % len(healthy_pool)]
-        st = store.check_account_available(acc, consecutive_folded_limit=consecutive_folded_limit, now_ts=cur_ts)
+        st = store.check_account_available(
+            acc,
+            consecutive_folded_limit=consecutive_folded_limit,
+            daily_limit=daily_limit,
+            now_ts=cur_ts,
+        )
         summary["account_statuses"][acc["account_id"]] = st
         if not st["allowed"]:
             healthy_pool.remove(acc)

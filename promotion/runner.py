@@ -33,6 +33,7 @@ from promotion.config import (
     COLLECT_HEADLESS,
     COLLECT_INTERVAL_SEC,
     CONSECUTIVE_FOLDED_LIMIT,
+    DISPATCH_DAILY_LIMIT_PER_ACCOUNT,
     DISPATCH_HEADLESS,
     DISPATCH_INTERVAL_SEC,
     DISPATCH_LIMIT,
@@ -263,6 +264,7 @@ def run_once(
     batch_size: int = BATCH_SCREEN_SIZE,
     incremental_min_delta: int = INCREMENTAL_COMMENT_MIN_DELTA,
     dispatch_limit: int = DISPATCH_LIMIT,
+    dispatch_daily_limit: int = DISPATCH_DAILY_LIMIT_PER_ACCOUNT,
     collect_headless: bool = COLLECT_HEADLESS,
     patrol_headless: bool = PATROL_HEADLESS,
     dispatch_headless: bool = DISPATCH_HEADLESS,
@@ -340,6 +342,7 @@ def run_once(
                 platform=plat,
                 poster_accounts=poster_accounts,
                 limit=dispatch_limit,
+                daily_limit=dispatch_daily_limit,
                 consecutive_folded_limit=consecutive_folded_limit,
                 dry_run=dry_run,
                 headless=dispatch_headless,
@@ -359,6 +362,7 @@ def run_parallel_workers(
     poster_accounts: Sequence[Dict[str, Any]] = tuple(POSTER_ACCOUNTS),
     observer_user_data_dir: str = OBSERVER_USER_DATA_DIR,
     consecutive_folded_limit: int = CONSECUTIVE_FOLDED_LIMIT,
+    dispatch_daily_limit: int = DISPATCH_DAILY_LIMIT_PER_ACCOUNT,
     dry_run: bool = False,
     collect_headless: bool = COLLECT_HEADLESS,
     patrol_headless: bool = PATROL_HEADLESS,
@@ -414,6 +418,7 @@ def run_parallel_workers(
                     poster_accounts=poster_accounts,
                     observer_user_data_dir=observer_user_data_dir,
                     consecutive_folded_limit=consecutive_folded_limit,
+                    dispatch_daily_limit=dispatch_daily_limit,
                     dry_run=dry_run,
                     collect_headless=collect_headless,
                     patrol_headless=patrol_headless,
@@ -648,12 +653,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 dispatch_headless=True if eff_headless else DISPATCH_HEADLESS,
             )
             print(json.dumps(res, ensure_ascii=False, indent=2))
-            report = store.build_status_report(POSTER_ACCOUNTS, source=args.platform)
+            report = store.build_status_report(
+                POSTER_ACCOUNTS,
+                source=args.platform,
+                daily_limit=DISPATCH_DAILY_LIMIT_PER_ACCOUNT,
+            )
             print("\n" + format_status_report(report))
             return 0 if res.get("ok") else 1
 
         if eff_mode == "status":
-            report = store.build_status_report(POSTER_ACCOUNTS, source=args.platform)
+            report = store.build_status_report(
+                POSTER_ACCOUNTS,
+                source=args.platform,
+                daily_limit=DISPATCH_DAILY_LIMIT_PER_ACCOUNT,
+            )
             print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else format_status_report(report))
             return 0
 
