@@ -99,6 +99,155 @@ def _normalize_tasks(tasks: Optional[Sequence[str]]) -> List[str]:
     return out or list(ALL_PROMO_TASKS)
 
 
+_TASK_META: Dict[str, Tuple[str, str]] = {
+    "collect": ("🔎", "搜帖"),
+    "patrol": ("👀", "巡逻"),
+    "generate": ("✍️", "生成"),
+    "generate_posts": ("✍️", "生成A"),
+    "generate_followups": ("✍️", "生成B"),
+    "dispatch": ("📤", "发评"),
+}
+
+
+def _build_ops_snapshot(store: PromoStore, source: str) -> Dict[str, int]:
+    src = str(source or "").strip().lower()
+    raw_q: Dict[str, Any] = {"source": src} if src else {}
+    raw_total = int(store.raw_posts.count_documents(raw_q))
+    raw_full = int(store.raw_posts.count_documents({**raw_q, "metadata.platform_extra.detail_fetched": {"$ne": False}}))
+    pending_gen = len(store.find_posts_for_branch_a(source=src))
+
+    ready = sent = failed = visible = folded = 0
+    post_q: Dict[str, Any] = {"source": src} if src else {}
+    for doc in store.posts.find(post_q, {"_id": 0, "actions.status": 1, "actions.visibility": 1}):
+        for act in doc.get("actions") or []:
+            st = act.get("status") or "ready"
+            if st == "ready":
+                ready += 1
+            elif st == "sent":
+                sent += 1
+                vis = act.get("visibility") or "unchecked"
+                if vis == "visible":
+                    visible += 1
+                elif vis == "folded":
+                    folded += 1
+            elif st == "failed":
+                failed += 1
+    return {
+        "raw_total": raw_total,
+        "raw_full": raw_full,
+        "pending_gen": pending_gen,
+        "ready": ready,
+        "sent": sent,
+        "failed": failed,
+        "visible": visible,
+        "folded": folded,
+    }
+
+
+def _format_snapshot_brief(snap: Dict[str, int]) -> str:
+    return (
+        f"大盘: 帖{snap.get('raw_total', 0)}(详{snap.get('raw_full', 0)}) "
+        f"待生成{snap.get('pending_gen', 0)} 待发{snap.get('ready', 0)} "
+        f"已发{snap.get('sent', 0)}(可见{snap.get('visible', 0)}/折叠{snap.get('folded', 0)})"
+    )
+
+
+def _is_active_task_round(task_name: str, task_res: Dict[str, Any]) -> bool:
+    if not isinstance(task_res, dict):
+        return False
+    if task_name == "collect":
+        return True
+    if task_name in ("generate", "generate_posts", "generate_followups"):
+        pb = task_res.get("post_branch") or (task_res if task_name == "generate_posts" else {})
+        fb = task_res.get("followup_branch") or (task_res if task_name == "generate_followups" else {})
+        return bool(int(pb.get("posts_scanned") or 0) or int(fb.get("followups_scanned") or 0) or int(task_res.get("llm_errors") or 0))
+    if task_name == "dispatch":
+        return bool(int(task_res.get("attempted") or 0) or not task_res.get("ok", True))
+    if task_name == "patrol":
+        return bool(int(task_res.get("checked") or 0) or task_res.get("errors"))
+    return False
+
+
+def _format_task_summary(
+    task_name: str,
+    task_res: Dict[str, Any],
+    *,
+    elapsed_s: float,
+    round_idx: Optional[int] = None,
+    next_wait_min: Optional[float] = None,
+    snapshot: Optional[Dict[str, int]] = None,
+) -> str:
+    icon, label = _TASK_META.get(task_name, ("📌", task_name))
+    head = f"{icon} [{label}{f' #{round_idx}' if round_idx else ''} | {elapsed_s:.1f}s]"
+
+    if task_name == "collect":
+        cs = task_res.get("card_screen") or {}
+        if task_res.get("ok"):
+            if cs:
+                body = (
+                    f"✅ 扫卡{cs.get('cards_total', 0)}(新{cs.get('cards_new', 0)})"
+                    f"→预筛(荐{cs.get('kept', 0)}/待{cs.get('uncertain', 0)}/汰{cs.get('rejected', 0)})"
+                    f"→详抓{task_res.get('total_posts', 0)}/{cs.get('selected_for_detail', 0)}"
+                )
+            else:
+                body = f"✅ 详抓{task_res.get('total_posts', 0)}篇"
+        else:
+            body = f"⚠️ 异常: {task_res.get('message') or '受限或失败'}"
+    elif task_name in ("generate", "generate_posts", "generate_followups"):
+        pb = task_res.get("post_branch") or (task_res if task_name == "generate_posts" else {})
+        fb = task_res.get("followup_branch") or (task_res if task_name == "generate_followups" else {})
+        scanned = int(pb.get("posts_scanned") or 0)
+        fw_scanned = int(fb.get("followups_scanned") or 0)
+        ready_new = int(task_res.get("actions_ready") or 0)
+        errs = int(task_res.get("llm_errors") or 0)
+        if scanned == 0 and fw_scanned == 0 and errs == 0:
+            body = "无待处理帖/追问"
+        else:
+            flag = "⚠️" if errs else "✅"
+            err_tag = f" (异常{errs})" if errs else ""
+            body = f"{flag} 扫帖{scanned}(过{pb.get('screen_passed', 0)}/汰{pb.get('screen_rejected', 0)}) 追问{fw_scanned}→新待发{ready_new}条{err_tag}"
+    elif task_name == "dispatch":
+        acc_map = task_res.get("account_statuses") or {}
+        acc_parts = []
+        for aid, st in acc_map.items():
+            mark = "✅" if st.get("allowed") else "⏸"
+            if st.get("allowed"):
+                acc_parts.append(f"{aid}{mark}(24h={st.get('posts_24h', 0)},折={st.get('recent_folded_streak', 0)})")
+            else:
+                acc_parts.append(f"{aid}{mark}({st.get('state', 'paused')})")
+        acc_str = " ".join(acc_parts) or "无账号"
+        att = int(task_res.get("attempted") or 0)
+        sent = int(task_res.get("sent") or 0)
+        fail = int(task_res.get("failed") or 0)
+        if att == 0 and not task_res.get("ok", True):
+            body = f"⚠️ {task_res.get('message') or '不可用'} | 账号: {acc_str}"
+        elif att == 0:
+            body = f"待发=0 | 账号: {acc_str}"
+        else:
+            flag = "⚠️" if fail else "✅"
+            body = f"{flag} 尝试{att}→成功{sent}/失败{fail} | 账号: {acc_str}"
+    elif task_name == "patrol":
+        chk = int(task_res.get("checked") or 0)
+        vis = int(task_res.get("visible") or 0)
+        fld = int(task_res.get("folded") or 0)
+        inc = int(task_res.get("inconclusive") or 0)
+        sync = int(task_res.get("synced_raw_posts") or 0)
+        if chk == 0 and not task_res.get("errors"):
+            body = "待查评论=0"
+        else:
+            flag = "⚠️" if (fld or inc) else "✅"
+            body = f"{flag} 查{chk}→可见{vis}/折叠{fld}/未决{inc} | 回写原帖{sync}"
+    else:
+        body = "完成"
+
+    parts = [head, body]
+    if snapshot is not None:
+        parts.append(_format_snapshot_brief(snapshot))
+    if next_wait_min is not None:
+        parts.append(f"下轮~{next_wait_min:g}m")
+    return " | ".join(parts)
+
+
 def run_once(
     store: PromoStore,
     *,
@@ -118,6 +267,7 @@ def run_once(
     patrol_headless: bool = PATROL_HEADLESS,
     dispatch_headless: bool = DISPATCH_HEADLESS,
     now_ts: Optional[int] = None,
+    emit_summary: bool = True,
     harvest_fn: Optional[Callable[..., Dict[str, Any]]] = None,
     card_screen_llm_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
     screen_llm_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
@@ -130,18 +280,8 @@ def run_once(
     plat = str(platform or PLATFORM).strip().lower()
     logger = _get_logger()
     result: Dict[str, Any] = {"ok": True, "tasks": eff_tasks, "platform": plat, "dry_run": bool(dry_run)}
-    task_labels = {
-        "collect": "搜帖 (collect)",
-        "patrol": "观察号巡逻 (patrol)",
-        "generate": "离线生成全分支 (generate)",
-        "generate_posts": "离线生成分支A (generate_posts)",
-        "generate_followups": "离线生成分支B (generate_followups)",
-        "dispatch": "发评队列消耗 (dispatch)",
-    }
 
-    for step_idx, task_name in enumerate(eff_tasks, start=1):
-        label = task_labels.get(task_name, task_name)
-        logger.info(f"[推广调度] [{step_idx}/{len(eff_tasks)}] >>> 开始执行: {label}")
+    for task_name in eff_tasks:
         t0 = time.monotonic()
         if task_name == "collect":
             result["collect"] = collect_posts(
@@ -206,7 +346,8 @@ def run_once(
                 now_ts=now_ts,
                 xhs_client=xhs_client,
             )
-        logger.info(f"[推广调度] [{step_idx}/{len(eff_tasks)}] <<< 执行结束: {label} | 耗时: {round(time.monotonic() - t0, 1)}s")
+        if emit_summary:
+            logger.info(_format_task_summary(task_name, result[task_name], elapsed_s=time.monotonic() - t0))
 
     return result
 
@@ -251,13 +392,20 @@ def run_parallel_workers(
                 default_intervals[k] = max(1, int(v))
 
     rounds_done: Dict[str, int] = {t: 0 for t in eff_tasks}
-    logger.info(
-        "[推广守护] 启动并行线程 | "
-        + " | ".join(f"{t}(周期={default_intervals[t]}s)" for t in eff_tasks)
+    try:
+        with PromoStore() as init_store:
+            init_snap = _build_ops_snapshot(init_store, plat)
+        snap_str = _format_snapshot_brief(init_snap)
+    except Exception:
+        snap_str = "大盘: 读取中"
+    sched_str = " / ".join(
+        f"{_TASK_META.get(t, ('', t))[1]}{round(default_intervals[t] / 60.0, 1):g}m" for t in eff_tasks
     )
+    logger.info(f"🚀 [推广守护] 启动 | 平台={plat} | 周期: {sched_str} | {snap_str}")
 
     def _make_worker(task_name: str):
         def _step(round_idx: int) -> Dict[str, Any]:
+            t0 = time.monotonic()
             with PromoStore() as store:
                 out = run_once(
                     store,
@@ -271,18 +419,30 @@ def run_parallel_workers(
                     patrol_headless=patrol_headless,
                     dispatch_headless=dispatch_headless,
                     now_ts=int(time.time()),
+                    emit_summary=False,
                     harvest_fn=harvest_fn,
                     screen_llm_fn=screen_llm_fn,
                     reply_llm_fn=reply_llm_fn,
                     followup_llm_fn=followup_llm_fn,
                     xhs_client=xhs_client,
                 )
-            logger.info(f"[parallel:{task_name} round={round_idx}] {json.dumps(out, ensure_ascii=False)}")
-            if max_rounds_per_task == 0 or round_idx < max_rounds_per_task:
-                wait_min = round(default_intervals[task_name] / 60.0, 1)
-                logger.info(
-                    f"[推广守护:{task_name}] 第 {round_idx} 轮已完成 | 休眠约 {wait_min} 分钟（±10% 抖动）后自动开始下一轮..."
+                task_res = out.get(task_name) or {}
+                snap = _build_ops_snapshot(store, plat) if _is_active_task_round(task_name, task_res) else None
+            wait_min = (
+                round(default_intervals[task_name] / 60.0, 1)
+                if (max_rounds_per_task == 0 or round_idx < max_rounds_per_task)
+                else None
+            )
+            logger.info(
+                _format_task_summary(
+                    task_name,
+                    task_res,
+                    elapsed_s=time.monotonic() - t0,
+                    round_idx=round_idx,
+                    next_wait_min=wait_min,
+                    snapshot=snap,
                 )
+            )
             return out
 
         def _thread_target() -> None:
@@ -444,10 +604,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     eff_dry_run = bool(args.dry_run or DRY_RUN)
     selected_tasks = [t.strip() for t in str(args.tasks or "").split(",") if t.strip()]
     logger = _get_logger()
-    if not (eff_mode == "status" and args.json):
+    if eff_mode not in ("status", "daemon"):
         logger.info(
-            f"[推广工作台] 已启动 | 模式: {eff_mode} | 任务: {selected_tasks} | 平台: {args.platform} "
-            f"| 无头覆盖: {eff_headless} | 预演: {eff_dry_run}"
+            f"[推广工作台] 已启动 | 模式: {eff_mode} | 任务: {selected_tasks} | 平台: {args.platform}"
+            + (" | 预演" if eff_dry_run else "")
         )
 
     if eff_mode == "login":

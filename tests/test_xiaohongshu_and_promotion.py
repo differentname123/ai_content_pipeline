@@ -1744,6 +1744,101 @@ class TestPromotionDecoupledModules(unittest.TestCase):
         self.assertEqual(second_post["actions"][0]["template_id"], "")
         self.assertEqual(self.store.get_recent_template_usage(source="xiaohongshu"), {"tpl_1": 1})
 
+    def test_high_density_ops_log_summary_formatting(self) -> None:
+        from promotion.runner import _format_task_summary
+
+        snap = {
+            "raw_total": 95,
+            "raw_full": 5,
+            "pending_gen": 5,
+            "ready": 2,
+            "sent": 4,
+            "failed": 0,
+            "visible": 3,
+            "folded": 0,
+        }
+        cases = [
+            _format_task_summary(
+                "collect",
+                {
+                    "ok": True,
+                    "total_posts": 5,
+                    "card_screen": {"cards_total": 95, "cards_new": 95, "kept": 54, "uncertain": 35, "rejected": 6, "selected_for_detail": 5},
+                },
+                elapsed_s=209.2,
+                round_idx=1,
+                next_wait_min=30.0,
+                snapshot=snap,
+            ),
+            _format_task_summary(
+                "generate",
+                {"ok": True, "post_branch": {"posts_scanned": 0}, "followup_branch": {"followups_scanned": 0}, "actions_ready": 0, "llm_errors": 0},
+                elapsed_s=0.0,
+                round_idx=1,
+                next_wait_min=30.0,
+            ),
+            _format_task_summary(
+                "generate",
+                {
+                    "ok": True,
+                    "post_branch": {"posts_scanned": 5, "screen_passed": 4, "screen_rejected": 1},
+                    "followup_branch": {"followups_scanned": 1},
+                    "actions_ready": 4,
+                    "llm_errors": 0,
+                },
+                elapsed_s=12.4,
+                round_idx=2,
+                next_wait_min=30.0,
+                snapshot=snap,
+            ),
+            _format_task_summary(
+                "dispatch",
+                {
+                    "ok": True,
+                    "attempted": 0,
+                    "sent": 0,
+                    "failed": 0,
+                    "account_statuses": {"xhs_post_1": {"allowed": True, "posts_24h": 0, "recent_folded_streak": 0}},
+                },
+                elapsed_s=0.0,
+                round_idx=2,
+                next_wait_min=5.0,
+            ),
+            _format_task_summary(
+                "dispatch",
+                {
+                    "ok": True,
+                    "attempted": 4,
+                    "sent": 4,
+                    "failed": 0,
+                    "account_statuses": {"xhs_post_1": {"allowed": True, "posts_24h": 4, "recent_folded_streak": 0}},
+                },
+                elapsed_s=18.2,
+                round_idx=4,
+                next_wait_min=5.0,
+                snapshot=snap,
+            ),
+            _format_task_summary(
+                "patrol",
+                {"ok": True, "checked": 4, "visible": 3, "folded": 0, "inconclusive": 1, "synced_raw_posts": 2},
+                elapsed_s=8.5,
+                round_idx=2,
+                next_wait_min=30.0,
+                snapshot=snap,
+            ),
+        ]
+        for line in cases:
+            self.assertNotIn("\n", line)
+            self.assertNotIn("{", line)
+            self.assertLess(len(line), 180)
+        self.assertIn("扫卡95(新95)→预筛(荐54/待35/汰6)→详抓5/5", cases[0])
+        self.assertIn("大盘: 帖95(详5)", cases[0])
+        self.assertIn("无待处理帖/追问", cases[1])
+        self.assertIn("扫帖5(过4/汰1) 追问1→新待发4条", cases[2])
+        self.assertIn("待发=0 | 账号: xhs_post_1✅(24h=0,折=0)", cases[3])
+        self.assertIn("尝试4→成功4/失败0", cases[4])
+        self.assertIn("查4→可见3/折叠0/未决1", cases[5])
+
 
 if __name__ == "__main__":
     unittest.main()
