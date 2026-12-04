@@ -20,6 +20,7 @@ from common.common_utils import setup_logger
 from common.llm_gateway import call_llm_json, render_prompt_template
 from common.post_utils import get_unified_post_text
 from platforms.harvester_runner import PLATFORM_HARVEST_CONFIGS, harvest_by_keywords
+from platforms.harvesters.runtime_guards import BurnerHealthGuard, create_xhs_observer_guard
 from platforms.xhs_actions import XhsClient, build_xhs_note_url, parse_xhs_note_url
 from promotion.config import (
     BATCH_SCREEN_SIZE,
@@ -488,12 +489,14 @@ def patrol_comments(
     headless: bool = PATROL_HEADLESS,
     now_ts: Optional[int] = None,
     xhs_client: Optional[Any] = None,
+    health_guard: Optional[BurnerHealthGuard] = None,
 ) -> Dict[str, Any]:
     """
     全量巡逻近 N 小时（默认 24 小时）内发出及尚未首查的已发评论（按发送时间倒序，不截断）：
     1. 严禁发评账号目录与观察号目录相同；
-    2. 客观保存挂在我方评论下的全部楼中楼子回复（含我方自己的回复，不做过滤）；
-    3. 把本趟访问顺带拉回的最新评论列表与帖子详情同步更新回公共原帖库。
+    2. 与搜帖采集共享观察号冷却护栏；巡逻途中一旦遭遇验证码或掉线，立即熔断本轮后续帖子并挂起冷却；
+    3. 客观保存挂在我方评论下的全部楼中楼子回复（含我方自己的回复，不做过滤）；
+    4. 把本趟访问顺带拉回的最新评论列表与帖子详情同步更新回公共原帖库。
     """
     plat = str(platform or PLATFORM).strip().lower()
     now = int(now_ts if now_ts is not None else time.time())
@@ -520,6 +523,20 @@ def patrol_comments(
     t0 = time.monotonic()
     synced_post_keys: set[str] = set()
     to_patrol = store.find_actions_to_patrol(plat, window_hours=window_hours, now_ts=now)
+    if not to_patrol:
+        return summary
+
+    eff_guard: Optional[BurnerHealthGuard] = health_guard
+    if eff_guard is None and plat == "xiaohongshu" and observer_norm and observer_norm == _norm_dir(OBSERVER_USER_DATA_DIR):
+        eff_guard = create_xhs_observer_guard(observer_user_data_dir)
+    if eff_guard is not None:
+        in_cd, left_sec, cd_reason = eff_guard.check_cooldown("xhs_pull")
+        if in_cd:
+            msg = f"观察号处于冷却保护期（剩余 {left_sec // 60 + 1} 分钟），本轮跳过巡逻: {cd_reason}"
+            logger.warning(f"👀 [巡逻] ⏸ {msg}")
+            summary["errors"].append(msg)
+            summary["skipped_cooldown"] = True
+            return summary
 
     for idx, (post, action) in enumerate(to_patrol, start=1):
         aid = str(action.get("sent_by_account") or "")
@@ -605,6 +622,28 @@ def patrol_comments(
                 "message": err_msg,
             }
         )
+
+        is_risk_or_offline = bool(
+            v_res.get("is_risk_blocked")
+            or v_res.get("is_offline")
+            or err_code in ("RISK_CONTROL_BLOCKED", "ACCOUNT_OFFLINE")
+        )
+        if is_risk_or_offline:
+            if eff_guard is not None:
+                eff_guard.mark_cooldown(
+                    "xhs_pull",
+                    reason=f"{err_code or 'RISK_CONTROL_BLOCKED'}: {err_msg[:120]}",
+                    channel="巡逻验存",
+                    status="offline" if v_res.get("is_offline") else "risk",
+                )
+            remaining = len(to_patrol) - idx
+            stop_msg = (
+                f"巡逻遇到{'账号掉线' if v_res.get('is_offline') else '验证码/风控'}拦截，"
+                f"立即熔断本轮剩余 {remaining} 条验存并挂起冷却"
+            )
+            logger.warning(f"👀 [巡逻] 🛑 {stop_msg}")
+            summary["errors"].append(stop_msg)
+            break
 
     return summary
 

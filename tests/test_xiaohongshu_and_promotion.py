@@ -2392,6 +2392,116 @@ class TestPromotionDecoupledModules(unittest.TestCase):
         self.assertFalse(res_empty["ok"])
         self.assertEqual(res_empty["error_code"], "COMMENT_LIST_NOT_LOADED")
 
+    def test_observer_cooldown_and_patrol_circuit_breaker_plus_load_wait(self) -> None:
+        import os
+        import time
+        from platforms.harvesters.runtime_guards import create_xhs_observer_guard
+
+        # 1) 小红书观察号冷却不被 Cookies mtime 改动误清除（必须显式 mark_healthy 或到期才解封）
+        obs_dir = Path(self.tmp_dir.name) / "xhs_pull_test"
+        cookie_path = obs_dir / "Default" / "Network" / "Cookies"
+        cookie_path.parent.mkdir(parents=True, exist_ok=True)
+        cookie_path.write_bytes(b"c1")
+        guard = create_xhs_observer_guard(str(obs_dir), state_filename=f"xhs_test_cd_{uuid.uuid4().hex}.json")
+        try:
+            guard.mark_cooldown("xhs_pull", reason="RISK_CONTROL_BLOCKED: 页面触发安全验证", cooldown_sec=3600)
+            self.assertTrue(guard.check_cooldown("xhs_pull")[0])
+
+            now_mtime = cookie_path.stat().st_mtime + 20
+            os.utime(cookie_path, (now_mtime, now_mtime))
+            self.assertTrue(guard.check_cooldown("xhs_pull")[0])
+
+            # 2) patrol_comments 遇风控立刻熔断本轮后续帖子并写入同一冷却护栏；下轮在冷却期直接跳过
+            viewer_dir = str(obs_dir)
+            poster_dir = str(Path(self.tmp_dir.name) / "xhs_post_test")
+            acc = {"account_id": "acc_p", "platform": "xiaohongshu", "user_data_dir": poster_dir, "enabled": True}
+            now_ts = int(time.time())
+            for i in range(1, 4):
+                self.store.save_deep_gen_result(
+                    {"source": "xiaohongshu", "post_id": f"np_{i}", "post_title": f"待巡逻帖{i}"},
+                    scan_status="matched",
+                    scan_note="ok",
+                    comments_count=0,
+                    new_actions=[make_action(action_id=f"ap_{i}", status="sent", sent_by_account="acc_p", sent_at=now_ts - i * 10, sent_comment_id=f"cid_{i}")],
+                    now_ts=now_ts - i * 10,
+                )
+
+            guard.mark_healthy("xhs_pull")
+            verify_calls = []
+
+            class _RiskPatrolClient:
+                def verify_comment_visible(self, note_url, **_kw):
+                    verify_calls.append(note_url)
+                    return {
+                        "ok": False,
+                        "verdict": "inconclusive",
+                        "error_code": "RISK_CONTROL_BLOCKED",
+                        "is_risk_blocked": True,
+                        "message": "页面触发小红书安全验证码拦截",
+                    }
+
+            res_round1 = patrol_comments(
+                self.store,
+                platform="xiaohongshu",
+                observer_user_data_dir=viewer_dir,
+                poster_accounts=[acc],
+                window_hours=24,
+                now_ts=now_ts,
+                xhs_client=_RiskPatrolClient(),
+                health_guard=guard,
+            )
+            self.assertEqual(len(verify_calls), 1)
+            self.assertEqual(res_round1["checked"], 1)
+            self.assertEqual(res_round1["inconclusive"], 1)
+            self.assertTrue(guard.check_cooldown("xhs_pull")[0])
+
+            res_round2 = patrol_comments(
+                self.store,
+                platform="xiaohongshu",
+                observer_user_data_dir=viewer_dir,
+                poster_accounts=[acc],
+                window_hours=24,
+                now_ts=now_ts + 60,
+                xhs_client=_RiskPatrolClient(),
+                health_guard=guard,
+            )
+            self.assertEqual(len(verify_calls), 1)
+            self.assertEqual(res_round2["checked"], 0)
+            self.assertTrue(res_round2.get("skipped_cooldown"))
+        finally:
+            if guard.state_path.exists():
+                guard.state_path.unlink()
+
+        # 3) verify_comment_visible 先等 domcontentloaded，且 _collect_comments_with_meta 遇风控立刻早退（不等满 15s）
+        client = XhsClient()
+        load_states = []
+        waits = [0]
+
+        class _LoadPage:
+            def wait_for_load_state(self, state, **_kw):
+                load_states.append(state)
+
+            def wait_for_timeout(self, _ms):
+                waits[0] += 1
+
+        @contextmanager
+        def _fake_eph(*_a, **_k):
+            yield object(), _LoadPage()
+
+        with (
+            mock.patch("platforms.xhs_actions.open_xhs_ephemeral_page", side_effect=_fake_eph),
+            mock.patch.object(client, "_attach_network_tracker", return_value={"comment_payloads": [], "api_events": []}),
+            mock.patch.object(client, "_goto_resilient"),
+            mock.patch.object(client, "_check_risk_or_offline", return_value=("RISK_CONTROL_BLOCKED", "验证码")),
+        ):
+            res_v = client.verify_comment_visible(
+                "https://www.xiaohongshu.com/explore/675a112233445566778899aa",
+                expected_text="测试评论",
+            )
+        self.assertEqual(load_states, ["domcontentloaded"])
+        self.assertEqual(waits[0], 0)
+        self.assertEqual(res_v["error_code"], "RISK_CONTROL_BLOCKED")
+
 
 if __name__ == "__main__":
     unittest.main()

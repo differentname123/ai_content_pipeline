@@ -20,7 +20,7 @@ from common.common_utils import (
 )
 from common.post_utils import assert_not_x_myself_dir
 from platforms.harvesters.base_harvester import BasePlatformHarvester
-from platforms.harvesters.runtime_guards import BurnerHealthGuard
+from platforms.harvesters.runtime_guards import BurnerHealthGuard, create_xhs_observer_guard
 from platforms.xhs_actions import XhsClient, to_standard_post
 
 logger = logging.getLogger(__name__)
@@ -46,9 +46,7 @@ class XiaohongshuHarvester(BasePlatformHarvester):
         assert_not_x_myself_dir(self.burner_user_data_dir, context="xiaohongshu_harvester")
 
         self.client = client or XhsClient()
-        self.health_guard = health_guard or BurnerHealthGuard(
-            platform=PLATFORM_XIAOHONGSHU,
-            state_filename="xhs_burner_health_state.json",
+        self.health_guard = health_guard or create_xhs_observer_guard(
             session_dir=self.burner_user_data_dir,
             cooldown_seconds=BURNER_COOLDOWN_SECONDS,
         )

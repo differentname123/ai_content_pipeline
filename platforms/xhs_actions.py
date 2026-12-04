@@ -2048,8 +2048,14 @@ class XhsClient:
         expand_parent_comment_id: str = "",
     ) -> Tuple[List[Dict[str, Any]], bool]:
         comments: List[Dict[str, Any]] = []
-        deadline = time.monotonic() + 8.0
+        deadline = time.monotonic() + 15.0
+        ticks = 0
         while time.monotonic() < deadline and not tracker["comment_payloads"]:
+            if ticks % 2 == 0:
+                err_c, _ = self._check_risk_or_offline(page, tracker)
+                if err_c:
+                    break
+            ticks += 1
             page.wait_for_timeout(250)
 
         expanded_parent = False
@@ -2838,6 +2844,11 @@ class XhsClient:
             with ctx_mgr as (_ctx, page):
                 tracker = self._attach_network_tracker(page)
                 self._goto_resilient(page, target_url, timeout=25000)
+                if hasattr(page, "wait_for_load_state"):
+                    try:
+                        page.wait_for_load_state("domcontentloaded", timeout=10000)
+                    except Exception:
+                        pass
 
                 comments, has_more = self._collect_comments_with_meta(
                     page,

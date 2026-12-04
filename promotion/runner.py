@@ -24,7 +24,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 from common.common_utils import DEFAULT_SESSION_ROOT
 from common.daemon import run_daemon_loop
-from platforms.harvesters.runtime_guards import BurnerHealthGuard
+from platforms.harvesters.runtime_guards import create_xhs_observer_guard
 from platforms.xhs_actions import XhsClient
 from promotion.config import (
     BATCH_SCREEN_SIZE,
@@ -49,6 +49,7 @@ from promotion.config import (
 from promotion.store import PromoStore
 from promotion.workers import (
     _get_logger,
+    _norm_dir,
     collect_posts,
     dispatch_replies,
     generate_followup_replies,
@@ -554,10 +555,9 @@ def _clear_stale_observer_cooldown(
     """人工重启推广工作台时，跳过上次进程遗留的小红书观察号冷却（当前进程内再次遇风控仍自动冷却 6h）。"""
     if str(platform or "").strip().lower() != "xiaohongshu":
         return False
-    guard = BurnerHealthGuard(
-        platform="xiaohongshu",
-        state_filename=state_filename,
+    guard = create_xhs_observer_guard(
         session_dir=observer_user_data_dir,
+        state_filename=state_filename,
     )
     in_cd, left_sec, reason = guard.check_cooldown("xhs_pull")
     if not in_cd:
@@ -616,11 +616,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
 
     if eff_mode == "login":
+        target_dir = _resolve_account_dir(eff_target)
         res = XhsClient().open_for_login(
-            _resolve_account_dir(eff_target),
+            target_dir,
             timeout_sec=0.0,
             wait_until_closed=True,
         )
+        if (
+            res.get("ok")
+            and res.get("online")
+            and str(args.platform or "").strip().lower() == "xiaohongshu"
+            and _norm_dir(target_dir) == _norm_dir(OBSERVER_USER_DATA_DIR)
+        ):
+            create_xhs_observer_guard(OBSERVER_USER_DATA_DIR).mark_healthy("xhs_pull")
+            logger.info("[推广工作台] 观察号扫码登录/过验证完成，已解除冷却保护。")
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
 
@@ -629,7 +638,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("online") else 1
 
-    if eff_mode in ("daemon", "once") and "collect" in selected_tasks:
+    if eff_mode in ("daemon", "once") and ("collect" in selected_tasks or "patrol" in selected_tasks):
         _clear_stale_observer_cooldown(args.platform, OBSERVER_USER_DATA_DIR, logger)
 
     if eff_mode == "daemon":

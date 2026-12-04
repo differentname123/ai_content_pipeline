@@ -44,16 +44,26 @@ class BurnerHealthGuard:
         state_filename: str,
         session_dir: Optional[str] = None,
         cooldown_seconds: int = 6 * 3600,
+        auto_unlock_on_cookie_mtime: Optional[bool] = None,
     ) -> None:
         self.platform = str(platform or "unknown").strip().lower()
         assert_not_x_myself_dir(session_dir, context=f"{self.platform}_burner_guard")
         self.session_dir = str(session_dir).strip() if session_dir else ""
         self.state_path = Path(get_runtime_file_path(state_filename))
         self.cooldown_seconds = max(300, int(cooldown_seconds))
+        # 小红书等持久化浏览器上下文在内部每次启动/关闭都会改写 Cookies mtime，不可当作人工解封指纹；
+        # 仅在显式重置（重启/扫码登录）或未设禁用的纯脚本 Cookie 通道才按 mtime 自愈。
+        self.auto_unlock_on_cookie_mtime = (
+            (self.platform != "xiaohongshu")
+            if auto_unlock_on_cookie_mtime is None
+            else bool(auto_unlock_on_cookie_mtime)
+        )
         self._lock = _get_path_lock(self.state_path)
 
     def compute_fingerprint(self, token_hint: str = "") -> str:
         """结合 token 尾号与本地浏览器 Cookies 文件更新时间计算会话指纹，人工解锁后自动感知解封。"""
+        if not self.auto_unlock_on_cookie_mtime:
+            return f"{token_hint}:locked"
         mtime_int = 0
         if self.session_dir and os.path.isdir(self.session_dir):
             for rel in (
@@ -178,6 +188,22 @@ class BurnerHealthGuard:
                     self._write_state_unlocked(state_map)
                 except Exception:
                     pass
+
+
+def create_xhs_observer_guard(
+    session_dir: Optional[str] = None,
+    *,
+    state_filename: str = "xhs_burner_health_state.json",
+    cooldown_seconds: int = 6 * 3600,
+) -> BurnerHealthGuard:
+    """创建小红书观察号统一冷却护栏（搜帖采集与巡逻验存共用单一真源）。"""
+    return BurnerHealthGuard(
+        platform="xiaohongshu",
+        state_filename=state_filename,
+        session_dir=session_dir,
+        cooldown_seconds=cooldown_seconds,
+        auto_unlock_on_cookie_mtime=False,
+    )
 
 
 class SubSourceCooldownGuard:
