@@ -763,6 +763,7 @@ class PromoStore:
                 break
 
         in_cd, left_sec, cd_reason = self.get_account_cooldown(aid)
+        can_comment = bool(account.get("can_comment", True))
 
         if not bool(account.get("enabled", True)):
             return {
@@ -771,6 +772,7 @@ class PromoStore:
                 "allowed": False,
                 "state": "disabled",
                 "reason": "账号已在配置中停用",
+                "can_comment": can_comment,
                 "total_sent": len(sent_actions),
                 "posts_24h": posts_24h,
                 "recent_folded_streak": folded_streak,
@@ -784,10 +786,38 @@ class PromoStore:
                 "allowed": False,
                 "state": "risk_cooldown",
                 "reason": f"风控/掉线冷却保护期（剩余 {left_sec // 60 + 1} 分钟）: {cd_reason}",
+                "can_comment": can_comment,
                 "total_sent": len(sent_actions),
                 "posts_24h": posts_24h,
                 "recent_folded_streak": folded_streak,
                 "cooldown_left_sec": left_sec,
+            }
+
+        if not can_comment:
+            if require_comment_quota:
+                return {
+                    "account_id": aid,
+                    "platform": plat,
+                    "allowed": False,
+                    "state": "verify_only",
+                    "reason": "该账号仅用于他号抽检，不发送评论",
+                    "can_comment": False,
+                    "total_sent": len(sent_actions),
+                    "posts_24h": posts_24h,
+                    "recent_folded_streak": folded_streak,
+                    "cooldown_left_sec": 0,
+                }
+            return {
+                "account_id": aid,
+                "platform": plat,
+                "allowed": True,
+                "state": "verify_only",
+                "reason": "仅用于他号抽检（不发评）",
+                "can_comment": False,
+                "total_sent": len(sent_actions),
+                "posts_24h": posts_24h,
+                "recent_folded_streak": folded_streak,
+                "cooldown_left_sec": 0,
             }
 
         if require_comment_quota:
@@ -799,6 +829,7 @@ class PromoStore:
                     "allowed": False,
                     "state": "folded_paused",
                     "reason": f"最近连续 {folded_streak} 条评论被折叠，已暂停该账号发评",
+                    "can_comment": can_comment,
                     "total_sent": len(sent_actions),
                     "posts_24h": posts_24h,
                     "recent_folded_streak": folded_streak,
@@ -813,6 +844,7 @@ class PromoStore:
                     "allowed": False,
                     "state": "daily_limit_reached",
                     "reason": f"近 24 小时已发 {posts_24h} 条，已达单号日上限 ({day_cap})，等待窗口释放",
+                    "can_comment": can_comment,
                     "total_sent": len(sent_actions),
                     "posts_24h": posts_24h,
                     "recent_folded_streak": folded_streak,
@@ -825,6 +857,7 @@ class PromoStore:
             "allowed": True,
             "state": "available",
             "reason": "账号可用",
+            "can_comment": can_comment,
             "total_sent": len(sent_actions),
             "posts_24h": posts_24h,
             "recent_folded_streak": folded_streak,
@@ -884,7 +917,7 @@ class PromoStore:
                 consecutive_folded_limit=consecutive_folded_limit,
                 daily_limit=daily_limit,
                 now_ts=now,
-                require_comment_quota=True,
+                require_comment_quota=bool(acc.get("can_comment", True)),
             )
             for acc in accounts
             if not src_filter or str(acc.get("platform") or "").strip().lower() == src_filter

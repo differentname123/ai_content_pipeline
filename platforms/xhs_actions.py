@@ -254,15 +254,21 @@ def human_type_text(page: Any, text: str) -> None:
 
 
 def human_click_locator(page: Any, locator: Any, timeout_ms: int = 5000) -> None:
-    """模拟真实桌面鼠标移动并点击元素内部随机坐标（无 JS 假点击）。"""
+    """模拟真实桌面鼠标移动并点击元素内部安全可见坐标（居中避让顶部吸顶栏，被遮挡时自动兜底）。"""
     if hasattr(locator, "wait_for"):
         locator.wait_for(state="visible", timeout=timeout_ms)
     try:
-        if hasattr(locator, "scroll_into_view_if_needed"):
+        if hasattr(locator, "evaluate"):
+            locator.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
+        elif hasattr(locator, "scroll_into_view_if_needed"):
             locator.scroll_into_view_if_needed(timeout=min(timeout_ms, 3000))
     except Exception:
-        pass
-    human_pause(0.08, 0.2)
+        try:
+            if hasattr(locator, "scroll_into_view_if_needed"):
+                locator.scroll_into_view_if_needed(timeout=min(timeout_ms, 3000))
+        except Exception:
+            pass
+    human_pause(0.12, 0.25)
     box = None
     try:
         if hasattr(locator, "bounding_box"):
@@ -276,14 +282,44 @@ def human_click_locator(page: Any, locator: Any, timeout_ms: int = 5000) -> None
         and float(box.get("width", 0) or 0) > 2
         and float(box.get("height", 0) or 0) > 2
     ):
+        vp_h = 900.0
+        try:
+            if hasattr(page, "evaluate"):
+                raw_vh = page.evaluate("() => window.innerHeight || 900")
+                if isinstance(raw_vh, (int, float)) and float(raw_vh) > 100:
+                    vp_h = float(raw_vh)
+        except Exception:
+            vp_h = 900.0
+        top_y = float(box["y"])
+        bot_y = top_y + float(box["height"])
+        if top_y < 120.0 and bot_y > 140.0:
+            top_y = 120.0
+        bot_y = min(bot_y, vp_h - 10.0)
         tx = float(box["x"]) + float(box["width"]) * random.uniform(0.25, 0.75)
-        ty = float(box["y"]) + float(box["height"]) * random.uniform(0.25, 0.75)
-        mouse.move(tx, ty, steps=random.randint(6, 14))
-        time.sleep(random.uniform(0.06, 0.15))
-        mouse.down()
-        time.sleep(random.uniform(0.04, 0.11))
-        mouse.up()
-        return
+        ty = top_y + max(2.0, bot_y - top_y) * random.uniform(0.25, 0.75)
+        hit_ok = True
+        try:
+            if hasattr(locator, "evaluate"):
+                raw_hit = locator.evaluate(
+                    """(el, pt) => {
+                        const hit = document.elementFromPoint(pt.x, pt.y);
+                        if (!hit) return true;
+                        const card = el.closest('section.note-item') || el;
+                        return hit === el || el.contains(hit) || hit.contains(el) || card.contains(hit);
+                    }""",
+                    {"x": tx, "y": ty},
+                )
+                if isinstance(raw_hit, bool):
+                    hit_ok = raw_hit
+        except Exception:
+            hit_ok = True
+        if hit_ok and 0.0 < ty < vp_h:
+            mouse.move(tx, ty, steps=random.randint(6, 14))
+            time.sleep(random.uniform(0.06, 0.15))
+            mouse.down()
+            time.sleep(random.uniform(0.04, 0.11))
+            mouse.up()
+            return
     try:
         locator.click(timeout=timeout_ms)
     except TypeError:
@@ -3296,6 +3332,20 @@ class XhsBrowserSession:
         except Exception:
             pass
 
+    def release_idle_memory(self) -> bool:
+        """空闲等待前将闲置标签页切至 about:blank 释放重型 SPA 内存（不关窗口、不抢焦点）。"""
+        if not self.is_alive():
+            return False
+        try:
+            cur_url = str(getattr(self.page, "url", "") or "").lower()
+            if cur_url != "about:blank":
+                self.page.goto("about:blank", wait_until="commit", timeout=5000)
+            self._trim_extra_tabs()
+            logger.info(f"🧹 [常驻浏览器|{self.user_data_dir.name}] 空闲已切换空白页释放内存")
+            return True
+        except Exception:
+            return False
+
     def _risk_result(self, err_code: str, reason: str, page: Any, extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         toast = self._xhs._collect_page_toasts(page)
         out: Dict[str, Any] = {
@@ -3452,12 +3502,12 @@ class XhsBrowserSession:
                         continue
                     before_cnt = len(tracker["search_payloads"])
                     human_click_locator(page, opt, timeout_ms=4000)
-                    wait_dl = time.monotonic() + 5.5
+                    wait_dl = time.monotonic() + 10.0
                     while time.monotonic() < wait_dl and len(tracker["search_payloads"]) == before_cnt:
                         page.wait_for_timeout(200)
                     if len(tracker["search_payloads"]) > before_cnt:
                         tracker["search_payloads"] = tracker["search_payloads"][before_cnt:]
-                        human_pause(0.4, 0.8)
+                        human_pause(0.6, 1.0)
                         return True
                 except Exception:
                     continue
@@ -3530,7 +3580,12 @@ class XhsBrowserSession:
                     return self._risk_result(err_c, reason, page, {"keyword": kw, "items": []})
 
                 if sort not in ("", "general"):
-                    self._apply_search_sort_once(page, tracker, sort=sort)
+                    pre_sort_cnt = len(tracker["search_payloads"])
+                    sort_ok = self._apply_search_sort_once(page, tracker, sort=sort)
+                    if not sort_ok:
+                        human_pause(1.2, 1.8)
+                        if len(tracker["search_payloads"]) > pre_sort_cnt:
+                            tracker["search_payloads"] = tracker["search_payloads"][pre_sort_cnt:]
 
                 collected: List[Dict[str, Any]] = []
                 seen_ids: set[str] = set()
@@ -3577,6 +3632,13 @@ class XhsBrowserSession:
                     if err_c:
                         return self._risk_result(err_c, reason, page, {"keyword": kw, "items": []})
 
+                try:
+                    if hasattr(page, "evaluate"):
+                        page.evaluate("() => window.scrollTo(0, 0)")
+                    human_pause(0.25, 0.45)
+                except Exception:
+                    pass
+
                 return {
                     "ok": True,
                     "platform": self.platform_code,
@@ -3613,6 +3675,75 @@ class XhsBrowserSession:
             pass
         return None
 
+    @staticmethod
+    def _get_scroller_metrics(page: Any) -> Optional[Dict[str, float]]:
+        try:
+            if not hasattr(page, "evaluate"):
+                return None
+            raw = page.evaluate(
+                """() => {
+                    for (const sel of ['.note-scroller', '.comments-container']) {
+                        const el = document.querySelector(sel);
+                        if (el && el.scrollHeight > el.clientHeight + 10) {
+                            return { top: el.scrollTop, client: el.clientHeight, height: el.scrollHeight };
+                        }
+                    }
+                    const doc = document.scrollingElement || document.documentElement;
+                    if (doc && doc.scrollHeight > doc.clientHeight + 10) {
+                        return { top: doc.scrollTop, client: doc.clientHeight, height: doc.scrollHeight };
+                    }
+                    const fb = document.querySelector('.note-scroller');
+                    return fb ? { top: fb.scrollTop, client: fb.clientHeight, height: fb.scrollHeight } : null;
+                }"""
+            )
+            if isinstance(raw, dict) and "top" in raw and "client" in raw and "height" in raw:
+                return {
+                    "top": float(raw["top"]),
+                    "client": float(raw["client"]),
+                    "height": float(raw["height"]),
+                }
+        except Exception:
+            pass
+        return None
+
+    def _scroll_comments_step(
+        self,
+        page: Any,
+        scroller_box: Optional[Dict[str, Any]],
+        *,
+        wheel_rounds: int = 2,
+    ) -> Tuple[bool, bool]:
+        before = self._get_scroller_metrics(page)
+        if scroller_box is not None:
+            human_wheel_in_box(page, scroller_box, rounds=wheel_rounds, dy_range=(440, 660), pause_range=(0.25, 0.45))
+        after = self._get_scroller_metrics(page)
+
+        need_fallback = scroller_box is None or (
+            before is not None
+            and after is not None
+            and after["top"] <= before["top"] + 2.0
+            and after["top"] + after["client"] < after["height"] - 60.0
+        )
+        if need_fallback:
+            mouse = getattr(page, "mouse", None)
+            if mouse is not None and hasattr(mouse, "wheel"):
+                for _ in range(max(1, int(wheel_rounds))):
+                    mouse.wheel(0, random.randint(520, 720))
+                    human_pause(0.25, 0.4)
+                after = self._get_scroller_metrics(page)
+
+        moved = (
+            True
+            if (before is None or after is None)
+            else (after["top"] > before["top"] + 2.0 or after["height"] > before["height"] + 2.0)
+        )
+        at_bottom = (
+            True
+            if after is None
+            else (after["top"] + after["client"] >= after["height"] - 80.0)
+        )
+        return moved, at_bottom
+
     def _collect_visible_modal_comment_ids(self, page: Any) -> List[str]:
         try:
             ids = page.evaluate(
@@ -3643,11 +3774,19 @@ class XhsBrowserSession:
         try:
             page = self.ensure_alive()
             card_loc = self._find_visible_card_link(page, nid)
-            for _ in range(3):
+            if card_loc is None:
+                try:
+                    if hasattr(page, "evaluate"):
+                        page.evaluate("() => window.scrollTo(0, 0)")
+                    human_pause(0.3, 0.5)
+                except Exception:
+                    pass
+                card_loc = self._find_visible_card_link(page, nid)
+            for _ in range(5):
                 if card_loc is not None:
                     break
                 page.mouse.wheel(0, random.randint(450, 700))
-                human_pause(0.6, 1.1)
+                human_pause(0.5, 0.9)
                 card_loc = self._find_visible_card_link(page, nid)
 
             if card_loc is None:
@@ -3663,7 +3802,20 @@ class XhsBrowserSession:
             try:
                 human_click_locator(page, card_loc, timeout_ms=5000)
 
+                def _pick_feed_detail(cur_u: str) -> Optional[Dict[str, Any]]:
+                    fallback_d: Optional[Dict[str, Any]] = None
+                    for pl in reversed(tracker.get("feed_payloads") or []):
+                        parsed = parse_xhs_note_detail(pl, note_url=cur_u)
+                        if parsed is not None:
+                            if parsed.get("note_id") == nid:
+                                return parsed
+                            if fallback_d is None:
+                                fallback_d = parsed
+                    return fallback_d
+
                 detail: Optional[Dict[str, Any]] = None
+                dom_fallback: Optional[Dict[str, Any]] = None
+                modal_seen_at: Optional[float] = None
                 dl = time.monotonic() + 12.0
                 while time.monotonic() < dl:
                     err_c, reason = self._xhs._check_risk_or_offline(page, tracker)
@@ -3671,7 +3823,7 @@ class XhsBrowserSession:
                         return self._risk_result(err_c, reason, page, {"post_id": nid})
                     cur_url = str(getattr(page, "url", "") or "")
                     if tracker["feed_payloads"]:
-                        detail = parse_xhs_note_detail(tracker["feed_payloads"][-1], note_url=cur_url)
+                        detail = _pick_feed_detail(cur_url)
                         if detail is not None:
                             break
                     try:
@@ -3679,11 +3831,18 @@ class XhsBrowserSession:
                     except Exception:
                         has_modal = False
                     if has_modal:
+                        if modal_seen_at is None:
+                            modal_seen_at = time.monotonic()
                         dom_det = self._xhs._dom_extract_note_detail(page, target_url=cur_url)
                         if dom_det is not None:
-                            detail = dom_det
-                            break
+                            dom_fallback = dom_det
+                            if str(dom_det.get("desc") or "").strip() or (time.monotonic() - modal_seen_at >= 3.0):
+                                detail = dom_det
+                                break
                     page.wait_for_timeout(250)
+
+                if detail is None and dom_fallback is not None:
+                    detail = dom_fallback
 
                 if detail is None:
                     err_c, reason = self._xhs._check_risk_or_offline(page, tracker)
@@ -3706,6 +3865,13 @@ class XhsBrowserSession:
                         break
                     page.wait_for_timeout(200)
 
+                if not str(detail.get("desc") or "").strip() and tracker["feed_payloads"]:
+                    late_det = _pick_feed_detail(str(getattr(page, "url", "") or ""))
+                    if late_det:
+                        for fk in ("desc", "title", "tags"):
+                            if not detail.get(fk) and late_det.get(fk):
+                                detail[fk] = late_det[fk]
+
                 comments: List[Dict[str, Any]] = []
 
                 def _drain_modal_cmts() -> bool:
@@ -3723,13 +3889,14 @@ class XhsBrowserSession:
                 has_more = _drain_modal_cmts()
                 scroller_box = self._get_scroller_box(page)
                 no_new = 0
-                for _ in range(4):
-                    if len(comments) >= max_comments or not has_more or scroller_box is None:
+                for _ in range(5):
+                    if len(comments) >= max_comments or not has_more:
                         break
                     before_cnt = len(comments)
                     before_pl = len(tracker["comment_payloads"])
-                    human_wheel_in_box(page, scroller_box, rounds=1, dy_range=(340, 520), pause_range=(0.7, 1.2))
-                    wait_end = time.monotonic() + 3.0
+                    moved, at_bottom = self._scroll_comments_step(page, scroller_box, wheel_rounds=2)
+                    wait_sec = 2.0 if (at_bottom or not moved) else 0.4
+                    wait_end = time.monotonic() + wait_sec
                     while time.monotonic() < wait_end and len(tracker["comment_payloads"]) == before_pl:
                         page.wait_for_timeout(200)
                     err_c, reason = self._xhs._check_risk_or_offline(page, tracker)
@@ -3737,9 +3904,10 @@ class XhsBrowserSession:
                         return self._risk_result(err_c, reason, page, {"post_id": nid})
                     has_more = _drain_modal_cmts()
                     if len(comments) == before_cnt:
-                        no_new += 1
-                        if no_new >= 2:
-                            break
+                        if at_bottom or not moved:
+                            no_new += 1
+                            if no_new >= 2:
+                                break
                     else:
                         no_new = 0
 
@@ -4212,13 +4380,14 @@ class XhsBrowserSession:
                 matched = match_verified_comment(comments, comment_id=comment_id, expected_text=expected_text)
                 scroller_box = self._get_scroller_box(page)
                 no_new = 0
-                for _ in range(6):
-                    if matched is not None or len(comments) >= max_comments or not has_more or scroller_box is None:
+                for _ in range(14):
+                    if matched is not None or len(comments) >= max_comments or not has_more:
                         break
                     before_cnt = len(comments)
                     before_pl = len(tracker["comment_payloads"])
-                    human_wheel_in_box(page, scroller_box, rounds=1, dy_range=(360, 560), pause_range=(0.7, 1.3))
-                    wait_end = time.monotonic() + 3.0
+                    moved, at_bottom = self._scroll_comments_step(page, scroller_box, wheel_rounds=2)
+                    wait_sec = 2.5 if (at_bottom or not moved) else 0.5
+                    wait_end = time.monotonic() + wait_sec
                     while time.monotonic() < wait_end and len(tracker["comment_payloads"]) == before_pl:
                         page.wait_for_timeout(200)
                     err_c, reason = self._xhs._check_risk_or_offline(page, tracker)
@@ -4231,9 +4400,10 @@ class XhsBrowserSession:
                     has_more = _drain_cmts()
                     matched = match_verified_comment(comments, comment_id=comment_id, expected_text=expected_text)
                     if len(comments) == before_cnt:
-                        no_new += 1
-                        if no_new >= 2:
-                            break
+                        if at_bottom or not moved:
+                            no_new += 1
+                            if no_new >= 3:
+                                break
                     else:
                         no_new = 0
 
@@ -4269,11 +4439,6 @@ class XhsBrowserSession:
                 }
             finally:
                 self._xhs._detach_network_tracker(page, tracker)
-                try:
-                    if not page.is_closed():
-                        self._xhs._goto_resilient(page, XHS_EXPLORE_URL, timeout=15000)
-                except Exception:
-                    pass
         except XhsLockTimeoutError as exc:
             return {"ok": False, "platform": self.platform_code, "url": target_url, "verdict": "inconclusive", "error_code": "LOCK_TIMEOUT", "message": str(exc)}
         except Exception as exc:

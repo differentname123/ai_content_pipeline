@@ -30,6 +30,7 @@ from platforms.xhs_actions import (
     XhsClient,
     build_xhs_note_url,
     detect_xhs_risk_or_offline,
+    human_click_locator,
     match_verified_comment,
     parse_xhs_comments,
     parse_xhs_count,
@@ -868,6 +869,10 @@ class _FakeXhsSession:
         self.calls.append(("close", (), {}))
         self._alive = False
 
+    def release_idle_memory(self) -> bool:
+        self.calls.append(("release_idle_memory", (), {}))
+        return True
+
     def search_keyword(self, keyword: str, *, sort: str = "latest", limit: int = 20):
         self.calls.append(("search_keyword", (keyword,), {"sort": sort, "limit": limit}))
         if keyword in self.search_script:
@@ -1482,6 +1487,228 @@ class TestPromotionDecoupledModules(unittest.TestCase):
         self.assertIn("对等账号状态", text)
         self.assertNotIn("锁定待发", text)
         self.assertIn("acc_1", text)
+
+    def test_open_card_and_read_waits_for_body_and_scrolls_to_top(self) -> None:
+        sess = XhsBrowserSession(Path(self.tmp_dir.name) / "sess_body", headless=True)
+        sess.context = object()
+        nid = "6b121cb3000000000d03a6d2"
+        tracker = {
+            "feed_payloads": [],
+            "comment_payloads": [],
+            "top_comment_payloads": [],
+            "api_events": [],
+        }
+        fake_page = mock.MagicMock()
+        fake_page.url = f"https://www.xiaohongshu.com/search_result?keyword=test"
+        fake_page.is_closed.return_value = False
+        fake_page.get_by_role.return_value.first.wait_for.side_effect = TimeoutError("alive")
+        fake_page.locator.return_value.count.return_value = 1
+
+        scroll_calls = []
+
+        def _fake_eval(js, *_a):
+            scroll_calls.append(str(js))
+            return None
+
+        fake_page.evaluate.side_effect = _fake_eval
+
+        def _fake_wait_timeout(_ms):
+            # Simulate /feed payload arriving shortly after the DOM modal shell renders without desc
+            if not tracker["feed_payloads"]:
+                tracker["feed_payloads"].append(
+                    {
+                        "data": {
+                            "items": [
+                                {
+                                    "id": nid,
+                                    "note_card": {
+                                        "note_id": nid,
+                                        "title": "三人团蹲互拼",
+                                        "desc": "完整帖子正文在这里",
+                                        "type": "normal",
+                                        "user": {"user_id": "u1", "nickname": "楼主"},
+                                        "interact_info": {"liked_count": "3", "comment_count": "0"},
+                                    },
+                                }
+                            ]
+                        }
+                    }
+                )
+
+        fake_page.wait_for_timeout.side_effect = _fake_wait_timeout
+        sess.page = fake_page
+
+        fake_card_loc = object()
+        find_seq = iter([None, fake_card_loc])
+
+        with (
+            mock.patch.object(sess, "_find_visible_card_link", side_effect=lambda *_a, **_k: next(find_seq, fake_card_loc)),
+            mock.patch.object(sess._xhs, "_attach_network_tracker", return_value=tracker),
+            mock.patch.object(sess._xhs, "_detach_network_tracker"),
+            mock.patch.object(sess._xhs, "_check_risk_or_offline", return_value=("", "")),
+            mock.patch.object(
+                sess._xhs,
+                "_dom_extract_note_detail",
+                return_value={"note_id": nid, "note_url": fake_page.url, "title": "三人团蹲互拼", "desc": "", "images": ["a.jpg"], "comment_count": 0, "comments": []},
+            ),
+            mock.patch.object(sess, "_get_scroller_box", return_value=None),
+            mock.patch.object(sess, "_collect_visible_modal_comment_ids", return_value=[]),
+            mock.patch("platforms.xhs_actions.human_click_locator"),
+            mock.patch("platforms.xhs_actions.human_pause"),
+        ):
+            res = sess.open_card_and_read(nid, max_comments=25)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["detail"]["desc"], "完整帖子正文在这里")
+        self.assertTrue(any("window.scrollTo(0, 0)" in s for s in scroll_calls))
+
+    def test_verify_comment_by_url_paginates_past_page1_and_releases_idle_memory(self) -> None:
+        sess = XhsBrowserSession(Path(self.tmp_dir.name) / "sess_vf", headless=True)
+        sess.context = object()
+        nid = "6b121cb3000000000d03a6d2"
+        goto_urls = []
+
+        fake_page = mock.MagicMock()
+        fake_page.url = f"https://www.xiaohongshu.com/explore/{nid}"
+        fake_page.is_closed.return_value = False
+        fake_page.get_by_role.return_value.first.wait_for.side_effect = TimeoutError("alive")
+
+        def _goto(u, **_kw):
+            goto_urls.append(str(u))
+            fake_page.url = str(u)
+
+        fake_page.goto.side_effect = _goto
+        sess.page = fake_page
+
+        p1 = {
+            "data": {
+                "has_more": True,
+                "comments": [{"id": f"c_{i}", "content": f"留言{i}", "user_info": {"nickname": "路人"}} for i in range(18)],
+            }
+        }
+        p2 = {
+            "data": {
+                "has_more": False,
+                "comments": [{"id": "c_target_99", "content": "我的评论", "like_count": 3, "user_info": {"nickname": "我"}}],
+            }
+        }
+        tracker = {"comment_payloads": [p1], "top_comment_payloads": [p1], "api_events": []}
+        step_calls = [0]
+
+        def _fake_scroll_step(*_a, **_k):
+            step_calls[0] += 1
+            if step_calls[0] == 1:
+                return True, False  # still scrolling note body, not at bottom yet
+            if step_calls[0] == 2:
+                tracker["comment_payloads"].append(p2)
+                tracker["top_comment_payloads"].append(p2)
+                return True, True
+            return False, True
+
+        with (
+            mock.patch.object(sess._xhs, "_attach_network_tracker", return_value=tracker),
+            mock.patch.object(sess._xhs, "_detach_network_tracker"),
+            mock.patch.object(sess._xhs, "_goto_resilient", side_effect=lambda p, u, **_k: p.goto(u)),
+            mock.patch.object(sess._xhs, "_check_risk_or_offline", return_value=("", "")),
+            mock.patch.object(sess, "_get_scroller_box", return_value={"x": 100, "y": 200, "width": 300, "height": 500}),
+            mock.patch.object(sess, "_scroll_comments_step", side_effect=_fake_scroll_step),
+        ):
+            v_res = sess.verify_comment_by_url(
+                f"https://www.xiaohongshu.com/explore/{nid}",
+                comment_id="c_target_99",
+                expected_text="我的评论",
+                max_comments=100,
+            )
+
+        self.assertTrue(v_res["ok"])
+        self.assertEqual(v_res["verdict"], "visible")
+        self.assertEqual(v_res["scanned_comments"], 19)
+        self.assertEqual(step_calls[0], 2)
+        self.assertEqual(goto_urls, [f"https://www.xiaohongshu.com/explore/{nid}"])
+
+        self.assertTrue(sess.release_idle_memory())
+        self.assertEqual(goto_urls[-1], "about:blank")
+
+    def test_human_click_locator_centers_and_falls_back_on_header_obstruction(self) -> None:
+        evals = []
+        clicks = []
+
+        class _FakeLoc:
+            def wait_for(self, **_kw):
+                pass
+
+            def evaluate(self, js, *_a):
+                evals.append(str(js))
+                if "elementFromPoint" in str(js):
+                    return False  # simulate sticky search header blocking mouse point
+                return None
+
+            def bounding_box(self):
+                return {"x": 100.0, "y": 50.0, "width": 200.0, "height": 40.0}
+
+            def click(self, **_kw):
+                clicks.append(True)
+
+        fake_page = mock.MagicMock()
+        fake_page.evaluate.return_value = 900.0
+        with mock.patch("platforms.xhs_actions.human_pause"):
+            human_click_locator(fake_page, _FakeLoc())
+
+        self.assertTrue(any("block: 'center'" in e for e in evals))
+        self.assertFalse(fake_page.mouse.down.called)
+        self.assertEqual(len(clicks), 1)
+
+    def test_verify_only_account_never_comments_and_idle_releases_memory(self) -> None:
+        self.store.save_item({"item_id": "it1", "title": "商品", "keywords": ["词A"]})
+        accounts = [
+            {"account_id": "acc_1", "platform": "xiaohongshu", "user_data_dir": str(Path(self.tmp_dir.name) / "a1"), "enabled": True, "can_comment": True},
+            {"account_id": "acc_2", "platform": "xiaohongshu", "user_data_dir": str(Path(self.tmp_dir.name) / "a2"), "enabled": True, "can_comment": False},
+        ]
+        created_sessions: dict[str, _FakeXhsSession] = {}
+
+        def _make_sess(acc, **_kw):
+            aid = acc["account_id"]
+            s = _FakeXhsSession(aid)
+            s.search_script["词A"] = {"ok": True, "items": []}
+            created_sessions[aid] = s
+            return s
+
+        fake_clock = [1000.0]
+
+        def _clock():
+            fake_clock[0] += 10.0
+            return fake_clock[0]
+
+        res_d = run_serial_daemon(
+            accounts=accounts,
+            store=self.store,
+            session_factory=_make_sess,
+            intervals={"browse_comment": 3600, "reply_followup": 3600, "verify_others": 7200},
+            max_ticks=2,
+            poll_sleep_sec=0.01,
+            clock_fn=_clock,
+        )
+        self.assertTrue(res_d["ok"])
+        self.assertEqual(res_d["executed"], 1)
+        self.assertIn("acc_1", created_sessions)
+        self.assertIn(("release_idle_memory", (), {}), created_sessions["acc_1"].calls)
+        if "acc_2" in created_sessions:
+            acc2_methods = [c[0] for c in created_sessions["acc_2"].calls]
+            self.assertNotIn("search_keyword", acc2_methods)
+            self.assertNotIn("list_comment_notifications", acc2_methods)
+
+        sess_v = _FakeXhsSession("acc_2")
+        skip_bc = run_browse_comment_flow(sess_v, self.store, accounts[1], now_ts=1000)
+        self.assertTrue(skip_bc["skipped"])
+        self.assertEqual(skip_bc["skip_reason"], "verify_only")
+        skip_fw = run_followup_flow(sess_v, self.store, accounts[1], now_ts=1000)
+        self.assertTrue(skip_fw["skipped"])
+        self.assertEqual(skip_fw["skip_reason"], "verify_only")
+        self.assertEqual(sess_v.calls, [])
+
+        rep = self.store.build_status_report(accounts, source="xiaohongshu", daily_limit=24, now_ts=1000)
+        rep_txt = format_status_report(rep)
+        self.assertIn("👀仅抽检", rep_txt)
 
 
 if __name__ == "__main__":

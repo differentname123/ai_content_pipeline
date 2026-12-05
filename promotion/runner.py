@@ -102,6 +102,13 @@ def _enabled_accounts(accounts: Sequence[Dict[str, Any]], platform: str) -> List
     ]
 
 
+def _tasks_for_account(acc: Dict[str, Any], requested: Sequence[str] = ALL_TASKS) -> List[str]:
+    valid = [t for t in requested if t in ALL_TASKS]
+    if bool(acc.get("can_comment", True)):
+        return valid
+    return ["verify_others"] if "verify_others" in valid else []
+
+
 def _resolve_account_entry(arg_val: str, accounts: Sequence[Dict[str, Any]] = tuple(ACCOUNTS)) -> Tuple[str, str]:
     raw = str(arg_val or "").strip()
     if not raw:
@@ -178,7 +185,10 @@ def format_status_report(report: Dict[str, Any]) -> str:
     if not accounts:
         lines.append("   - （尚未配置启用账号）")
     for acc in accounts:
-        flag = "✅可用" if acc.get("allowed") else "⏸暂停"
+        if acc.get("state") == "verify_only" and acc.get("allowed"):
+            flag = "👀仅抽检"
+        else:
+            flag = "✅可用" if acc.get("allowed") else "⏸暂停"
         lines.append(
             f"   - {acc.get('account_id')} [{acc.get('state')}] {flag} | "
             f"24h已发={acc.get('posts_24h', 0)} 连续折叠={acc.get('recent_folded_streak', 0)} | "
@@ -278,7 +288,7 @@ def run_once(
         for acc_idx, acc in enumerate(enabled):
             aid = acc["account_id"]
             kw = active_kws[acc_idx % len(active_kws)] if active_kws else ""
-            for task_name in eff_tasks:
+            for task_name in _tasks_for_account(acc, eff_tasks):
                 if aid not in sessions:
                     sessions[aid] = (
                         session_factory(acc, headless=headless, playwright=pw_obj)
@@ -370,7 +380,7 @@ def run_serial_daemon(
         kw_cursor[aid] = acc_idx
         crash_counts[aid] = 0
         browser_paused[aid] = False
-        for task_name in ALL_TASKS:
+        for task_name in _tasks_for_account(acc):
             jobs.append(
                 {
                     "account": acc,
@@ -488,6 +498,12 @@ def run_serial_daemon(
 
             if not ran_any:
                 if not idle_logged:
+                    for sess in sessions.values():
+                        if hasattr(sess, "release_idle_memory"):
+                            try:
+                                sess.release_idle_memory()
+                            except Exception:
+                                pass
                     active_jobs = [j for j in jobs if not browser_paused.get(j["account_id"])] or jobs
                     next_job = min(active_jobs, key=lambda j: j["next_run_at"])
                     wait_sec = max(0, int(next_job["next_run_at"] - now))
