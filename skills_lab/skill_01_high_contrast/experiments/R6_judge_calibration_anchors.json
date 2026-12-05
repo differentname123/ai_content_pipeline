@@ -1,0 +1,20 @@
+[
+  {
+    "name": "CALIB_1_Real380K_Binance_Subpoena_vs_FlatAI",
+    "model": "gemini-3.1-pro-thinking",
+    "time": 19.62,
+    "raw": "{\n  \"decision\": \"PUBLISH_BEST\",\n  \"best_id\": 1,\n  \"scores\": {\n    \"1\": {\n      \"score\": 8.8,\n      \"fact_ok\": true,\n      \"voice_clean\": true,\n      \"fact_issues\": \"无\",\n      \"verdict\": \"开头够脆，数字反差够硬，停在11亿一动没动刚刚好，有真人讲真事的劲儿。\"\n    },\n    \"2\": {\n      \"score\": 6.4,\n      \"fact_ok\": true,\n      \"voice_clean\": false,\n      \"fact_issues\": \"无\",\n      \"verdict\": \"标准的AI公文味加‘引发了市场热议’结尾废话，白白浪费了这么带劲的素材。\"\n    }\n  }\n}"
+  },
+  {
+    "name": "CALIB_2_RealOKX_Aave_ShortBeat_vs_FlatAI",
+    "model": "gpt-5.6",
+    "time": 9.63,
+    "raw": "<escape>{\n  \"decision\": \"KILL_ALL\",\n  \"best_id\": 0,\n  \"scores\": {\n    \"1\": {\n      \"score\": 8.1,\n      \"fact_ok\": true,\n      \"voice_clean\": false,\n      \"fact_issues\": \"无实质性事实硬伤，但将清算描述为一口吃掉，略有戏剧化；结尾把235万美元与下一次清算价强行拼接，制造了原素材不存在的因果和悬念。\",\n      \"verdict\": \"有画面、有数字、有冲击力，但最后两句明显在表演狠劲，高潮本来已经够了，非要再补一刀，反而露出AI营销号腔。\"\n    },\n    \"2\": {\n      \"score\": 5.8,\n      \"fact_ok\": true,\n      \"voice_clean\": false,\n      \"fact_issues\": \"核心数字和主体关系基本准确，但省略了钱包地址、清算人实际接走的ETH数量及罚金分配细节，没有达到事实错误程度。\",\n      \"verdict\": \"典型链上数据播报稿，第一句没有钩子，后面全是信息压缩，读完像看监测平台推送，毫无转发冲动。\"\n    }\n  }\n}</escape>"
+  },
+  {
+    "name": "CALIB_3_California_R2Dense_vs_ShortBeat",
+    "model": "gpt-5.6",
+    "time": 10.69,
+    "raw": "<escape>{\n  \"decision\": \"KILL_ALL\",\n  \"best_id\": 1,\n  \"scores\": {\n    \"1\": {\n      \"score\": 8.2,\n      \"fact_ok\": true,\n      \"voice_clean\": false,\n      \"fact_issues\": \"核心事实基本准确，但把议员开车去药店写成了“冲进药店”，原素材只是开车到药店并向工作人员展示电话一直无人接听；“违者最高罚5000美元，再犯加罚1万美元”遗漏了执法主体是地方检察官，且罚款是法定最高额。\",\n      \"verdict\": \"开头有画面，信息也够狠，但结尾像在压缩法律新闻，仍是熟练的AI爆款拼装稿，没达到必须发布的程度。\"\n    },\n    \"2\": {\n      \"score\": 8.0,\n      \"fact_ok\": false,\n      \"voice_clean\": false,\n      \"fact_issues\": \"“举着还在占线的手机”属于原素材没有提供的情节；原文只说议员拿着手机开车去药店，并向工作人员展示药店根本没有接电话。“只要用户开口要找真人，15分钟内必须接通”也不够准确，法律允许在一个工作日内安排服务。\",\n      \"verdict\": \"分段看似更有节奏，实际上擅自补戏，还把法律规定改成更绝对的承诺，属于为了爽感牺牲事实。\"\n    }\n  }\n}</escape>"
+  }
+]

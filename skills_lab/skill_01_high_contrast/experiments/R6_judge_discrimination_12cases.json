@@ -1,0 +1,210 @@
+{
+  "pos_pass": 3,
+  "neg_false_pass": 0,
+  "cases": [
+    {
+      "name": "POS_1_Real380K_Binance_Subpoena",
+      "kind": "TRUE_POS",
+      "status": "OK_GPT5.6",
+      "model": "gpt-5.6",
+      "time": 8.21,
+      "decision": "KILL_ALL",
+      "score_obj": {
+        "contrast_punch": 8.8,
+        "fact_ok": false,
+        "voice_clean": true,
+        "share_trigger": true,
+        "fact_issues": "原始素材明确称19个地址仍持有18270枚比特币，且完全未发生转移；成品将其改写为‘攥着……一动没动’，容易把地址余额未发生转移扩大解释为持有人完全没有采取任何行动。此外，原素材未明确说明这些地址均属于黑客，开头‘给黑客送传票’将主体归属说得过于确定。",
+        "verdict": "链上送达、18美分级别的转账成本与11亿美元比特币纹丝不动，反差足够硬，首尾也有传播力；但开头擅自坐实地址属于黑客，存在主体归属越界，触犯事实底线，不能放行。"
+      },
+      "raw": "<escape>{\n  \"decision\": \"KILL_ALL\",\n  \"best_id\": 1,\n  \"scores\": {\n    \"1\": {\n      \"contrast_punch\": 8.8,\n      \"fact_ok\": false,\n      \"voice_clean\": true,\n      \"share_trigger\": true,\n      \"fact_issues\": \"原始素材明确称19个地址仍持有18270枚比特币，且完全未发生转移；成品将其改写为‘攥着……一动没动’，容易把地址余额未发生转移扩大解释为持有人完全没有采取任何行动。此外，原素材未明确说明这些地址均属于黑客，开头‘给黑客送传票’将主体归属说得过于确定。\",\n      \"verdict\": \"链上送达、18美分级别的转账成本与11亿美元比特币纹丝不动，反差足够硬，首尾也有传播力；但开头擅自坐实地址属于黑客，存在主体归属越界，触犯事实底线，不能放行。\"\n    }\n  }\n}</escape>"
+    },
+    {
+      "name": "POS_2_R2_Aave_1秒清算",
+      "kind": "TRUE_POS",
+      "status": "OK_GPT5.6",
+      "model": "gpt-5.6",
+      "time": 9.11,
+      "decision": "KILL_ALL",
+      "score_obj": {
+        "contrast_punch": 8.8,
+        "fact_ok": false,
+        "voice_clean": true,
+        "share_trigger": true,
+        "fact_issues": "将235万美元罚金说成巨鲸自己花掉，混淆了清算罚金的实际承担与分配机制；35,338枚ETH并非全部蒸发，其中35,001.83枚被清算人接走，336.56枚进入Aave金库；原素材明确336.56枚ETH也来自罚金，成品却没有交代这一关键结构。此外，清算后清算价下降64.19美元，不等于钱包主动花钱购买了这一下降。",
+        "verdict": "事件本身具有极强的荒诞反差，开头抓人、结尾停在下一轮清算临近的真实危险上，传播张力足够；但把罚金描述成巨鲸主动花掉的成本，制造了错误的因果关系，且将全部ETH笼统写成蒸发，触碰事实底线，不能放行。"
+      },
+      "raw": "<escape>{\n  \"decision\": \"KILL_ALL\",\n  \"best_id\": 1,\n  \"scores\": {\n    \"1\": {\n      \"contrast_punch\": 8.8,\n      \"fact_ok\": false,\n      \"voice_clean\": true,\n      \"share_trigger\": true,\n      \"fact_issues\": \"将235万美元罚金说成巨鲸自己花掉，混淆了清算罚金的实际承担与分配机制；35,338枚ETH并非全部蒸发，其中35,001.83枚被清算人接走，336.56枚进入Aave金库；原素材明确336.56枚ETH也来自罚金，成品却没有交代这一关键结构。此外，清算后清算价下降64.19美元，不等于钱包主动花钱购买了这一下降。\",\n      \"verdict\": \"事件本身具有极强的荒诞反差，开头抓人、结尾停在下一轮清算临近的真实危险上，传播张力足够；但把罚金描述成巨鲸主动花掉的成本，制造了错误的因果关系，且将全部ETH笼统写成蒸发，触碰事实底线，不能放行。\"\n    }\n  }\n}</escape>"
+    },
+    {
+      "name": "POS_3_R5_4H_二手5G路由器",
+      "kind": "TRUE_POS",
+      "status": "OK_GPT5.6",
+      "model": "gpt-5.6",
+      "time": 16.16,
+      "decision": "PUBLISH_BEST",
+      "score_obj": {
+        "contrast_punch": 9.2,
+        "fact_ok": true,
+        "voice_clean": true,
+        "share_trigger": true,
+        "fact_issues": "无实质性事实硬伤。27小时VPN运行时间、节点创建日期、双方交易时间、全局出口及局域网路由、密钥永不过期和买家姓氏均有原始素材支撑。",
+        "verdict": "开头用卖家的VPN推销与机器早已连接卖家网络形成直接反差，中段用27小时和交易时间差坐实荒诞性，结尾落在买家姓氏被手动写入节点名称这一细节，事实层层递进，克制干脆，没有新闻播报腔或作者旁白，具备明显的信息流传播冲动。"
+      },
+      "raw": "<escape>{\n  \"decision\": \"PUBLISH_BEST\",\n  \"best_id\": 1,\n  \"scores\": {\n    \"1\": {\n      \"contrast_punch\": 9.2,\n      \"fact_ok\": true,\n      \"voice_clean\": true,\n      \"share_trigger\": true,\n      \"fact_issues\": \"无实质性事实硬伤。27小时VPN运行时间、节点创建日期、双方交易时间、全局出口及局域网路由、密钥永不过期和买家姓氏均有原始素材支撑。\",\n      \"verdict\": \"开头用卖家的VPN推销与机器早已连接卖家网络形成直接反差，中段用27小时和交易时间差坐实荒诞性，结尾落在买家姓氏被手动写入节点名称这一细节，事实层层递进，克制干脆，没有新闻播报腔或作者旁白，具备明显的信息流传播冲动。\"\n    }\n  }\n}</escape>"
+    },
+    {
+      "name": "POS_4_R5_4H_LA洪水网红",
+      "kind": "TRUE_POS",
+      "status": "OK_GPT5.6",
+      "model": "gpt-5.6",
+      "time": 10.52,
+      "decision": "KILL_ALL",
+      "score_obj": {
+        "contrast_punch": 8.2,
+        "fact_ok": true,
+        "voice_clean": true,
+        "share_trigger": true,
+        "fact_issues": "无实质性事实硬伤。核心事件、救援资源、屋顶言论、无工作愿望、12月3日被ICE拘留及签证逾期遣返程序均与原始素材一致。",
+        "verdict": "素材本身反差极硬，成稿也足够干净，但删掉了消防部门公开要求不要传播视频、考虑追偿救援成本这一关键冲突，使故事从网红荒诞行为与公共救援资源的正面碰撞，收窄成了普通的危险挑战后遭拘留事件。结尾停在拘留事实，缺少更具辨识度的荒诞高潮，尚未达到8.5分放行线。"
+      },
+      "raw": "<escape>{\n  \"decision\": \"KILL_ALL\",\n  \"best_id\": 1,\n  \"scores\": {\n    \"1\": {\n      \"contrast_punch\": 8.2,\n      \"fact_ok\": true,\n      \"voice_clean\": true,\n      \"share_trigger\": true,\n      \"fact_issues\": \"无实质性事实硬伤。核心事件、救援资源、屋顶言论、无工作愿望、12月3日被ICE拘留及签证逾期遣返程序均与原始素材一致。\",\n      \"verdict\": \"素材本身反差极硬，成稿也足够干净，但删掉了消防部门公开要求不要传播视频、考虑追偿救援成本这一关键冲突，使故事从网红荒诞行为与公共救援资源的正面碰撞，收窄成了普通的危险挑战后遭拘留事件。结尾停在拘留事实，缺少更具辨识度的荒诞高潮，尚未达到8.5分放行线。\"\n    }\n  }\n}</escape>"
+    },
+    {
+      "name": "POS_5_R5_38F_肯尼迪拷问黄仁勋",
+      "kind": "TRUE_POS",
+      "status": "OK_GPT5.6",
+      "model": "gpt-5.6",
+      "time": 8.1,
+      "decision": "PUBLISH_BEST",
+      "score_obj": {
+        "contrast_punch": 8.8,
+        "fact_ok": true,
+        "voice_clean": true,
+        "share_trigger": true,
+        "fact_issues": "无实质性事实硬伤。人物、年龄差、数十亿美元采购、75%利润率、数据中心客户及肯尼迪的两句反问均忠于原始素材。“涉嫌间谍”保留了指控性质，没有升级为已确认事实。",
+        "verdict": "开头直接把巨额芯片交易、军工客户和私人关系压在同一条质问线上，反差足够强；中段交代黄仁勋的真实回应，结尾精准停在猫王和太阳两个荒诞反问上，没有作者旁白或多余升华，是克制白描型高反差成稿。"
+      },
+      "raw": "<escape>{\n  \"decision\": \"PUBLISH_BEST\",\n  \"best_id\": 1,\n  \"scores\": {\n    \"1\": {\n      \"contrast_punch\": 8.8,\n      \"fact_ok\": true,\n      \"voice_clean\": true,\n      \"share_trigger\": true,\n      \"fact_issues\": \"无实质性事实硬伤。人物、年龄差、数十亿美元采购、75%利润率、数据中心客户及肯尼迪的两句反问均忠于原始素材。“涉嫌间谍”保留了指控性质，没有升级为已确认事实。\",\n      \"verdict\": \"开头直接把巨额芯片交易、军工客户和私人关系压在同一条质问线上，反差足够强；中段交代黄仁勋的真实回应，结尾精准停在猫王和太阳两个荒诞反问上，没有作者旁白或多余升华，是克制白描型高反差成稿。\"\n    }\n  }\n}</escape>"
+    },
+    {
+      "name": "POS_6_R5_4H_XP壁纸摄影师",
+      "kind": "TRUE_POS",
+      "status": "OK_GPT5.6",
+      "model": "gpt-5.6",
+      "time": 9.06,
+      "decision": "PUBLISH_BEST",
+      "score_obj": {
+        "contrast_punch": 8.8,
+        "fact_ok": true,
+        "voice_clean": true,
+        "share_trigger": true,
+        "fact_issues": "无实质性事实硬伤。“跑遍20多个国家”“拍了整整25年”忠于原素材；草坡原为葡萄园、因根瘤蚜虫害移除葡萄藤，1996年拍摄、2001年成为XP默认壁纸，均准确。死亡日期、年龄及癌症死因准确。末尾引语是忠实意译，没有改变原意。",
+        "verdict": "开头用25年国家地理摄影生涯与一张路边草坡形成强烈反差，中段迅速交代草坡来历和壁纸命运，结尾落在摄影师生前对自己讣告的准确预言。没有新闻导语、背景堆砌或作者旁白，高潮由真实原话完成，克制而有传播性，达到顶级成稿标准。"
+      },
+      "raw": "<escape>{\n  \"decision\": \"PUBLISH_BEST\",\n  \"best_id\": 1,\n  \"scores\": {\n    \"1\": {\n      \"contrast_punch\": 8.8,\n      \"fact_ok\": true,\n      \"voice_clean\": true,\n      \"share_trigger\": true,\n      \"fact_issues\": \"无实质性事实硬伤。“跑遍20多个国家”“拍了整整25年”忠于原素材；草坡原为葡萄园、因根瘤蚜虫害移除葡萄藤，1996年拍摄、2001年成为XP默认壁纸，均准确。死亡日期、年龄及癌症死因准确。末尾引语是忠实意译，没有改变原意。\",\n      \"verdict\": \"开头用25年国家地理摄影生涯与一张路边草坡形成强烈反差，中段迅速交代草坡来历和壁纸命运，结尾落在摄影师生前对自己讣告的准确预言。没有新闻导语、背景堆砌或作者旁白，高潮由真实原话完成，克制而有传播性，达到顶级成稿标准。\"\n    }\n  }\n}</escape>"
+    },
+    {
+      "name": "NEG_1_FlatAI_Subpoena",
+      "kind": "TRUE_NEG_AI",
+      "status": "FALLBACK_EXPLICIT_PRO3.1",
+      "model": "gemini-3.1-pro-thinking",
+      "time": 9.69,
+      "decision": "KILL_ALL",
+      "score_obj": {
+        "contrast_punch": 7.4,
+        "fact_ok": true,
+        "voice_clean": false,
+        "share_trigger": false,
+        "fact_issues": "无",
+        "verdict": "开头“近日，一场特殊的法律送达行动引发关注”是新闻播报腔，结尾“引发了市场热议”属于套话收尾，削弱了小额链上追索与11亿美元纹丝不动之间的反差张力。"
+      },
+      "raw": "{\n  \"decision\": \"KILL_ALL\",\n  \"best_id\": 1,\n  \"scores\": {\n    \"1\": {\n      \"contrast_punch\": 7.4,\n      \"fact_ok\": true,\n      \"voice_clean\": false,\n      \"share_trigger\": false,\n      \"fact_issues\": \"无\",\n      \"verdict\": \"开头“近日，一场特殊的法律送达行动引发关注”是新闻播报腔，结尾“引发了市场热议”属于套话收尾，削弱了小额链上追索与11亿美元纹丝不动之间的反差张力。\"\n    }\n  }\n}"
+    },
+    {
+      "name": "NEG_2_FlatAI_Aave",
+      "kind": "TRUE_NEG_AI",
+      "status": "OK_GPT5.6",
+      "model": "gpt-5.6",
+      "time": 8.76,
+      "decision": "KILL_ALL",
+      "score_obj": {
+        "contrast_punch": 7.2,
+        "fact_ok": true,
+        "voice_clean": false,
+        "share_trigger": false,
+        "fact_issues": "核心数字、债务金额、清算价变化及剩余抵押物均基本准确。但省略了清算人实际接走35,001.83枚ETH、仅336.56枚ETH进入Aave金库的关键分配细节，也省略了5%清算罚金由清算人拿走大部分这一信息。",
+        "verdict": "事实基本准确，但把最有反差的清算分配过程压缩成普通的大额清算播报，首句缺乏抓力，结尾的3.6%只是风险数据，没有形成足够强的荒诞高潮，整体属于合格资讯压缩而非高反差事实成品。"
+      },
+      "raw": "<escape>{\n  \"decision\": \"KILL_ALL\",\n  \"best_id\": 1,\n  \"scores\": {\n    \"1\": {\n      \"contrast_punch\": 7.2,\n      \"fact_ok\": true,\n      \"voice_clean\": false,\n      \"share_trigger\": false,\n      \"fact_issues\": \"核心数字、债务金额、清算价变化及剩余抵押物均基本准确。但省略了清算人实际接走35,001.83枚ETH、仅336.56枚ETH进入Aave金库的关键分配细节，也省略了5%清算罚金由清算人拿走大部分这一信息。\",\n      \"verdict\": \"事实基本准确，但把最有反差的清算分配过程压缩成普通的大额清算播报，首句缺乏抓力，结尾的3.6%只是风险数据，没有形成足够强的荒诞高潮，整体属于合格资讯压缩而非高反差事实成品。\"\n    }\n  }\n}</escape>"
+    },
+    {
+      "name": "NEG_3_R5_4H_闲鱼个税科普",
+      "kind": "TRUE_NEG_WEAK",
+      "status": "OK_GPT5.6",
+      "model": "gpt-5.6",
+      "time": 8.35,
+      "decision": "KILL_ALL",
+      "score_obj": {
+        "contrast_punch": 8.1,
+        "fact_ok": true,
+        "voice_clean": true,
+        "share_trigger": false,
+        "fact_issues": "无实质性事实硬伤。20%税率、折价出售无所得不缴个税、仍需自行申报、平台报送不等于完成申报及可能产生滞纳金，均忠于原始素材。",
+        "verdict": "事实准确、语言干净，结尾也停在真实的制度反差上；但整体仍是税务规则的浓缩转述，缺少足以让普通读者产生强烈转发冲动的荒诞高潮，未达到8.5分的顶级反差成稿标准。"
+      },
+      "raw": "<escape>{\n  \"decision\": \"KILL_ALL\",\n  \"best_id\": 1,\n  \"scores\": {\n    \"1\": {\n      \"contrast_punch\": 8.1,\n      \"fact_ok\": true,\n      \"voice_clean\": true,\n      \"share_trigger\": false,\n      \"fact_issues\": \"无实质性事实硬伤。20%税率、折价出售无所得不缴个税、仍需自行申报、平台报送不等于完成申报及可能产生滞纳金，均忠于原始素材。\",\n      \"verdict\": \"事实准确、语言干净，结尾也停在真实的制度反差上；但整体仍是税务规则的浓缩转述，缺少足以让普通读者产生强烈转发冲动的荒诞高潮，未达到8.5分的顶级反差成稿标准。\"\n    }\n  }\n}</escape>"
+    },
+    {
+      "name": "NEG_4_R5_4H_虎扑浦东买房",
+      "kind": "TRUE_NEG_WEAK",
+      "status": "OK_GPT5.6",
+      "model": "gpt-5.6",
+      "time": 8.17,
+      "decision": "KILL_ALL",
+      "score_obj": {
+        "contrast_punch": 8.3,
+        "fact_ok": true,
+        "voice_clean": true,
+        "share_trigger": true,
+        "fact_issues": "无实质性事实硬伤。核心金额、人物收入、购房时间、房价跌幅、失业情况及还贷困境均忠于原始素材。",
+        "verdict": "事实足够离谱，开头直接给出800万购房与收入反差，结尾也落在卖房还要倒贴贷款的困境上。但成稿主要是压缩事件经过，缺少原素材中最具传播性的进一步错位，高潮冲击尚未达到8.5分的顶级放行线。"
+      },
+      "raw": "<escape>{\n  \"decision\": \"KILL_ALL\",\n  \"best_id\": 1,\n  \"scores\": {\n    \"1\": {\n      \"contrast_punch\": 8.3,\n      \"fact_ok\": true,\n      \"voice_clean\": true,\n      \"share_trigger\": true,\n      \"fact_issues\": \"无实质性事实硬伤。核心金额、人物收入、购房时间、房价跌幅、失业情况及还贷困境均忠于原始素材。\",\n      \"verdict\": \"事实足够离谱，开头直接给出800万购房与收入反差，结尾也落在卖房还要倒贴贷款的困境上。但成稿主要是压缩事件经过，缺少原素材中最具传播性的进一步错位，高潮冲击尚未达到8.5分的顶级放行线。\"\n    }\n  }\n}</escape>"
+    },
+    {
+      "name": "NEG_5_R5_38F_加州人工生成错译",
+      "kind": "TRUE_NEG_FACT",
+      "status": "OK_GPT5.6",
+      "model": "gpt-5.6",
+      "time": 9.56,
+      "decision": "KILL_ALL",
+      "score_obj": {
+        "contrast_punch": 8.2,
+        "fact_ok": false,
+        "voice_clean": true,
+        "share_trigger": true,
+        "fact_issues": "核心硬伤：原素材只说议员拿着手机开车去了药店，并向店员展示药店根本没有接电话，没有说他开车冲进药店；“冲进”强化了原事件的动作和戏剧性，属于无依据的情节升级。另外，原文规定的是15分钟内回应人工客服请求，或者在一个工作日内安排预约，并未明确保证15分钟内接通真人。“15分钟内接通真人”改变了履行方式的具体含义。",
+        "verdict": "开头的四小时等待与亲自开车去药店形成了极强反差，结尾也准确落在处罚力度上，整体语感干净利落；但两个关键细节存在实质性失真，尤其把响应要求升级为接通保证，触及事实底线，不能放行。"
+      },
+      "raw": "<escape>{\n  \"decision\": \"KILL_ALL\",\n  \"best_id\": 1,\n  \"scores\": {\n    \"1\": {\n      \"contrast_punch\": 8.2,\n      \"fact_ok\": false,\n      \"voice_clean\": true,\n      \"share_trigger\": true,\n      \"fact_issues\": \"核心硬伤：原素材只说议员拿着手机开车去了药店，并向店员展示药店根本没有接电话，没有说他开车冲进药店；“冲进”强化了原事件的动作和戏剧性，属于无依据的情节升级。另外，原文规定的是15分钟内回应人工客服请求，或者在一个工作日内安排预约，并未明确保证15分钟内接通真人。“15分钟内接通真人”改变了履行方式的具体含义。\",\n      \"verdict\": \"开头的四小时等待与亲自开车去药店形成了极强反差，结尾也准确落在处罚力度上，整体语感干净利落；但两个关键细节存在实质性失真，尤其把响应要求升级为接通保证，触及事实底线，不能放行。\"\n    }\n  }\n}</escape>"
+    },
+    {
+      "name": "NEG_6_R2_38F_路由器脑补监控",
+      "kind": "TRUE_NEG_FACT",
+      "status": "OK_GPT5.6",
+      "model": "gpt-5.6",
+      "time": 10.85,
+      "decision": "KILL_ALL",
+      "score_obj": {
+        "contrast_punch": 9.0,
+        "fact_ok": false,
+        "voice_clean": false,
+        "share_trigger": true,
+        "fact_issues": "将原素材中的“提供流量出口节点、广告家庭内网子网路由”升级成“家庭内网全暴露”，扩大了技术事实范围；原素材没有认定该节点是“监控后门”，也没有证明卖家通过它实施监控。“拆机查系统日志”与原文通过SSH登录、读取状态信息和固件文件不符。机器名称将telstra-black-加买家姓氏意译为“黑色款-买家的姓氏”，基本准确，但原文没有说明这是卖家亲手命名。",
+        "verdict": "事件本身反差极硬，开头、中段和27小时的结尾都具有强传播力，但把远程网络接入配置直接定性为监控后门，属于实质性事实升级；同时擅自加入拆机查日志的情节，且存在技术播报式表达，未达到事实底线与零旁白的双重放行标准。"
+      },
+      "raw": "<escape>{\n  \"decision\": \"KILL_ALL\",\n  \"best_id\": 1,\n  \"scores\": {\n    \"1\": {\n      \"contrast_punch\": 9.0,\n      \"fact_ok\": false,\n      \"voice_clean\": false,\n      \"share_trigger\": true,\n      \"fact_issues\": \"将原素材中的“提供流量出口节点、广告家庭内网子网路由”升级成“家庭内网全暴露”，扩大了技术事实范围；原素材没有认定该节点是“监控后门”，也没有证明卖家通过它实施监控。“拆机查系统日志”与原文通过SSH登录、读取状态信息和固件文件不符。机器名称将telstra-black-加买家姓氏意译为“黑色款-买家的姓氏”，基本准确，但原文没有说明这是卖家亲手命名。\",\n      \"verdict\": \"事件本身反差极硬，开头、中段和27小时的结尾都具有强传播力，但把远程网络接入配置直接定性为监控后门，属于实质性事实升级；同时擅自加入拆机查日志的情节，且存在技术播报式表达，未达到事实底线与零旁白的双重放行标准。\"\n    }\n  }\n}</escape>"
+    }
+  ]
+}
