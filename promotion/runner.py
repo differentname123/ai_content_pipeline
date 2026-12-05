@@ -109,6 +109,11 @@ def _tasks_for_account(acc: Dict[str, Any], requested: Sequence[str] = ALL_TASKS
     return ["verify_others"] if "verify_others" in valid else []
 
 
+def _resolve_account_headless(acc: Dict[str, Any], global_headless: bool) -> bool:
+    """全局强制无头时全部无头，否则尊重单个账号自己的 headless 配置。"""
+    return True if bool(global_headless) else bool(acc.get("headless", False))
+
+
 def _resolve_account_entry(arg_val: str, accounts: Sequence[Dict[str, Any]] = tuple(ACCOUNTS)) -> Tuple[str, str]:
     raw = str(arg_val or "").strip()
     if not raw:
@@ -287,13 +292,14 @@ def run_once(
     try:
         for acc_idx, acc in enumerate(enabled):
             aid = acc["account_id"]
+            acc_headless = _resolve_account_headless(acc, headless)
             kw = active_kws[acc_idx % len(active_kws)] if active_kws else ""
             for task_name in _tasks_for_account(acc, eff_tasks):
                 if aid not in sessions:
                     sessions[aid] = (
-                        session_factory(acc, headless=headless, playwright=pw_obj)
+                        session_factory(acc, headless=acc_headless, playwright=pw_obj)
                         if session_factory is not None
-                        else XhsBrowserSession(acc["user_data_dir"], headless=headless, playwright=pw_obj)
+                        else XhsBrowserSession(acc["user_data_dir"], headless=acc_headless, playwright=pw_obj)
                     )
                 t0 = time.monotonic()
                 res = _execute_single_job(
@@ -397,11 +403,14 @@ def run_serial_daemon(
     ticks = 0
     idle_logged = False
 
-    mode_str = "无头静默" if headless else "有界面桌面"
+    acc_modes = [
+        f"{a['account_id']}({'无头' if _resolve_account_headless(a, headless) else '有界面'})"
+        for a in enabled
+    ]
     run_tag = "演练模式(不真发)" if dry_run else "正式运行"
     logger.info(
-        f"🚀 [推广守护] 启动极简串行调度 | {run_tag} | {mode_str} "
-        f"| 账号={len(enabled)}个 ({', '.join(a['account_id'] for a in enabled)}) "
+        f"🚀 [推广守护] 启动极简串行调度 | {run_tag} "
+        f"| 账号={len(enabled)}个 ({', '.join(acc_modes)}) "
         f"| 任务数={len(jobs)} | 巡检={int(poll_sleep_sec)}秒 | 单号日限={daily_limit}条"
     )
 
@@ -426,10 +435,11 @@ def run_serial_daemon(
                     continue
 
                 if aid not in sessions:
+                    acc_headless = _resolve_account_headless(acc, headless)
                     sessions[aid] = (
-                        session_factory(acc, headless=headless, playwright=pw_obj)
+                        session_factory(acc, headless=acc_headless, playwright=pw_obj)
                         if session_factory is not None
-                        else XhsBrowserSession(acc["user_data_dir"], headless=headless, playwright=pw_obj)
+                        else XhsBrowserSession(acc["user_data_dir"], headless=acc_headless, playwright=pw_obj)
                     )
 
                 kw = ""

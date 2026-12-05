@@ -11,6 +11,7 @@ from common.common_utils import DEFAULT_SESSION_ROOT
 PLATFORM = "xiaohongshu"
 
 # 对等账号池（can_comment=True 承担搜看评/追问/抽检；False 专职做他号防折叠抽检）
+# 支持按账号单独设置 headless：True=后台静默无头，False=保留桌面窗口（可随时最小化）
 ACCOUNTS: List[Dict[str, Any]] = [
     {
         "account_id": "xhs_post_1",
@@ -18,6 +19,7 @@ ACCOUNTS: List[Dict[str, Any]] = [
         "user_data_dir": str(DEFAULT_SESSION_ROOT / "xhs_post_1"),
         "enabled": True,
         "can_comment": True,
+        "headless": False,
         "resume_after": "",
     },
     {
@@ -26,6 +28,7 @@ ACCOUNTS: List[Dict[str, Any]] = [
         "user_data_dir": str(DEFAULT_SESSION_ROOT / "xhs_pull"),
         "enabled": True,
         "can_comment": False,  # 仅用于他号抽检，不发送任何评论或追问
+        "headless": True,      # 纯抽检号后台静默无头运行，不弹窗且节省图形内存
         "resume_after": "",
     },
 ]
@@ -49,7 +52,7 @@ OPEN_NOTES_PER_ROUND = 4
 READ_COMMENTS_LIMIT = 25
 
 # 抽检他号参数（每条评论一生最多抽检 1 次）
-VERIFY_COMMENTS_LIMIT = 100
+VERIFY_COMMENTS_LIMIT = 150
 VERIFY_MIN_AGE_SEC = 1800
 VERIFY_MAX_PER_ROUND = 3
 

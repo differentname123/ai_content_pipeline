@@ -39,14 +39,20 @@ from platforms.xhs_actions import (
     parse_xhs_note_url,
     to_standard_post,
 )
-from promotion.brain import decide_followup_reply, decide_note_comment, pick_cards_to_open
+from promotion.brain import (
+    _check_forbidden_comment_text,
+    decide_followup_reply,
+    decide_note_comment,
+    pick_cards_to_open,
+)
 from promotion.config import DAEMON_POLL_INTERVAL_SEC, DAILY_COMMENT_LIMIT_PER_ACCOUNT
 from promotion.flows import (
     run_browse_comment_flow,
     run_followup_flow,
     run_verify_others_flow,
 )
-from promotion.runner import format_status_report, run_once, run_serial_daemon
+from promotion.runner import _resolve_account_headless, format_status_report, run_once, run_serial_daemon
+from promotion.select_items import ITEM_FORM
 from promotion.store import PromoStore, create_promo_account_guard, make_action
 
 
@@ -902,8 +908,22 @@ class _FakeXhsSession:
         self.calls.append(("reply_notification_row", (row_index, expected_nickname, text), {"note_id": note_id, "reply_to_comment_id": reply_to_comment_id, "dry_run": dry_run}))
         return dict(self.notif_reply_res)
 
-    def verify_comment_by_url(self, note_url: str, *, comment_id: str = "", expected_text: str = "", max_comments: int = 60):
-        self.calls.append(("verify_comment_by_url", (note_url,), {"comment_id": comment_id, "expected_text": expected_text}))
+    def verify_comment_by_url(
+        self,
+        note_url: str,
+        *,
+        comment_id: str = "",
+        expected_text: str = "",
+        parent_comment_id: str = "",
+        max_comments: int = 60,
+    ):
+        self.calls.append(
+            (
+                "verify_comment_by_url",
+                (note_url,),
+                {"comment_id": comment_id, "expected_text": expected_text, "parent_comment_id": parent_comment_id},
+            )
+        )
         if comment_id in self.verify_script:
             return dict(self.verify_script[comment_id])
         return {"ok": True, "verdict": "visible", "likes": 1, "scanned_comments": 5}
@@ -1189,7 +1209,7 @@ class TestPromotionDecoupledModules(unittest.TestCase):
                 "title": "互助拼团工具",
                 "keywords": ["三人团"],
                 "comment_templates": [{"id": "tpl_1", "scene": "凑团", "text": "差一人我都在专门互拼的地方凑"}],
-                "followup_templates": [{"id": "ftpl_1", "scene": "问入口", "text": "公重号就叫“好价商品”，里面就有拼团"}],
+                "followup_templates": [{"id": "ftpl_1", "scene": "问入口", "text": "我放我主页第一篇笔记里了，点我头像看一眼就行"}],
             }
         )
         items = self.store.list_items(enabled_only=True)
@@ -1266,7 +1286,7 @@ class TestPromotionDecoupledModules(unittest.TestCase):
                 "should_reply": True,
                 "item_id": "it_group",
                 "template_id": "ftpl_1",
-                "text": "公重号就叫“好价商品”，里面就能拼",
+                "text": "我放我主页第一篇笔记里了，点我头像看一眼就行",
                 "reason": "命中问入口场景",
             }),
         )
@@ -1307,6 +1327,65 @@ class TestPromotionDecoupledModules(unittest.TestCase):
         self.assertFalse(res_fw_url["should_reply"])
         self.assertEqual(res_fw_url["text"], "")
 
+        # 小红书防吞评硬拦截：一轮/二轮均禁止站外导流词；非小红书平台不误伤；现有全部预制句零误杀
+        for bad_txt in (
+            "绿泡泡搜好价商品就行",
+            "公重号就叫好价商品",
+            "去微信搜这个名字",
+            "可以加vx或者wx看看",
+        ):
+            self.assertTrue(_check_forbidden_comment_text(bad_txt, "xiaohongshu"))
+            res_fw_bad = decide_followup_reply(
+                notif_sample,
+                parent_action=parent_sample,
+                orig_item=items[0],
+                enabled_items=items,
+                platform="xiaohongshu",
+                llm_fn=lambda _p, _m, t=bad_txt: {
+                    "should_reply": True,
+                    "item_id": "it_group",
+                    "template_id": "ftpl_1",
+                    "text": t,
+                    "reason": "含敏感词测试",
+                },
+            )
+            self.assertFalse(res_fw_bad["should_reply"], bad_txt)
+            self.assertEqual(res_fw_bad["text"], "")
+
+            res_p1_bad = decide_note_comment(
+                {
+                    "note_id": "n2",
+                    "title": "三人团差一人",
+                    "desc": "急凑",
+                    "comments": [{"reply_id": "c_vis", "author_name": "甲", "content": "怎么凑最快"}],
+                },
+                items,
+                visible_comment_ids=["c_vis"],
+                platform="xiaohongshu",
+                llm_fn=lambda _p, _m, t=bad_txt: {
+                    "replies": [
+                        {
+                            "target_type": "comment",
+                            "target_comment_id": "c_vis",
+                            "item_id": "it_group",
+                            "template_id": "tpl_1",
+                            "text": t,
+                            "reason": "一轮泄露敏感词测试",
+                        }
+                    ],
+                    "post_decision_reason": "测试拦截",
+                },
+            )
+            self.assertTrue(res_p1_bad["ok"])
+            self.assertIsNone(res_p1_bad["reply"], bad_txt)
+
+        # 非小红书平台保持中立，不触发小红书专属拦截
+        self.assertEqual(_check_forbidden_comment_text("可以搜同名公众号看看", "zhihu"), "")
+        self.assertTrue(_check_forbidden_comment_text("点这里 https://example.com", "zhihu"))
+        # 选品库全部 14 条一轮与 9 条二轮预制句零误杀
+        for tpl in ITEM_FORM["comment_templates"] + ITEM_FORM["followup_templates"]:
+            self.assertEqual(_check_forbidden_comment_text(tpl["text"], "xiaohongshu"), "", tpl["id"])
+
     def test_three_independent_flows_and_prechecks(self) -> None:
         self.store.save_item(
             {
@@ -1314,7 +1393,7 @@ class TestPromotionDecoupledModules(unittest.TestCase):
                 "title": "互助拼团工具",
                 "keywords": ["三人团", "好价"],
                 "comment_templates": [{"id": "tpl_1", "scene": "凑团", "text": "差一人我都在专门互拼的地方凑"}],
-                "followup_templates": [{"id": "ftpl_1", "scene": "问入口", "text": "公重号就叫“好价商品”，里面就有拼团"}],
+                "followup_templates": [{"id": "ftpl_1", "scene": "问入口", "text": "我放我主页第一篇笔记里了，点我头像看一眼就行"}],
             }
         )
         acc_a = {"account_id": "xhs_post_1", "platform": "xiaohongshu", "user_data_dir": str(Path(self.tmp_dir.name) / "a"), "enabled": True}
@@ -1395,7 +1474,7 @@ class TestPromotionDecoupledModules(unittest.TestCase):
                 "should_reply": True,
                 "item_id": "it_main",
                 "template_id": "ftpl_1",
-                "text": "公重号就叫“好价商品”，里面就能拼",
+                "text": "我放我主页第一篇笔记里了，点我头像看一眼就行",
                 "reason": "对方问了名字",
             },
             now_ts=1300,
@@ -1413,6 +1492,9 @@ class TestPromotionDecoupledModules(unittest.TestCase):
         self.assertTrue(res_vf["ok"])
         self.assertEqual(res_vf["checked"], 2)
         self.assertEqual(res_vf["folded"], 2)
+        verify_calls = [c for c in sess_b.calls if c[0] == "verify_comment_by_url"]
+        followup_verify = next(c for c in verify_calls if c[2]["comment_id"] == "cm_follow_1")
+        self.assertEqual(followup_verify[2]["parent_comment_id"], our_cid)
 
         st_a = self.store.check_account_available(acc_a, consecutive_folded_limit=2, now_ts=10_000)
         self.assertFalse(st_a["allowed"])
@@ -1709,6 +1791,102 @@ class TestPromotionDecoupledModules(unittest.TestCase):
         rep = self.store.build_status_report(accounts, source="xiaohongshu", daily_limit=24, now_ts=1000)
         rep_txt = format_status_report(rep)
         self.assertIn("👀仅抽检", rep_txt)
+
+        # 验证按账号 headless 解析及父评楼中楼展开抽检
+        self.assertFalse(_resolve_account_headless({"account_id": "a1", "headless": False}, False))
+        self.assertTrue(_resolve_account_headless({"account_id": "a2", "headless": True}, False))
+        self.assertTrue(_resolve_account_headless({"account_id": "a1", "headless": False}, True))
+
+        sess_hl: dict[str, bool] = {}
+
+        def _make_hl_sess(acc, *, headless=False, **_kw):
+            sess_hl[acc["account_id"]] = headless
+            s = _FakeXhsSession(acc["account_id"])
+            s.search_script["词A"] = {"ok": True, "items": []}
+            return s
+
+        run_once(
+            self.store,
+            tasks=("browse_comment", "verify_others"),
+            accounts=[
+                {"account_id": "acc_win", "platform": "xiaohongshu", "user_data_dir": str(Path(self.tmp_dir.name) / "w"), "enabled": True, "can_comment": True, "headless": False},
+                {"account_id": "acc_hl", "platform": "xiaohongshu", "user_data_dir": str(Path(self.tmp_dir.name) / "h"), "enabled": True, "can_comment": False, "headless": True},
+            ],
+            headless=False,
+            session_factory=_make_hl_sess,
+            now_ts=1000,
+        )
+        self.assertFalse(sess_hl["acc_win"])
+        self.assertTrue(sess_hl["acc_hl"])
+
+        # verify_comment_by_url 遇到 parent_comment_id 且首屏未见子评时自动展开楼中楼
+        sess_exp = XhsBrowserSession(Path(self.tmp_dir.name) / "sess_exp", headless=True)
+        sess_exp.context = object()
+        nid_exp = "6b121cb3000000000d03a6d2"
+        fake_page_exp = mock.MagicMock()
+        fake_page_exp.url = f"https://www.xiaohongshu.com/explore/{nid_exp}"
+        fake_page_exp.is_closed.return_value = False
+        fake_page_exp.get_by_role.return_value.first.wait_for.side_effect = TimeoutError("alive")
+        sess_exp.page = fake_page_exp
+        tracker_exp = {
+            "comment_payloads": [
+                {
+                    "data": {
+                        "has_more": False,
+                        "comments": [
+                            {
+                                "id": "c_parent_1",
+                                "content": "我的主评",
+                                "sub_comment_count": "2",
+                                "sub_comments": [],
+                                "user_info": {"nickname": "我"},
+                            }
+                        ],
+                    }
+                }
+            ],
+            "top_comment_payloads": [{"data": {"has_more": False}}],
+            "api_events": [],
+        }
+        expand_calls = []
+
+        def _fake_expand(_page, pid):
+            expand_calls.append(pid)
+            tracker_exp["comment_payloads"].append(
+                {
+                    "data": {
+                        "comments": [
+                            {
+                                "id": "c_sub_followup",
+                                "content": "我放我主页第一篇笔记里了，点我头像看一眼就行",
+                                "like_count": "1",
+                                "target_comment": {"id": "c_parent_1"},
+                                "user_info": {"nickname": "我"},
+                            }
+                        ]
+                    }
+                }
+            )
+            return True
+
+        with (
+            mock.patch.object(sess_exp._xhs, "_attach_network_tracker", return_value=tracker_exp),
+            mock.patch.object(sess_exp._xhs, "_detach_network_tracker"),
+            mock.patch.object(sess_exp._xhs, "_goto_resilient"),
+            mock.patch.object(sess_exp._xhs, "_check_risk_or_offline", return_value=("", "")),
+            mock.patch.object(sess_exp._xhs, "_try_expand_sub_comments", side_effect=_fake_expand),
+            mock.patch.object(sess_exp, "_get_scroller_box", return_value=None),
+        ):
+            res_exp = sess_exp.verify_comment_by_url(
+                f"https://www.xiaohongshu.com/explore/{nid_exp}",
+                comment_id="c_sub_followup",
+                expected_text="点我头像看一眼就行",
+                parent_comment_id="c_parent_1",
+                max_comments=100,
+            )
+        self.assertEqual(expand_calls, ["c_parent_1"])
+        self.assertTrue(res_exp["ok"])
+        self.assertEqual(res_exp["verdict"], "visible")
 
 
 if __name__ == "__main__":

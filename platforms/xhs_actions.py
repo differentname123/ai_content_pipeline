@@ -4312,9 +4312,11 @@ class XhsBrowserSession:
         *,
         comment_id: str = "",
         expected_text: str = "",
+        parent_comment_id: str = "",
         max_comments: int = 60,
     ) -> Dict[str, Any]:
         raw_url = str(note_url or "").strip()
+        clean_parent_id = str(parent_comment_id or "").strip()
         note_id, xsec_token, _ = parse_xhs_note_url(raw_url)
         if not note_id:
             return {"ok": False, "platform": self.platform_code, "url": raw_url, "verdict": "inconclusive", "error_code": "INVALID_URL", "message": "无法解析有效 note_id"}
@@ -4363,6 +4365,7 @@ class XhsBrowserSession:
                     }
 
                 comments: List[Dict[str, Any]] = []
+                expanded_parent = False
 
                 def _drain_cmts() -> bool:
                     nonlocal comments
@@ -4376,11 +4379,27 @@ class XhsBrowserSession:
                         comments = _merge_xhs_comments(comments, parse_xhs_comments(pl, note_id=note_id))
                     return has_more
 
-                has_more = _drain_cmts()
-                matched = match_verified_comment(comments, comment_id=comment_id, expected_text=expected_text)
+                def _match_and_maybe_expand() -> Tuple[bool, Optional[Dict[str, Any]]]:
+                    nonlocal expanded_parent
+                    more = _drain_cmts()
+                    hit = match_verified_comment(comments, comment_id=comment_id, expected_text=expected_text)
+                    if hit is None and clean_parent_id and not expanded_parent:
+                        parent_obj = next((c for c in comments if str(c.get("reply_id") or "") == clean_parent_id), None)
+                        if parent_obj is not None and safe_int(parent_obj.get("replies"), 0) > 0:
+                            expanded_parent = True
+                            before_exp = len(tracker["comment_payloads"])
+                            if self._xhs._try_expand_sub_comments(page, clean_parent_id):
+                                exp_end = time.monotonic() + 2.0
+                                while time.monotonic() < exp_end and len(tracker["comment_payloads"]) == before_exp:
+                                    page.wait_for_timeout(200)
+                                more = _drain_cmts()
+                                hit = match_verified_comment(comments, comment_id=comment_id, expected_text=expected_text)
+                    return more, hit
+
+                has_more, matched = _match_and_maybe_expand()
                 scroller_box = self._get_scroller_box(page)
                 no_new = 0
-                for _ in range(14):
+                for _ in range(20):
                     if matched is not None or len(comments) >= max_comments or not has_more:
                         break
                     before_cnt = len(comments)
@@ -4397,8 +4416,7 @@ class XhsBrowserSession:
                             "verdict": "inconclusive",
                             "scanned_comments": len(comments),
                         }
-                    has_more = _drain_cmts()
-                    matched = match_verified_comment(comments, comment_id=comment_id, expected_text=expected_text)
+                    has_more, matched = _match_and_maybe_expand()
                     if len(comments) == before_cnt:
                         if at_bottom or not moved:
                             no_new += 1

@@ -419,21 +419,29 @@ def run_followup_flow(
         "llm_errors": 0,
     }
 
+    skip_non_reply = 0
+    skip_not_ours = 0
+    skip_already_handled = 0
+
     for notif in notifications:
         if notif.get("type") != "comment/comment":
+            skip_non_reply += 1
             continue
         reply_cid = str(notif.get("comment_id") or "").strip()
         target_our_cid = str(notif.get("target_comment_id") or "").strip()
         content = str(notif.get("comment_content") or "").strip()
         if not reply_cid or not target_our_cid or not content:
+            skip_non_reply += 1
             continue
 
         parent = store.find_parent_action_by_comment_id(aid, target_our_cid, source=plat)
         if parent is None:
+            skip_not_ours += 1
             continue
         promo_post, parent_action = parent
         pk = promo_post["post_key"]
         if store.is_followup_handled(pk, reply_cid):
+            skip_already_handled += 1
             continue
 
         summary["checked"] += 1
@@ -535,7 +543,15 @@ def run_followup_flow(
         break
 
     if summary["checked"] == 0:
-        logger.info(f"💬 [通知追问|{aid}] ℹ️ 共检查 {len(notifications)} 条通知，暂无匹配我方评论的新追问，本轮无需回复")
+        skip_parts: List[str] = []
+        if skip_non_reply:
+            skip_parts.append(f"{skip_non_reply} 条非评论回复")
+        if skip_not_ours:
+            skip_parts.append(f"{skip_not_ours} 条非本系统评论")
+        if skip_already_handled:
+            skip_parts.append(f"{skip_already_handled} 条此前已处理")
+        detail_str = f"（{'、'.join(skip_parts)}）" if skip_parts else ""
+        logger.info(f"💬 [通知追问|{aid}] ℹ️ 共检查 {len(notifications)} 条通知{detail_str}，暂无新的待回追问，本轮无需回复")
 
     return summary
 
@@ -611,10 +627,21 @@ def run_verify_others_flow(
             post_id=post_doc.get("post_id", ""),
             platform_extra=post_doc.get("platform_extra"),
         )
+        parent_cid = ""
+        p_aid = str(act.get("parent_action_id") or "").strip()
+        if p_aid:
+            for cand_act in post_doc.get("actions") or []:
+                if isinstance(cand_act, dict) and str(cand_act.get("action_id") or "").strip() == p_aid:
+                    parent_cid = str(cand_act.get("sent_comment_id") or "").strip()
+                    break
+        elif str(act.get("target_type") or "") == "comment":
+            parent_cid = str(act.get("target_comment_id") or "").strip()
+
         v_res = session.verify_comment_by_url(
             note_url,
             comment_id=str(act.get("sent_comment_id") or ""),
             expected_text=str(act.get("text") or ""),
+            parent_comment_id=parent_cid,
             max_comments=max_comments,
         )
         summary["checked"] += 1

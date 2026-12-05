@@ -6,6 +6,7 @@
 """
 import inspect
 import json
+import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from common.llm_gateway import call_llm_json, render_prompt_template
@@ -16,6 +17,24 @@ DEEP_REPLY_PROMPT_REL = "promotion/reply_post_and_comments.md"
 FOLLOWUP_PROMPT_REL = "promotion/reply_followup.md"
 
 _PLATFORM_LABELS = {"xiaohongshu": "小红书", "zhihu": "知乎", "x": "X", "reddit": "Reddit"}
+
+_XHS_OFFSITE_PATTERN = re.compile(
+    r"(?:微信|威信|微芯|薇信|绿泡泡|v信|加\s*v(?![a-z0-9])|加微|(?<![a-z0-9])(?:vx|wx|gzh)(?![a-z0-9])|公众号|公重号|宫中号|公粽号)",
+    re.IGNORECASE,
+)
+
+
+def _check_forbidden_comment_text(text: str, platform: str) -> str:
+    """硬校验拟发评论正文：通用拦截网址链接，小红书额外拦截站外导流词与常见谐音词。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    lower = raw.lower()
+    if any(tok in lower for tok in ("http://", "https://", "www.")):
+        return "网址链接"
+    if str(platform or "").strip().lower() == "xiaohongshu" and _XHS_OFFSITE_PATTERN.search(raw):
+        return "小红书站外导流敏感词"
+    return ""
 
 
 def _invoke_llm(
@@ -298,6 +317,8 @@ def decide_note_comment(
         text = str(raw_rep.get("text") or "").strip()
         if not text:
             continue
+        if _check_forbidden_comment_text(text, plat):
+            continue
         if ttype == "post":
             if not can_comment_post:
                 continue
@@ -449,11 +470,12 @@ def decide_followup_reply(
         reason = f"未命中有效追问预制模板 ({template_id or '空'})，按规则不回复" + (f" | 原说明: {reason}" if reason else "")
         template_id = ""
 
-    if should_reply and any(tok in text.lower() for tok in ("http://", "https://", "www.")):
+    forbidden_hit = _check_forbidden_comment_text(text, plat) if should_reply else ""
+    if should_reply and forbidden_hit:
         should_reply = False
         text = ""
         template_id = ""
-        reason = "回复包含网址链接，已按安全规则拦截跳过"
+        reason = f"回复包含{forbidden_hit}，已按平台防吞评规则拦截跳过"
 
     eff_reply = bool(should_reply and text)
     return {
