@@ -17,7 +17,7 @@ ACCOUNTS: List[Dict[str, Any]] = [
         "account_id": "xhs_post_1",
         "platform": "xiaohongshu",
         "user_data_dir": str(DEFAULT_SESSION_ROOT / "xhs_post_1"),
-        "enabled": True,
+        "enabled": False,  # 风控静养中，暂不发评/发帖，恢复后改回 True
         "can_comment": True,
         "headless": False,
         "resume_after": "",
@@ -26,9 +26,18 @@ ACCOUNTS: List[Dict[str, Any]] = [
         "account_id": "xhs_pull",
         "platform": "xiaohongshu",
         "user_data_dir": str(DEFAULT_SESSION_ROOT / "xhs_pull"),
-        "enabled": True,
+        "enabled": False,  # 预警静养中，恢复后再开启他号只读抽检
         "can_comment": False,  # 仅用于他号抽检，不发送任何评论或追问
         "headless": True,      # 纯抽检号后台静默无头运行，不弹窗且节省图形内存
+        "resume_after": "",
+    },
+    {
+        "account_id": "xhs_post_2",
+        "platform": "xiaohongshu",
+        "user_data_dir": str(DEFAULT_SESSION_ROOT / "xhs_post_2"),
+        "enabled": True,
+        "can_comment": True,
+        "headless": False,
         "resume_after": "",
     },
 ]

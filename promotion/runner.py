@@ -68,11 +68,11 @@ ALL_TASKS: Tuple[str, ...] = ("browse_comment", "reply_followup", "verify_others
 # - "status"        : 只读查看中文运行总览
 # - "check_account" : 检查账号在线与风控状态
 # - "login"         : 打开有头浏览器扫码登录/过验证（手动关窗后自动保存并解除该号风控冷却）
-RUN_MODE = "daemon"
+RUN_MODE = "login"
 
 DRY_RUN = False          # True=预演模式（走完搜索/看帖/决策与输入框校验，不真实点击发送）
 FORCE_HEADLESS = False   # True=强制使用无头模式（覆盖 config.HEADLESS）
-TARGET_ACCOUNT = ""      # login / check_account 的目标 account_id（留空默认第一个启用账号）
+TARGET_ACCOUNT = "xhs_post_2"  # login / check_account 的目标 account_id（留空默认第一个启用账号）
 
 # ==============================================================================
 
