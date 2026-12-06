@@ -13,6 +13,8 @@ from promotion.note_publisher import (
     TAIL_STYLES,
     VISUAL_THEMES,
     NotePublisherState,
+    _evaluate_main_world,
+    _locate_xhs_publish_button,
     render_deals_carousel_images,
     render_group_note_image,
     run_one_round,
@@ -275,6 +277,136 @@ class TestXhsNotePublisher(unittest.TestCase):
             self.assertTrue(res["ok"])
             self.assertEqual(seen_sessions, [fake_sess, fake_sess])
             self.assertEqual(fake_sess.released, 1)
+
+    def test_evaluate_main_world_fallback_and_publish_button_locator(self) -> None:
+        class _PatchrightLikePage:
+            def __init__(self) -> None:
+                self.calls = []
+
+            def evaluate(self, expr: str, arg=None, *, isolated_context: bool = True):
+                self.calls.append((expr, arg, isolated_context))
+                return "ok_main"
+
+        p1 = _PatchrightLikePage()
+        self.assertEqual(_evaluate_main_world(p1, "() => 1"), "ok_main")
+        self.assertEqual(p1.calls[0][2], False)
+
+        class _PlaywrightLikePage:
+            def evaluate(self, expr: str, arg=None):
+                return "ok_std" if arg is None else f"ok_std:{arg}"
+
+        p2 = _PlaywrightLikePage()
+        self.assertEqual(_evaluate_main_world(p2, "() => 1"), "ok_std")
+        self.assertEqual(_evaluate_main_world(p2, "(x) => x", 42), "ok_std:42")
+
+        class _FakeNode:
+            def __init__(self, box=None, cnt=1) -> None:
+                self._box = box
+                self._cnt = cnt
+                self.first = self
+
+            def count(self) -> int:
+                return self._cnt
+
+            def nth(self, idx: int):
+                return self._items[idx]
+
+            def bounding_box(self):
+                return self._box
+
+            def scroll_into_view_if_needed(self) -> None:
+                return None
+
+        class _FakeRoleList:
+            def __init__(self, items) -> None:
+                self._items = items
+
+            def count(self) -> int:
+                return len(self._items)
+
+            def nth(self, idx: int):
+                return self._items[idx]
+
+        # 场景1：Patchright 隔离世界（默认 evaluate 看不到 _sr，但 get_by_role 能穿透，且过滤宿主框外误匹配按钮）
+        class _IsolatedWorldPage:
+            def wait_for_timeout(self, _ms: int) -> None:
+                return None
+
+            def locator(self, selector: str):
+                if selector == "xhs-publish-btn":
+                    return _FakeNode({"x": 338, "y": 810, "width": 680, "height": 90}, cnt=1)
+                return _FakeNode(None, cnt=0)
+
+            def get_by_role(self, _role: str, **_kw):
+                stray_btn = _FakeNode({"x": 20, "y": 20, "width": 80, "height": 30}, cnt=1)
+                real_btn = _FakeNode({"x": 690, "y": 835, "width": 120, "height": 40}, cnt=1)
+                return _FakeRoleList([stray_btn, real_btn])
+
+            def evaluate(self, _expr: str, _arg=None, *, isolated_context: bool = True):
+                return None if isolated_context else {"x": 690, "y": 835, "width": 120, "height": 40}
+
+        rect, loc, method = _locate_xhs_publish_button(_IsolatedWorldPage())
+        self.assertEqual(method, "aria_role")
+        self.assertIsNotNone(loc)
+        self.assertEqual(rect, {"x": 690.0, "y": 835.0, "width": 120.0, "height": 40.0})
+
+        # 场景2：ARIA 未匹配时回退主世界 _sr 查询
+        class _ShadowFallbackPage:
+            def wait_for_timeout(self, _ms: int) -> None:
+                return None
+
+            def locator(self, selector: str):
+                if selector == "xhs-publish-btn":
+                    return _FakeNode({"x": 338, "y": 810, "width": 680, "height": 90}, cnt=1)
+                return _FakeNode(None, cnt=0)
+
+            def get_by_role(self, _role: str, **_kw):
+                return _FakeRoleList([])
+
+            def evaluate(self, _expr: str, _arg=None, *, isolated_context: bool = True):
+                if not isolated_context:
+                    return {"x": 690, "y": 835, "width": 120, "height": 40}
+                return None
+
+        rect2, loc2, method2 = _locate_xhs_publish_button(_ShadowFallbackPage())
+        self.assertEqual(method2, "shadow_sr_main_world")
+        self.assertIsNone(loc2)
+        self.assertEqual(rect2, {"x": 690.0, "y": 835.0, "width": 120.0, "height": 40.0})
+
+    def test_run_one_round_skips_stagger_sleep_when_first_post_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = NotePublisherState(root / "state.json")
+            sleep_calls = []
+            calls = [0]
+
+            def fake_llm(prompt: str, _meta: dict) -> dict:
+                if "- **内容路线**：`group_oa`" in prompt:
+                    return _sample_group_payload("第一篇发失败不要白等八分钟")
+                return _sample_deals_payload("第二篇紧接着正常补位发出")
+
+            def fake_pub(_dir: str, _title: str, _body: str, _imgs: list, **_kw) -> dict:
+                calls[0] += 1
+                if calls[0] == 1:
+                    return {"ok": False, "error": "模拟第1篇发布异常", "risk_blocked": False}
+                return {"ok": True, "note_id": "nid_2", "risk_blocked": False}
+
+            res = run_one_round(
+                account_id="xhs_post_2",
+                user_data_dir=str(root / "sess"),
+                gap_sec=480,
+                dry_run=False,
+                enable_preflight=False,
+                state=state,
+                media_root=root / "media",
+                llm_fn=fake_llm,
+                publish_fn=fake_pub,
+                sleep_fn=lambda s: sleep_calls.append(s),
+                clock_fn=lambda: 1796566500.0,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(calls[0], 2)
+            self.assertEqual(sleep_calls, [])
 
 
 if __name__ == "__main__":

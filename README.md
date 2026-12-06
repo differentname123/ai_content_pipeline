@@ -9,7 +9,7 @@
 
 ## 核心架构与活跃模块
 
-系统收束为五层正交结构，覆盖 **币圈垂直发帖、跨五平台全领域热点感知与原创生产、X 自动增长互动** 共 **7 个核心运行入口**：
+系统收束为四层正交结构，覆盖 **币圈垂直发帖、全平台热点采集、X 自动增长互动** 核心运行入口：
 
 ```text
 ai_content_pipeline/
@@ -50,17 +50,6 @@ ai_content_pipeline/
 │   ├── harvester_runner.py           # 【全平台采集总控】社交/突发新闻单双频常驻入库与定向深挖唯一入口
 │   └── x_auto_publisher.py           # 【生产守护进程 2】X 中文爆款精选改写与自动发帖
 │
-├── content_pipeline/                 # 【跨五平台热点感知与原创图文总控】通用全领域多模态生产流水线
-│   ├── pipeline_config.py / pipeline_db.py / pipeline_logger.py / llm_gateway.py
-│   ├── step2_comprehension.py        # 单帖多模态无损理解档案（`pipeline_post_digests`）
-│   ├── topic_radar.py                # 跨五平台热点方向发现雷达与多批归并
-│   ├── direction_expander.py         # 按选定方向跨五大平台「指哪打哪」关键词深挖
-│   ├── material_curator.py           # 方向素材精选去噪与空心方向熔断
-│   ├── content_creator.py / visual_studio.py  # 解耦原创图文创作与真实原图无损挑选
-│   ├── blind_reviewer.py             # 100% 上下文物理隔离普通网友盲测终审（`pipeline_creations`）
-│   ├── comment_creator.py            # 【独立旁路工具】单帖多语种神评候选生成
-│   └── pipeline_runner.py            # 全自动双环/人工指定方向/纯素材直通一键总控入口
-│
 ├── parser/                           # 【生产守护进程 1】Binance / OKX 内容采编发布流水线
 │   ├── config.py                     # 统一调参中心（提示词版本、账号级全局冷却、阈值、互动开关、字数规则）
 │   ├── publish_state.py              # 线程安全账号级全局冷却、并发占锁与状态中心（不启用失败退避阻塞）
@@ -80,7 +69,7 @@ ai_content_pipeline/
 │   ├── comment_publisher.py          # 【生产守护进程 4】主号神评消费、防爆楼（<=15 评 / >=75 分）与免登指标回流
 │   └── auto_follower.py              # 极简高内聚自动互关脚本（`x_user_profiles` 首页+评论+蓝V粉丝圈评分 + `x_follow_records` 分账号关注）
 │
-├── prompt/                           # 当前活跃的 20 个生产/多阶段提示词模板（含 `pipeline_v2/` 8 个与 `x_growth/` 2 个）
+├── prompt/                           # 生产与旁路模块提示词模板目录（`parser` / `platforms` / `promotion/` / `x_growth/`）
 └── tests/                            # 确定性离线单元测试套件（零真实网络/数据库/浏览器副作用）
 ```
 
@@ -108,11 +97,6 @@ playwright install chromium
 - **多源情报数据浏览台（本地 Web 可视化检验与即时触发）**：
   ```bash
   python app/harvest_viewer.py --host 127.0.0.1 --port 8765  # 浏览器访问 http://127.0.0.1:8765
-  ```
-- **跨五平台全领域热门题材感知与原创图文生产总控**：
-  ```bash
-  python content_pipeline/pipeline_runner.py         # 按 content_pipeline/pipeline_config.py 开关执行：单帖理解 -> 热点雷达 -> 跨五平台深挖 -> 素材精选 -> 图文创作 -> 盲测终审
-  python content_pipeline/comment_creator.py         # 独立旁路示例：单帖多语种神评生成
   ```
 - **Binance / OKX 采集-生产-总编发布主流水线**（支持 `--help` 查看参数）：
   ```bash

@@ -65,8 +65,10 @@ PROMPT_REL_PATH = "promotion/generate_xhs_note.md"
 SOURCE_OA_IMAGE = _PROJECT_ROOT / "docs" / "xhs_operations" / "source" / "oa_raw_source.jpg"
 STATE_FILE_PATH = DEFAULT_LOG_DIR / "xhs_note_publisher_state.json"
 MEDIA_ROOT_DIR = DEFAULT_LOG_DIR / "xhs_auto_notes_media"
+FORENSICS_DIR = DEFAULT_LOG_DIR / "forensics"
 MAX_HISTORY_RECORDS = 200
 MAX_MEDIA_ROUNDS = 60
+MAX_FORENSICS_FILES = 10
 
 W, H = 1080, 1440
 FONT_BOLD = r"C:\Windows\Fonts\msyhbd.ttc"
@@ -837,6 +839,135 @@ def _read_toasts(page: Any) -> List[str]:
         return []
 
 
+def _save_publish_forensics(page: Any, tag: str) -> str:
+    """保存发布失败现场截图到有界目录 `logs/forensics`，并自动清理旧文件。"""
+    try:
+        FORENSICS_DIR.mkdir(parents=True, exist_ok=True)
+        safe_tag = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(tag or "fail")).strip("_") or "fail"
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_path = FORENSICS_DIR / f"xhs_pub_fail_{stamp}_{safe_tag}.png"
+        page.screenshot(path=str(out_path), full_page=False)
+        files = sorted(FORENSICS_DIR.glob("xhs_pub_fail_*.png"), key=lambda p: p.stat().st_mtime)
+        while len(files) > MAX_FORENSICS_FILES:
+            victim = files.pop(0)
+            victim.unlink(missing_ok=True)
+        return str(out_path)
+    except Exception:
+        return ""
+
+
+def _evaluate_main_world(page: Any, expression: str, arg: Any = None) -> Any:
+    """跨 Patchright / Playwright 执行主世界 JS，必要时自动回退标准 evaluate 调用。"""
+    try:
+        return page.evaluate(expression, arg, isolated_context=False)
+    except TypeError:
+        if arg is None:
+            return page.evaluate(expression)
+        return page.evaluate(expression, arg)
+
+
+def _rect_valid(rect: Any) -> Optional[Dict[str, float]]:
+    if not isinstance(rect, dict):
+        return None
+    try:
+        x = float(rect.get("x", 0.0))
+        y = float(rect.get("y", 0.0))
+        w = float(rect.get("width", 0.0))
+        h = float(rect.get("height", 0.0))
+    except (TypeError, ValueError):
+        return None
+    if w <= 0.0 or h <= 0.0:
+        return None
+    return {"x": x, "y": y, "width": w, "height": h}
+
+
+def _locate_xhs_publish_button(page: Any) -> Tuple[Optional[Dict[str, float]], Optional[Any], str]:
+    """
+    三层定位小红书创作端发布按钮：
+    1) ARIA 角色穿透（Patchright 隔离世界原生支持，严格约束在 xhs-publish-btn 宿主框内）
+    2) 主世界 `_sr` / `shadowRoot` 穿透（Patchright isolated_context=False & Playwright）
+    3) 普通 DOM `<button>` 兜底
+    """
+    host_box: Optional[Dict[str, float]] = None
+    try:
+        xhs_pub = page.locator("xhs-publish-btn").first
+        if xhs_pub.count() > 0:
+            try:
+                xhs_pub.scroll_into_view_if_needed()
+                page.wait_for_timeout(300)
+            except Exception:
+                pass
+            host_box = _rect_valid(xhs_pub.bounding_box())
+    except Exception:
+        host_box = None
+
+    if hasattr(page, "get_by_role"):
+        try:
+            role_btns = page.get_by_role("button", name="发布", exact=True)
+            cnt = min(int(role_btns.count()), 5)
+            for idx in range(cnt):
+                cand = role_btns.nth(idx)
+                box = _rect_valid(cand.bounding_box())
+                if not box:
+                    continue
+                if host_box is not None:
+                    cx = box["x"] + box["width"] / 2.0
+                    cy = box["y"] + box["height"] / 2.0
+                    if not (
+                        host_box["x"] - 4.0 <= cx <= host_box["x"] + host_box["width"] + 4.0
+                        and host_box["y"] - 4.0 <= cy <= host_box["y"] + host_box["height"] + 4.0
+                    ):
+                        continue
+                return box, cand, "aria_role"
+        except Exception:
+            pass
+
+    try:
+        shadow_rect = _evaluate_main_world(
+            page,
+            """() => {
+              for (const el of document.querySelectorAll('xhs-publish-btn')) {
+                const sr = el._sr || el.shadowRoot;
+                if (!sr) continue;
+                let b = sr.querySelector('button.ce-btn.bg-red');
+                if (!b) {
+                  for (const cand of sr.querySelectorAll('button')) {
+                    if ((cand.innerText || '').trim() === '发布') {
+                      b = cand;
+                      break;
+                    }
+                  }
+                }
+                if (!b) continue;
+                const r = b.getBoundingClientRect();
+                if (r && r.width > 0 && r.height > 0) {
+                  return {x: r.x, y: r.y, width: r.width, height: r.height};
+                }
+              }
+              return null;
+            }""",
+        )
+        valid_shadow = _rect_valid(shadow_rect)
+        if valid_shadow:
+            return valid_shadow, None, "shadow_sr_main_world"
+    except Exception:
+        pass
+
+    try:
+        pub_btn = page.locator("button").filter(has_text="发布").filter(has_not_text="暂存").first
+        if pub_btn.count() > 0:
+            try:
+                pub_btn.scroll_into_view_if_needed()
+            except Exception:
+                pass
+            box = _rect_valid(pub_btn.bounding_box())
+            return box, pub_btn, "dom_button"
+    except Exception:
+        pass
+
+    return None, None, ""
+
+
 def _check_preflight_on_page(page: Any) -> Dict[str, Any]:
     """在指定页面执行后台最近 2 篇状态只读检查（不抢焦点、清理监听器）。"""
     posted_payloads: List[Dict[str, Any]] = []
@@ -938,7 +1069,8 @@ def _publish_note_on_page(
 
         file_input = page.locator('input.upload-input[type="file"], input[type="file"]').first
         if file_input.count() == 0:
-            return {"ok": False, "risk_blocked": False, "error": "未找到文件上传 input"}
+            shot = _save_publish_forensics(page, "no_file_input")
+            return {"ok": False, "risk_blocked": False, "error": "未找到文件上传 input" + (f" (现场截图: {shot})" if shot else "")}
 
         file_input.set_input_files(list(img_strs))
         deadline = time.monotonic() + 65.0
@@ -962,7 +1094,8 @@ def _publish_note_on_page(
             page.wait_for_timeout(800)
         page.wait_for_timeout(2500)
         if not title_visible:
-            return {"ok": False, "risk_blocked": False, "error": "图片上传超时，标题栏未出现"}
+            shot = _save_publish_forensics(page, "upload_timeout")
+            return {"ok": False, "risk_blocked": False, "error": "图片上传超时，标题栏未出现" + (f" (现场截图: {shot})" if shot else "")}
 
         guide_btn = page.locator("button.feature-guide__btn, .feature-guide__close").first
         if guide_btn.count() > 0:
@@ -980,7 +1113,8 @@ def _publish_note_on_page(
 
         editor = page.locator('.ql-editor, [contenteditable="true"]').first
         if editor.count() == 0:
-            return {"ok": False, "risk_blocked": False, "error": "未找到正文编辑器"}
+            shot = _save_publish_forensics(page, "no_editor")
+            return {"ok": False, "risk_blocked": False, "error": "未找到正文编辑器" + (f" (现场截图: {shot})" if shot else "")}
         editor.click()
         page.keyboard.press("Control+A")
         page.keyboard.press("Backspace")
@@ -994,35 +1128,45 @@ def _publish_note_on_page(
         page.keyboard.press("Escape")
         page.wait_for_timeout(500)
 
-        xhs_pub = page.locator("xhs-publish-btn").first
-        pub_btn = page.locator("button").filter(has_text="发布").filter(has_not_text="暂存").first
-        publish_clicked[0] = True
+        ready_deadline = time.monotonic() + 5.0
+        while time.monotonic() < ready_deadline:
+            try:
+                disabled_attr = page.evaluate("() => document.querySelector('xhs-publish-btn')?.getAttribute('submit-disabled')")
+            except Exception:
+                disabled_attr = None
+            if disabled_attr != "true":
+                break
+            page.wait_for_timeout(300)
 
-        if xhs_pub.count() > 0:
-            xhs_pub.scroll_into_view_if_needed()
-            page.wait_for_timeout(400)
-            rect = page.evaluate(
-                """() => {
-                  const b = document.querySelector('xhs-publish-btn')?._sr?.querySelector('button.ce-btn.bg-red');
-                  if (!b) return null;
-                  const r = b.getBoundingClientRect();
-                  return {x: r.x, y: r.y, width: r.width, height: r.height};
-                }"""
-            )
-            if not rect or rect.get("width", 0) <= 0:
-                return {"ok": False, "risk_blocked": False, "error": "xhs-publish-btn 内未定位到发布按钮"}
+        rect, fallback_loc, _loc_method = _locate_xhs_publish_button(page)
+        if not rect and fallback_loc is None:
+            shot = _save_publish_forensics(page, "no_publish_btn")
+            return {"ok": False, "risk_blocked": False, "error": "xhs-publish-btn 内未定位到发布按钮" + (f" (现场截图: {shot})" if shot else "")}
+
+        publish_clicked[0] = True
+        if rect:
             page.mouse.move(rect["x"] + rect["width"] / 2.0, rect["y"] + rect["height"] / 2.0, steps=8)
             page.wait_for_timeout(200)
             page.mouse.click(rect["x"] + rect["width"] / 2.0, rect["y"] + rect["height"] / 2.0)
             page.wait_for_timeout(2500)
             loading_attr = page.evaluate("() => document.querySelector('xhs-publish-btn')?.getAttribute('submit-loading')")
             if not post_click_requests and "/publish/publish" in page.url and loading_attr != "true":
-                page.evaluate("() => document.querySelector('xhs-publish-btn')?._sr?.querySelector('button.ce-btn.bg-red')?.click()")
-        elif pub_btn.count() > 0:
-            pub_btn.scroll_into_view_if_needed()
-            pub_btn.click()
+                if fallback_loc is not None:
+                    try:
+                        fallback_loc.click(timeout=3000)
+                    except Exception:
+                        _evaluate_main_world(
+                            page,
+                            "() => { for (const el of document.querySelectorAll('xhs-publish-btn')) { const b = (el._sr || el.shadowRoot)?.querySelector('button.ce-btn.bg-red'); if (b) { b.click(); return true; } } return false; }",
+                        )
+                else:
+                    _evaluate_main_world(
+                        page,
+                        "() => { for (const el of document.querySelectorAll('xhs-publish-btn')) { const b = (el._sr || el.shadowRoot)?.querySelector('button.ce-btn.bg-red'); if (b) { b.click(); return true; } } return false; }",
+                    )
         else:
-            return {"ok": False, "risk_blocked": False, "error": "未找到发布按钮"}
+            fallback_loc.scroll_into_view_if_needed()
+            fallback_loc.click(timeout=5000)
 
         toasts: List[str] = []
         for wait_ms in (1200, 1800):
@@ -1236,7 +1380,7 @@ def run_one_round(
         results: List[Dict[str, Any]] = []
 
         for idx, track in enumerate(tracks):
-            if idx > 0 and not dry_run and gap_sec > 0:
+            if idx > 0 and not dry_run and gap_sec > 0 and any(r.get("ok") for r in results):
                 logger.info(f"⏳ [自动发帖|{account_id}] 错峰等待 {int(gap_sec)} 秒后再发本轮第 {idx + 1} 篇...")
                 sleep_fn(float(gap_sec))
 
