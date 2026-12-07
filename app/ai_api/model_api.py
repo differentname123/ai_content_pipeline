@@ -63,27 +63,34 @@ API_KEY = get_config("local_api_key")
 
 # 示例模型名沿用原需求；请按网关实际支持的模型补充，每个模型名在组内只出现一次。
 HIGH_MODEL_LIST = [
-    {"model_name": "gemini-web-3.1-pro-thinking-max", "无附件权重": 2, "有附件权重": 2, "备注": "来源gemini_web"},
-
-    # {"model_name": "gpt-6.1-sol-max", "无附件权重": 1, "有附件权重": 1, "备注": "来源codex 订阅账号 (暂无可用号先置0，补号后恢复)"},
+    {"model_name": "gemini-web-3.1-pro-thinking-max", "无附件权重": 30, "有附件权重": 30, "备注": "来源gemini_web"},
+    {"model_name": "gemini-aistudio-4-neon", "无附件权重": 25, "有附件权重": 25, "备注": "来源aistudio_web"},
+    {"model_name": "gemini-aistudio-4-argon", "无附件权重": 20, "有附件权重": 20, "备注": "来源aistudio_web"},
+    {"model_name": "gemini-aistudio-4-neon-build", "无附件权重": 15, "有附件权重": 15, "备注": "来源aistudio_web(独立build配额)"},
+    {"model_name": "gemini-aistudio-4-argon-build", "无附件权重": 10, "有附件权重": 10, "备注": "来源aistudio_web(独立build配额)"},
+    {"model_name": "gpt-6.1-sol-max", "无附件权重": 0, "有附件权重": 0, "备注": "来源codex 订阅账号 (暂无可用号先置0，补号后恢复)"},
 ]
 MEDIUM_MODEL_LIST = [
-    {"model_name": "gemini-web-3.8-flash-thinking-max", "无附件权重": 24, "有附件权重": 24, "备注": "来源gemini_web"},
-    {"model_name": "gemini-aistudio-3.8-flash", "无附件权重": 16, "有附件权重": 16, "备注": "来源aistudio_web"},
-    {"model_name": "gemini-aistudio-3.1-pro-preview", "无附件权重": 12, "有附件权重": 12, "备注": "来源aistudio_web"},
-    {"model_name": "gemini-aistudio-4-hydrogen", "无附件权重": 12, "有附件权重": 12, "备注": "来源aistudio_web"},
-    {"model_name": "gemini-aistudio-3.6-flash", "无附件权重": 10, "有附件权重": 10, "备注": "来源aistudio_web"},
-    {"model_name": "gemini-aistudio-api-key-4-hydrogen", "无附件权重": 8, "有附件权重": 8, "备注": "来源api key aistudio"},
-    {"model_name": "gemini-aistudio-api-key-3.6-flash", "无附件权重": 6, "有附件权重": 6, "备注": "来源api key aistudio"},
-    {"model_name": "gemini-aistudio-3-flash-preview", "无附件权重": 4, "有附件权重": 4, "备注": "来源aistudio_web"},
-    {"model_name": "gemini-aistudio-api-key-3-flash-preview", "无附件权重": 2, "有附件权重": 2, "备注": "来源api key aistudio"},
+    {"model_name": "gemini-web-3.8-flash-thinking-max", "无附件权重": 20, "有附件权重": 20, "备注": "来源gemini_web"},
+    {"model_name": "gemini-aistudio-api-key-4-hydrogen", "无附件权重": 12, "有附件权重": 12, "备注": "来源api key aistudio"},
+    {"model_name": "gemini-aistudio-3.8-flash", "无附件权重": 10, "有附件权重": 10, "备注": "来源aistudio_web"},
+    {"model_name": "gemini-aistudio-api-key-3.6-flash", "无附件权重": 9, "有附件权重": 9, "备注": "来源api key aistudio"},
+    {"model_name": "gemini-aistudio-4-hydrogen", "无附件权重": 8, "有附件权重": 8, "备注": "来源aistudio_web"},
+    {"model_name": "gemini-aistudio-3.1-pro-preview", "无附件权重": 6, "有附件权重": 6, "备注": "来源aistudio_web"},
+    {"model_name": "gemini-aistudio-3.6-flash", "无附件权重": 6, "有附件权重": 6, "备注": "来源aistudio_web"},
+    {"model_name": "gemini-aistudio-api-key-3-flash-preview", "无附件权重": 5, "有附件权重": 5, "备注": "来源api key aistudio"},
+    {"model_name": "gemini-4-aistudio-hydrogen-build", "无附件权重": 5, "有附件权重": 5, "备注": "来源aistudio_web(独立build配额)"},
+    {"model_name": "gemini-aistudio-4-neon", "无附件权重": 4, "有附件权重": 4, "备注": "来源aistudio_web"},
+    {"model_name": "gemini-aistudio-api-key-robotics-er-2-preview", "无附件权重": 4, "有附件权重": 4, "备注": "来源api key aistudio"},
+    {"model_name": "gemini-aistudio-3-flash-preview", "无附件权重": 3, "有附件权重": 3, "备注": "来源aistudio_web"},
+    {"model_name": "gemini-aistudio-flash-latest-build", "无附件权重": 3, "有附件权重": 3, "备注": "来源aistudio_web(独立build配额)"},
     {"model_name": "gemini-aistudio-robotics-er-2-preview", "无附件权重": 2, "有附件权重": 2, "备注": "来源aistudio_web"},
-    {"model_name": "gemini-aistudio-api-key-robotics-er-2-preview", "无附件权重": 2, "有附件权重": 2, "备注": "来源api key aistudio"},
     {"model_name": "gemini-web-3.1-pro-thinking-max", "无附件权重": 2, "有附件权重": 2, "备注": "来源gemini_web"},
+    {"model_name": "gemini-aistudio-api-key-3.7-flash", "无附件权重": 1, "有附件权重": 1, "备注": "来源api key aistudio(探针权重)"},
     {"model_name": "gemini-aistudio-api-key-3.8-flash", "无附件权重": 0, "有附件权重": 0, "备注": "来源api key aistudio"},
     {"model_name": "gpt-5.6-max", "无附件权重": 0, "有附件权重": 0, "备注": "来源chatgpt_web"},
     {"model_name": "gemini-web-3.5-flash-lite-thinking", "无附件权重": 0, "有附件权重": 0, "备注": "来源gemini_web"},
-    # {"model_name": "gpt-6-codex-luna-max", "无附件权重": 10, "有附件权重": 10, "备注": "来源codex 付费 (暂无可用号先置0，补号后恢复)"},
+    {"model_name": "gpt-6-codex-luna-max", "无附件权重": 0, "有附件权重": 0, "备注": "来源codex 付费 (暂无可用号先置0，补号后恢复)"},
     # --------------------------------------------------------------------------
     # ⚠️ [2026-11-25 已停用 Antigravity 本地模型] 取消注释恢复权重前必读！
     # 实证记录：just4mike@usa.com（38h / 4并发高峰6h死）与 lourdesvega5@yahoo.com
@@ -94,23 +101,28 @@ MEDIUM_MODEL_LIST = [
     # {"model_name": "antigravity-3.8-flash-high", "无附件权重": 0, "有附件权重": 0, "备注": "来源antigravity 本地客户端"},
 ]
 LOW_MODEL_LIST = [
-    {"model_name": "gemini-web-3.5-flash-lite-thinking", "无附件权重": 30, "有附件权重": 35, "备注": "来源gemini_web"},
-    {"model_name": "gpt-5.6-max", "无附件权重": 10, "有附件权重": 0, "备注": "来源chatgpt_web (带图易触发/files 429故有附件置0)"},
+    {"model_name": "gemini-web-3.5-flash-lite-thinking", "无附件权重": 20, "有附件权重": 22, "备注": "来源gemini_web"},
+    {"model_name": "gemini-aistudio-api-key-3.5-flash-lite", "无附件权重": 12, "有附件权重": 13, "备注": "来源api key aistudio"},
+    {"model_name": "gemini-aistudio-api-key-3.1-flash-lite", "无附件权重": 12, "有附件权重": 13, "备注": "来源api key aistudio"},
     {"model_name": "gemini-aistudio-api-key-robotics-er-2-preview", "无附件权重": 10, "有附件权重": 10, "备注": "来源api key aistudio"},
-    {"model_name": "gemini-aistudio-3.5-flash-lite", "无附件权重": 8, "有附件权重": 10, "备注": "来源aistudio_web"},
-    {"model_name": "gemini-aistudio-api-key-3.5-flash-lite", "无附件权重": 8, "有附件权重": 8, "备注": "来源api key aistudio"},
-    {"model_name": "gemini-aistudio-api-key-3.1-flash-lite", "无附件权重": 8, "有附件权重": 8, "备注": "来源api key aistudio"},
-    {"model_name": "gemini-aistudio-3.6-flash", "无附件权重": 6, "有附件权重": 6, "备注": "来源aistudio_web"},
+    {"model_name": "gpt-5.6-max", "无附件权重": 7, "有附件权重": 0, "备注": "来源chatgpt_web (带图易触发/files 429故有附件置0)"},
+    {"model_name": "gemini-aistudio-3.5-flash-lite", "无附件权重": 5, "有附件权重": 7, "备注": "来源aistudio_web"},
+    {"model_name": "gemini-aistudio-api-key-4-hydrogen", "无附件权重": 4, "有附件权重": 4, "备注": "来源api key aistudio"},
     {"model_name": "gemini-aistudio-robotics-er-2-preview", "无附件权重": 4, "有附件权重": 4, "备注": "来源aistudio_web"},
-    {"model_name": "gemini-aistudio-3.1-flash-lite", "无附件权重": 4, "有附件权重": 4, "备注": "来源aistudio_web"},
-    {"model_name": "gemini-aistudio-api-key-4-hydrogen", "无附件权重": 3, "有附件权重": 3, "备注": "来源api key aistudio"},
+    {"model_name": "gemini-aistudio-3.1-flash-lite", "无附件权重": 3, "有附件权重": 4, "备注": "来源aistudio_web"},
+    {"model_name": "gemini-aistudio-gemma-4-26b-a4b-it", "无附件权重": 3, "有附件权重": 3, "备注": "来源aistudio_web"},
+    {"model_name": "gemini-aistudio-3.5-flash-lite-build", "无附件权重": 3, "有附件权重": 3, "备注": "来源aistudio_web(独立build配额)"},
+    {"model_name": "gemma-aistudio-api-key-4-26b-a4b-it", "无附件权重": 3, "有附件权重": 2, "备注": "来源api key aistudio(已清洗thought)"},
     {"model_name": "gemini-aistudio-api-key-3.6-flash", "无附件权重": 2, "有附件权重": 2, "备注": "来源api key aistudio"},
-    {"model_name": "gemini-aistudio-3-flash-preview", "无附件权重": 2, "有附件权重": 2, "备注": "来源aistudio_web"},
-    {"model_name": "gemini-aistudio-api-key-3-flash-preview", "无附件权重": 1, "有附件权重": 1, "备注": "来源api key aistudio"},
-    {"model_name": "gemini-aistudio-api-key-2.5-flash-lite", "无附件权重": 2, "有附件权重": 2, "备注": "来源api key aistudio"},
+    {"model_name": "gemini-aistudio-api-key-3-flash-preview", "无附件权重": 2, "有附件权重": 2, "备注": "来源api key aistudio"},
+    {"model_name": "gemini-aistudio-3.6-flash", "无附件权重": 2, "有附件权重": 2, "备注": "来源aistudio_web"},
+    {"model_name": "gemini-aistudio-gemma-4-31b-it-high", "无附件权重": 2, "有附件权重": 3, "备注": "来源aistudio_web"},
+    {"model_name": "gemini-aistudio-flash-lite-latest-build", "无附件权重": 2, "有附件权重": 2, "备注": "来源aistudio_web(独立build配额)"},
+    {"model_name": "gemini-aistudio-3-flash-preview", "无附件权重": 1, "有附件权重": 1, "备注": "来源aistudio_web"},
+    {"model_name": "gemini-aistudio-api-key-2.5-flash-lite", "无附件权重": 1, "有附件权重": 1, "备注": "来源api key aistudio"},
     {"model_name": "gemini-aistudio-api-key-2.5-flash", "无附件权重": 1, "有附件权重": 1, "备注": "来源api key aistudio"},
-    {"model_name": "gemini-aistudio-gemma-4-31b-it-high", "无附件权重": 1, "有附件权重": 4, "备注": "来源aistudio_web"},
-    # {"model_name": "gpt-6-codex-luna", "无附件权重": 10, "有附件权重": 10, "备注": "来源codex 免费 (暂无可用号先置0，补号后恢复)"},
+    {"model_name": "gemma-aistudio-api-key-4-31b-it", "无附件权重": 1, "有附件权重": 1, "备注": "来源api key aistudio(已清洗thought)"},
+    {"model_name": "gpt-6-codex-luna", "无附件权重": 0, "有附件权重": 0, "备注": "来源codex 免费 (暂无可用号先置0，补号后恢复)"},
     # ⚠️ 同 MEDIUM_MODEL_LIST：2026-11-25 已停用。重启前必先阅读 antigravity_client.py 顶部复盘并完成 P0 改造。
     # {"model_name": "antigravity-3.8-flash-medium", "无附件权重": 0, "有附件权重": 0, "备注": "来源antigravity 本地客户端"},
 ]
@@ -148,8 +160,19 @@ _MODEL_COOLDOWN_UNTIL = {}
 _MODEL_CONSECUTIVE_FAILS = {}
 _RESET_SECONDS_RE = re.compile(r"reset_seconds[\"']?\s*[:=]\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
 _RETRY_AFTER_RE = re.compile(r"retry[-_ ]?after[\"']?\s*[:=]\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
+_LEADING_THOUGHT_RE = re.compile(r"^\s*<thought>.*?</thought>\s*", re.DOTALL | re.IGNORECASE)
 _IMAGE_COMPRESS_MIN_BYTES = 8192
 _IMAGE_JPEG_QUALITY = 85
+
+
+def _sanitize_model_reply(reply):
+    """剥离部分开源思考模型（如 Gemma 4 OpenAI 兼容接口）混入 content 开头的前置 <thought>...</thought> 标签。"""
+    if not isinstance(reply, str):
+        return reply
+    cleaned = _LEADING_THOUGHT_RE.sub("", reply).strip()
+    if cleaned.lower().startswith("<thought>"):
+        raise ValueError("模型仅返回未闭合的 <thought> 思考内容，缺少正文输出")
+    return cleaned
 
 
 def _is_empty_response_error(status_code, error_text):
@@ -828,6 +851,7 @@ def generate_content(
                         reply = response.choices[0].message.content
                         response_model_name = response.model or current_model
 
+                    reply = _sanitize_model_reply(reply)
                     if not isinstance(reply, str) or not reply.strip():
                         raise ValueError("模型没有返回有效的文本 content")
                     _record_model_outcome(current_model, success=True)

@@ -491,6 +491,47 @@ class TestModelApi(unittest.TestCase):
             self.assertEqual(len(spawned_args), 1)
             self.assertIn("--disable_telemetry", spawned_args[0])
 
+    def test_sanitize_leading_thought_tags_and_fallback_on_unclosed(self):
+        self.assertEqual(
+            model_api._sanitize_model_reply("<thought>思考过程\n</thought>\n{\"ok\": 1}"),
+            "{\"ok\": 1}",
+        )
+        self.assertEqual(model_api._sanitize_model_reply("{\"ok\": 2}"), "{\"ok\": 2}")
+
+        FakeClient, _, calls = _make_fake_openai_factory(
+            lambda kw: (
+                (kw["model"], "<thought>think</thought>\n{\"ok\": 1}")
+                if kw["model"] == "gemma-aistudio-api-key-4-26b-a4b-it"
+                else (kw["model"], "<thought>unclosed")
+            )
+        )
+        with patch.object(model_api, "OpenAI", FakeClient):
+            res_ok = model_api.generate_content(
+                "json",
+                model="gemma-aistudio-api-key-4-26b-a4b-it",
+                fallback_model_list=["gemini-aistudio-api-key-3.5-flash-lite"],
+            )
+        self.assertEqual(res_ok["status"], "✅ 成功")
+        self.assertEqual(res_ok["content"], "{\"ok\": 1}")
+
+        FakeClientUnclosed, _, calls_unclosed = _make_fake_openai_factory(
+            lambda kw: (
+                (kw["model"], "<thought>still thinking...")
+                if kw["model"] == "first-thought-only"
+                else (kw["model"], "{\"ok\": 3}")
+            )
+        )
+        with patch.object(model_api, "OpenAI", FakeClientUnclosed):
+            res_fb = model_api.generate_content(
+                "json",
+                model="first-thought-only",
+                fallback_model_list=["second-clean"],
+                max_retries_per_model=1,
+            )
+        self.assertEqual(res_fb["status"], "✅ 成功")
+        self.assertEqual(res_fb["content"], "{\"ok\": 3}")
+        self.assertEqual([c["model"] for c in calls_unclosed], ["first-thought-only", "second-clean"])
+
 
 if __name__ == "__main__":
     unittest.main()
