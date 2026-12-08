@@ -55,6 +55,7 @@ from common.post_utils import (
     assert_not_x_myself_dir,
     is_fetchable_external_article_url,
 )
+from parser.config import prompt_version as CURRENT_PROMPT_VERSION
 
 setup_logger()
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -1634,7 +1635,12 @@ def _format_candidate_posts_literal(obj, level=0):
     return repr(obj)
 
 
-def fetch_recent_viral_candidates(hours=6, limit=0, only_usable=True):
+def fetch_recent_viral_candidates(
+    hours=6,
+    limit=0,
+    only_usable=True,
+    prompt_version=CURRENT_PROMPT_VERSION,
+):
     """
     查询最近 hours 小时内的高流量重塑帖子 (type='viral')，
     清洗为 [{'remodeled_article': {...}}] 标准候选列表供 X 选帖提示词直接使用。
@@ -1644,6 +1650,10 @@ def fetch_recent_viral_candidates(hours=6, limit=0, only_usable=True):
         query = {"type": "viral"}
         if only_usable:
             query["status"] = "ok"
+        # 【保留过滤原因说明】与上游 parser/config.py 的 prompt_version 保持单一真源对齐，
+        # 避免切换洗稿提示词版本后继续混入旧版本产物；显式传 None 或空串时放开全版本查询。
+        if prompt_version:
+            query["prompt_version"] = prompt_version
         if hours and hours > 0:
             query["created_at"] = {"$gte": datetime.now(timezone.utc) - timedelta(hours=hours)}
 
@@ -1700,6 +1710,7 @@ def fetch_recent_viral_candidates(hours=6, limit=0, only_usable=True):
 
     logger.info(
         f"[X平台/候选选材] 流量候选帖查询与清洗完成 | 时间窗口: [近{hours}h] "
+        f"| 版本: [{prompt_version or '全部'}] "
         f"| 命中记录: [{len(candidates)}] | 有效候选: [{len(cleaned_list)}]"
     )
     return cleaned_list
@@ -1711,6 +1722,7 @@ def build_x_selection_prompt(
     recent_count=50,
     candidate_posts=None,
     candidate_hours=6,
+    candidate_prompt_version=CURRENT_PROMPT_VERSION,
     posts_data=None,
     posts_by_account=None,
     use_cached_only=False,
@@ -1762,7 +1774,10 @@ def build_x_selection_prompt(
     )
 
     if candidate_posts is None:
-        candidate_posts = fetch_recent_viral_candidates(hours=candidate_hours)
+        candidate_posts = fetch_recent_viral_candidates(
+            hours=candidate_hours,
+            prompt_version=candidate_prompt_version,
+        )
 
     if isinstance(candidate_posts, str):
         candidate_block = "以下是我待筛选的候选帖子列表：\n" + candidate_posts.strip() + "\n"

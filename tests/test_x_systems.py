@@ -15,8 +15,10 @@ from platforms.binance_playwright import (
 )
 from platforms.playwright_base import ChallengeRequiredError
 from platforms.x_api import (
+    CURRENT_PROMPT_VERSION,
     build_x_selection_prompt,
     extract_domain_cookies_from_user_data_dir,
+    fetch_recent_viral_candidates,
     fetch_x_tweet_zero_auth,
 )
 from platforms.x_auto_publisher import (
@@ -294,6 +296,46 @@ class TestXApiAndAutoPublisher(unittest.TestCase):
             self.assertIn("候选爆款测试", prompt_text)
             self.assertTrue(out_path.exists())
             self.assertEqual(out_path.read_text(encoding="utf-8"), prompt_text)
+
+    def test_fetch_recent_viral_candidates_filters_by_prompt_version(self):
+        captured_queries = []
+        mock_manager = MagicMock()
+
+        def _fake_find_articles(*, query=None, sort=None, limit=0):
+            captured_queries.append(dict(query or {}))
+            return [
+                {
+                    "post_id_list": ["cand_v2"],
+                    "article_info": {"usable": True, "post_text": "新版本测试"},
+                }
+            ]
+
+        mock_manager.find_articles.side_effect = _fake_find_articles
+
+        with patch("platforms.x_api.gen_db_object", return_value=MagicMock()), \
+             patch("platforms.x_api.GeneratedArticleManager", return_value=mock_manager):
+            res_default = fetch_recent_viral_candidates(hours=6)
+            self.assertEqual(len(res_default), 1)
+            self.assertEqual(res_default[0]["remodeled_article"]["id"], "cand_v2")
+            self.assertEqual(captured_queries[-1]["prompt_version"], CURRENT_PROMPT_VERSION)
+
+            fetch_recent_viral_candidates(hours=6, prompt_version=None)
+            self.assertNotIn("prompt_version", captured_queries[-1])
+
+            fetch_recent_viral_candidates(hours=6, prompt_version="")
+            self.assertNotIn("prompt_version", captured_queries[-1])
+
+        with patch("platforms.x_api.fetch_recent_viral_candidates", return_value=[]) as mock_fetch, \
+             tempfile.TemporaryDirectory() as tmp:
+            build_x_selection_prompt(
+                accounts=[{"alias": "myself", "screen_name": "peterzhu1003"}],
+                recent_count=5,
+                posts_data=[],
+                candidate_hours=6,
+                candidate_prompt_version="custom-v99",
+                save_prompt_path=str(Path(tmp) / "p.txt"),
+            )
+            mock_fetch.assert_called_once_with(hours=6, prompt_version="custom-v99")
 
     def test_fetch_x_tweet_zero_auth_syndication_fallback(self):
         syn_payload = {
