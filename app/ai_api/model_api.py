@@ -81,12 +81,12 @@ MEDIUM_MODEL_LIST = [
     {"model_name": "gemini-aistudio-api-key-3-flash-preview", "无附件权重": 5, "有附件权重": 5, "备注": "来源api key aistudio"},
     {"model_name": "gemini-4-aistudio-hydrogen-build", "无附件权重": 5, "有附件权重": 5, "备注": "来源aistudio_web(独立build配额)"},
     {"model_name": "gemini-aistudio-4-neon", "无附件权重": 4, "有附件权重": 4, "备注": "来源aistudio_web"},
-    {"model_name": "gemini-aistudio-api-key-robotics-er-2-preview", "无附件权重": 4, "有附件权重": 4, "备注": "来源api key aistudio"},
+    {"model_name": "gemini-aistudio-api-key-robotics-er-2-preview", "无附件权重": 5, "有附件权重": 5, "备注": "来源api key aistudio"},
     {"model_name": "gemini-aistudio-3-flash-preview", "无附件权重": 3, "有附件权重": 3, "备注": "来源aistudio_web"},
     {"model_name": "gemini-aistudio-flash-latest-build", "无附件权重": 3, "有附件权重": 3, "备注": "来源aistudio_web(独立build配额)"},
     {"model_name": "gemini-aistudio-robotics-er-2-preview", "无附件权重": 2, "有附件权重": 2, "备注": "来源aistudio_web"},
     {"model_name": "gemini-web-3.1-pro-thinking-max", "无附件权重": 2, "有附件权重": 2, "备注": "来源gemini_web"},
-    {"model_name": "gemini-aistudio-api-key-3.7-flash", "无附件权重": 1, "有附件权重": 1, "备注": "来源api key aistudio(探针权重)"},
+    {"model_name": "gemini-aistudio-api-key-3.7-flash", "无附件权重": 0, "有附件权重": 0, "备注": "来源api key aistudio(实测p50=195s/503达83%置0)"},
     {"model_name": "gemini-aistudio-api-key-3.8-flash", "无附件权重": 0, "有附件权重": 0, "备注": "来源api key aistudio"},
     {"model_name": "gpt-5.6-max", "无附件权重": 0, "有附件权重": 0, "备注": "来源chatgpt_web"},
     {"model_name": "gemini-web-3.5-flash-lite-thinking", "无附件权重": 0, "有附件权重": 0, "备注": "来源gemini_web"},
@@ -102,26 +102,26 @@ MEDIUM_MODEL_LIST = [
 ]
 LOW_MODEL_LIST = [
     {"model_name": "gemini-web-3.5-flash-lite-thinking", "无附件权重": 20, "有附件权重": 22, "备注": "来源gemini_web"},
-    {"model_name": "gemini-aistudio-api-key-3.5-flash-lite", "无附件权重": 12, "有附件权重": 13, "备注": "来源api key aistudio"},
+    {"model_name": "gemini-aistudio-api-key-3.5-flash-lite", "无附件权重": 13, "有附件权重": 14, "备注": "来源api key aistudio"},
     {"model_name": "gemini-aistudio-api-key-3.1-flash-lite", "无附件权重": 12, "有附件权重": 13, "备注": "来源api key aistudio"},
-    {"model_name": "gemini-aistudio-api-key-robotics-er-2-preview", "无附件权重": 10, "有附件权重": 10, "备注": "来源api key aistudio"},
+    {"model_name": "gemini-aistudio-api-key-robotics-er-2-preview", "无附件权重": 12, "有附件权重": 11, "备注": "来源api key aistudio"},
     {"model_name": "gpt-5.6-max", "无附件权重": 7, "有附件权重": 0, "备注": "来源chatgpt_web (带图易触发/files 429故有附件置0)"},
     {"model_name": "gemini-aistudio-3.5-flash-lite", "无附件权重": 5, "有附件权重": 7, "备注": "来源aistudio_web"},
     {"model_name": "gemini-aistudio-api-key-4-hydrogen", "无附件权重": 4, "有附件权重": 4, "备注": "来源api key aistudio"},
-    {"model_name": "gemini-aistudio-robotics-er-2-preview", "无附件权重": 4, "有附件权重": 4, "备注": "来源aistudio_web"},
+    {"model_name": "gemini-aistudio-robotics-er-2-preview", "无附件权重": 6, "有附件权重": 6, "备注": "来源aistudio_web"},
     {"model_name": "gemini-aistudio-3.1-flash-lite", "无附件权重": 3, "有附件权重": 4, "备注": "来源aistudio_web"},
-    {"model_name": "gemini-aistudio-gemma-4-26b-a4b-it", "无附件权重": 3, "有附件权重": 3, "备注": "来源aistudio_web"},
-    {"model_name": "gemini-aistudio-3.5-flash-lite-build", "无附件权重": 3, "有附件权重": 3, "备注": "来源aistudio_web(独立build配额)"},
-    {"model_name": "gemma-aistudio-api-key-4-26b-a4b-it", "无附件权重": 3, "有附件权重": 2, "备注": "来源api key aistudio(已清洗thought)"},
+    {"model_name": "gemini-aistudio-gemma-4-26b-a4b-it", "无附件权重": 0, "有附件权重": 0, "备注": "来源aistudio_web(实测p50=89s易超时置0)"},
+    {"model_name": "gemini-aistudio-3.5-flash-lite-build", "无附件权重": 5, "有附件权重": 5, "备注": "来源aistudio_web(独立build配额)"},
+    {"model_name": "gemma-aistudio-api-key-4-26b-a4b-it", "无附件权重": 0, "有附件权重": 0, "备注": "来源api key aistudio(实测p50=104s易超时置0)"},
     {"model_name": "gemini-aistudio-api-key-3.6-flash", "无附件权重": 2, "有附件权重": 2, "备注": "来源api key aistudio"},
-    {"model_name": "gemini-aistudio-api-key-3-flash-preview", "无附件权重": 2, "有附件权重": 2, "备注": "来源api key aistudio"},
+    {"model_name": "gemini-aistudio-api-key-3-flash-preview", "无附件权重": 3, "有附件权重": 3, "备注": "来源api key aistudio"},
     {"model_name": "gemini-aistudio-3.6-flash", "无附件权重": 2, "有附件权重": 2, "备注": "来源aistudio_web"},
-    {"model_name": "gemini-aistudio-gemma-4-31b-it-high", "无附件权重": 2, "有附件权重": 3, "备注": "来源aistudio_web"},
-    {"model_name": "gemini-aistudio-flash-lite-latest-build", "无附件权重": 2, "有附件权重": 2, "备注": "来源aistudio_web(独立build配额)"},
+    {"model_name": "gemini-aistudio-gemma-4-31b-it-high", "无附件权重": 0, "有附件权重": 0, "备注": "来源aistudio_web(实测p50=77s易超时置0)"},
+    {"model_name": "gemini-aistudio-flash-lite-latest-build", "无附件权重": 3, "有附件权重": 4, "备注": "来源aistudio_web(独立build配额)"},
     {"model_name": "gemini-aistudio-3-flash-preview", "无附件权重": 1, "有附件权重": 1, "备注": "来源aistudio_web"},
     {"model_name": "gemini-aistudio-api-key-2.5-flash-lite", "无附件权重": 1, "有附件权重": 1, "备注": "来源api key aistudio"},
     {"model_name": "gemini-aistudio-api-key-2.5-flash", "无附件权重": 1, "有附件权重": 1, "备注": "来源api key aistudio"},
-    {"model_name": "gemma-aistudio-api-key-4-31b-it", "无附件权重": 1, "有附件权重": 1, "备注": "来源api key aistudio(已清洗thought)"},
+    {"model_name": "gemma-aistudio-api-key-4-31b-it", "无附件权重": 0, "有附件权重": 0, "备注": "来源api key aistudio(实测p50=74s易超时置0)"},
     {"model_name": "gpt-6-codex-luna", "无附件权重": 0, "有附件权重": 0, "备注": "来源codex 免费 (暂无可用号先置0，补号后恢复)"},
     # ⚠️ 同 MEDIUM_MODEL_LIST：2026-11-25 已停用。重启前必先阅读 antigravity_client.py 顶部复盘并完成 P0 改造。
     # {"model_name": "antigravity-3.8-flash-medium", "无附件权重": 0, "有附件权重": 0, "备注": "来源antigravity 本地客户端"},
@@ -158,6 +158,14 @@ MEDIA_TYPES = {
 _MODEL_COOLDOWN_LOCK = threading.Lock()
 _MODEL_COOLDOWN_UNTIL = {}
 _MODEL_CONSECUTIVE_FAILS = {}
+_AISTUDIO_API_KEY_MAX_INFLIGHT = 4
+_AISTUDIO_API_KEY_SEMAPHORE = threading.BoundedSemaphore(_AISTUDIO_API_KEY_MAX_INFLIGHT)
+_API_KEY_CHANNEL_429_STREAK_WINDOW = 30.0
+_API_KEY_CHANNEL_429_THRESHOLD = 2
+_API_KEY_CHANNEL_COOLDOWN_SECONDS = 180.0
+_API_KEY_CROSS_KEY_429_CONSECUTIVE = 0
+_API_KEY_CROSS_KEY_429_LAST_AT = 0.0
+_API_KEY_CHANNEL_COOLDOWN_UNTIL = 0.0
 _RESET_SECONDS_RE = re.compile(r"reset_seconds[\"']?\s*[:=]\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
 _RETRY_AFTER_RE = re.compile(r"retry[-_ ]?after[\"']?\s*[:=]\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
 _LEADING_THOUGHT_RE = re.compile(r"^\s*<thought>.*?</thought>\s*", re.DOTALL | re.IGNORECASE)
@@ -214,6 +222,38 @@ def _is_cross_key_resource_exhausted(status_code, error_text):
         return False
     lower = str(error_text or "").lower()
     return "resource has been exhausted" in lower and "exceeded your current quota" not in lower
+
+
+def _is_aistudio_api_key_channel_cooling():
+    """判定 aistudio_api_key 渠道级跨 Key 429 熔断是否处于冷却窗口内。"""
+    with _MODEL_COOLDOWN_LOCK:
+        return _API_KEY_CHANNEL_COOLDOWN_UNTIL > time.monotonic()
+
+
+def _record_aistudio_api_key_channel_outcome(*, success, is_cross_key_429=False):
+    """记录 aistudio_api_key 渠道级结局：连续触发跨 Key 429 时短时熔断，避免持续刺激上游滑动窗口。"""
+    global _API_KEY_CROSS_KEY_429_CONSECUTIVE
+    global _API_KEY_CROSS_KEY_429_LAST_AT
+    global _API_KEY_CHANNEL_COOLDOWN_UNTIL
+    now = time.monotonic()
+    with _MODEL_COOLDOWN_LOCK:
+        if success:
+            _API_KEY_CROSS_KEY_429_CONSECUTIVE = 0
+            _API_KEY_CROSS_KEY_429_LAST_AT = 0.0
+            _API_KEY_CHANNEL_COOLDOWN_UNTIL = 0.0
+            return False
+        if not is_cross_key_429:
+            return False
+        if now - _API_KEY_CROSS_KEY_429_LAST_AT <= _API_KEY_CHANNEL_429_STREAK_WINDOW:
+            _API_KEY_CROSS_KEY_429_CONSECUTIVE += 1
+        else:
+            _API_KEY_CROSS_KEY_429_CONSECUTIVE = 1
+        _API_KEY_CROSS_KEY_429_LAST_AT = now
+        if _API_KEY_CROSS_KEY_429_CONSECUTIVE >= _API_KEY_CHANNEL_429_THRESHOLD:
+            _API_KEY_CHANNEL_COOLDOWN_UNTIL = now + _API_KEY_CHANNEL_COOLDOWN_SECONDS
+            _API_KEY_CROSS_KEY_429_CONSECUTIVE = 0
+            return True
+        return False
 
 
 def _parse_reset_seconds(error_text):
@@ -278,9 +318,15 @@ def _partition_models_by_cooldown(model_names):
 
 def reset_ai_cooldowns():
     """清空内存级模型冷却与连续失败计数（供测试隔离与运维手动恢复）。"""
+    global _API_KEY_CROSS_KEY_429_CONSECUTIVE
+    global _API_KEY_CROSS_KEY_429_LAST_AT
+    global _API_KEY_CHANNEL_COOLDOWN_UNTIL
     with _MODEL_COOLDOWN_LOCK:
         _MODEL_COOLDOWN_UNTIL.clear()
         _MODEL_CONSECUTIVE_FAILS.clear()
+        _API_KEY_CROSS_KEY_429_CONSECUTIVE = 0
+        _API_KEY_CROSS_KEY_429_LAST_AT = 0.0
+        _API_KEY_CHANNEL_COOLDOWN_UNTIL = 0.0
 
 
 def _redact(value):
@@ -819,14 +865,27 @@ def generate_content(
         antigravity_pool_busy = False
         api_key_pool_throttled = False
         for model_index, current_model in enumerate(models):
+            is_api_key_model = _is_aistudio_api_key_model(current_model)
             has_non_ag_after = any(m not in ANTIGRAVITY_MODEL_ALIASES for m in models[model_index + 1:])
             has_non_api_key_after = any(not _is_aistudio_api_key_model(m) for m in models[model_index + 1:])
             if antigravity_pool_busy and current_model in ANTIGRAVITY_MODEL_ALIASES and has_non_ag_after:
                 continue
-            if api_key_pool_throttled and _is_aistudio_api_key_model(current_model) and has_non_api_key_after:
+            if is_api_key_model and has_non_api_key_after and (
+                api_key_pool_throttled or _is_aistudio_api_key_channel_cooling()
+            ):
                 continue
             delay = 2.0
             for attempt in range(1, max_retries_per_model + 1):
+                acquired_api_key_slot = False
+                if is_api_key_model:
+                    acquired_api_key_slot = _AISTUDIO_API_KEY_SEMAPHORE.acquire(blocking=False)
+                    if not acquired_api_key_slot and has_non_api_key_after:
+                        _log(
+                            f"[模型网关/分流] aistudio_api_key 并发已满({_AISTUDIO_API_KEY_MAX_INFLIGHT})，"
+                            f"0延迟分流跳过 [{current_model}] 至其他渠道",
+                            logging.DEBUG,
+                        )
+                        break
                 fast_switch_model = False
                 metrics["model_used"] = current_model
                 metrics["attempts"] += 1
@@ -872,6 +931,8 @@ def generate_content(
                     if not isinstance(reply, str) or not reply.strip():
                         raise ValueError("模型没有返回有效的文本 content")
                     _record_model_outcome(current_model, success=True)
+                    if is_api_key_model:
+                        _record_aistudio_api_key_channel_outcome(success=True)
                     metrics["model_used"] = response_model_name
                     if isinstance(usage, dict) and usage.get("account_email"):
                         metrics["account_used"] = usage.get("account_email")
@@ -918,6 +979,16 @@ def generate_content(
                         or _is_rate_limit_or_exhausted_error(status_code, err_summary)
                         or cooled_model
                     )
+                    is_cross_key_429 = (
+                        not failed_account
+                        and is_api_key_model
+                        and _is_cross_key_resource_exhausted(status_code, err_summary)
+                    )
+                    channel_cooled = (
+                        _record_aistudio_api_key_channel_outcome(success=False, is_cross_key_429=True)
+                        if is_cross_key_429
+                        else False
+                    )
                     if is_queue_busy and has_non_ag_after:
                         antigravity_pool_busy = True
                         fast_switch_model = True
@@ -928,20 +999,16 @@ def generate_content(
                         fast_switch_model = True
                         terminal = False
                         action = f"当前模型连接/响应超时，0延迟立即切换备用模型 {models[model_index + 1]}"
-                    elif (
-                        not failed_account
-                        and _is_aistudio_api_key_model(current_model)
-                        and _is_cross_key_resource_exhausted(status_code, err_summary)
-                        and has_non_api_key_after
-                    ):
+                    elif is_cross_key_429 and has_non_api_key_after:
                         api_key_pool_throttled = True
                         fast_switch_model = True
                         next_non_api_key = next(
                             m for m in models[model_index + 1:] if not _is_aistudio_api_key_model(m)
                         )
                         terminal = False
+                        cool_tag = "(已触发渠道级180s冷却)" if channel_cooled else ""
                         action = (
-                            f"当前 aistudio_api_key 触发跨Key突发限流(HTTP 429)，"
+                            f"当前 aistudio_api_key 触发跨Key突发限流(HTTP 429){cool_tag}，"
                             f"本请求0延迟跳过同渠道备用模型，立即切换 {next_non_api_key}"
                         )
                     elif is_channel_exhausted and model_index < len(models) - 1:
@@ -990,6 +1057,8 @@ def generate_content(
                     request_event["error"] = _redact(f"[请求中断] {type(exc).__name__}: {exc}")
                     raise
                 finally:
+                    if acquired_api_key_slot:
+                        _AISTUDIO_API_KEY_SEMAPHORE.release()
                     request_event["http_status"] = status_code
                     request_event["duration_seconds"] = round(time.perf_counter() - request_started, 6)
                     request_event["finished_time_bj"] = _beijing_now()

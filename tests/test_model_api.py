@@ -588,6 +588,83 @@ class TestModelApi(unittest.TestCase):
             ["gemini-aistudio-api-key-3.1-flash-lite", "gemini-aistudio-api-key-3.5-flash-lite"],
         )
 
+    def test_cross_key_429_circuit_breaker_opens_after_two_consecutive_and_resets(self):
+        test_models = [
+            {"model_name": "gemini-aistudio-api-key-3.1-flash-lite", "无附件权重": 50, "有附件权重": 50},
+            {"model_name": "gemini-aistudio-api-key-3.5-flash-lite", "无附件权重": 30, "有附件权重": 30},
+            {"model_name": "gemini-web-3.5-flash-lite-thinking", "无附件权重": 20, "有附件权重": 20},
+        ]
+
+        state = {"fail_api_key": True}
+
+        def _handler(kw):
+            if state["fail_api_key"] and kw["model"].startswith("gemini-aistudio-api-key-"):
+                return FakeHttpError("Resource has been exhausted (e.g. check quota).", status_code=429)
+            return (kw["model"], '{"ok": true}')
+
+        FakeClient, FakeHttpError, calls = _make_fake_openai_factory(_handler)
+        with patch.object(model_api, "LOW_MODEL_LIST", test_models), \
+             patch.object(model_api, "API_KEY", "sk-test-key"), \
+             patch.object(model_api, "MODEL_USAGE_JSON_PATH", self._usage_path), \
+             patch.object(model_api, "OpenAI", FakeClient), \
+             patch.object(model_api.time, "sleep", return_value=None), \
+             patch.object(
+                 model_api,
+                 "_select_models",
+                 side_effect=lambda m, fb, g, **kw: [m] if m else [x["model_name"] for x in test_models],
+             ):
+            r1 = model_api.generate_content("req 1", preset_model_group="low")
+            self.assertEqual(r1["status"], "✅ 成功")
+            self.assertFalse(model_api._is_aistudio_api_key_channel_cooling())
+
+            r2 = model_api.generate_content("req 2", preset_model_group="low")
+            self.assertEqual(r2["status"], "✅ 成功")
+            self.assertTrue(model_api._is_aistudio_api_key_channel_cooling())
+
+            calls.clear()
+            r3 = model_api.generate_content("req 3", preset_model_group="low")
+            self.assertEqual(r3["status"], "✅ 成功")
+            self.assertEqual([c["model"] for c in calls], ["gemini-web-3.5-flash-lite-thinking"])
+
+            state["fail_api_key"] = False
+            calls.clear()
+            probe = model_api.generate_content("probe", model="gemini-aistudio-api-key-3.1-flash-lite")
+            self.assertEqual(probe["status"], "✅ 成功")
+            self.assertEqual([c["model"] for c in calls], ["gemini-aistudio-api-key-3.1-flash-lite"])
+            self.assertFalse(model_api._is_aistudio_api_key_channel_cooling())
+
+    def test_aistudio_api_key_bulkhead_overflow_routes_to_non_api_key(self):
+        test_models = [
+            {"model_name": "gemini-aistudio-api-key-3.1-flash-lite", "无附件权重": 50, "有附件权重": 50},
+            {"model_name": "gemini-aistudio-api-key-3.5-flash-lite", "无附件权重": 30, "有附件权重": 30},
+            {"model_name": "gemini-web-3.5-flash-lite-thinking", "无附件权重": 20, "有附件权重": 20},
+        ]
+        FakeClient, _, calls = _make_fake_openai_factory(lambda kw: (kw["model"], '{"ok": true}'))
+
+        held = 0
+        try:
+            while model_api._AISTUDIO_API_KEY_SEMAPHORE.acquire(blocking=False):
+                held += 1
+            self.assertEqual(held, model_api._AISTUDIO_API_KEY_MAX_INFLIGHT)
+
+            with patch.object(model_api, "LOW_MODEL_LIST", test_models), \
+                 patch.object(model_api, "API_KEY", "sk-test-key"), \
+                 patch.object(model_api, "MODEL_USAGE_JSON_PATH", self._usage_path), \
+                 patch.object(model_api, "OpenAI", FakeClient), \
+                 patch.object(model_api.time, "sleep", return_value=None), \
+                 patch.object(
+                     model_api,
+                     "_select_models",
+                     return_value=[x["model_name"] for x in test_models],
+                 ):
+                res = model_api.generate_content("overflow check", preset_model_group="low")
+            self.assertEqual(res["status"], "✅ 成功")
+            self.assertEqual([c["model"] for c in calls], ["gemini-web-3.5-flash-lite-thinking"])
+            self.assertEqual(res["metrics"]["attempts"], 1)
+        finally:
+            for _ in range(held):
+                model_api._AISTUDIO_API_KEY_SEMAPHORE.release()
+
 
 if __name__ == "__main__":
     unittest.main()
