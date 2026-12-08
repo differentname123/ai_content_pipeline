@@ -532,6 +532,62 @@ class TestModelApi(unittest.TestCase):
         self.assertEqual(res_fb["content"], "{\"ok\": 3}")
         self.assertEqual([c["model"] for c in calls_unclosed], ["first-thought-only", "second-clean"])
 
+    def test_cross_key_429_skips_same_channel_aistudio_api_key_models(self):
+        test_models = [
+            {"model_name": "gemini-aistudio-api-key-3.1-flash-lite", "无附件权重": 50, "有附件权重": 50},
+            {"model_name": "gemini-aistudio-api-key-3.5-flash-lite", "无附件权重": 30, "有附件权重": 30},
+            {"model_name": "gemini-web-3.5-flash-lite-thinking", "无附件权重": 20, "有附件权重": 20},
+        ]
+
+        FakeGeneric429Client, FakeHttpError, calls_generic = _make_fake_openai_factory(
+            lambda kw: (
+                FakeHttpError("Resource has been exhausted (e.g. check quota).", status_code=429)
+                if kw["model"] == "gemini-aistudio-api-key-3.1-flash-lite"
+                else (kw["model"], '{"ok": true}')
+            )
+        )
+        with patch.object(model_api, "LOW_MODEL_LIST", test_models), \
+             patch.object(model_api, "API_KEY", "sk-test-key"), \
+             patch.object(model_api, "MODEL_USAGE_JSON_PATH", self._usage_path), \
+             patch.object(model_api, "OpenAI", FakeGeneric429Client), \
+             patch.object(model_api.time, "sleep", return_value=None), \
+             patch.object(
+                 model_api,
+                 "_select_models",
+                 return_value=[m["model_name"] for m in test_models],
+             ):
+            res_generic = model_api.generate_content("check cross-key 429", preset_model_group="low")
+        self.assertEqual(res_generic["status"], "✅ 成功")
+        self.assertEqual(
+            [c["model"] for c in calls_generic],
+            ["gemini-aistudio-api-key-3.1-flash-lite", "gemini-web-3.5-flash-lite-thinking"],
+        )
+
+        model_api.reset_ai_cooldowns()
+        FakeQuota429Client, FakeQuotaErr, calls_quota = _make_fake_openai_factory(
+            lambda kw: (
+                FakeQuotaErr("You exceeded your current quota, please check your plan.", status_code=429)
+                if kw["model"] == "gemini-aistudio-api-key-3.1-flash-lite"
+                else (kw["model"], '{"ok": true}')
+            )
+        )
+        with patch.object(model_api, "LOW_MODEL_LIST", test_models), \
+             patch.object(model_api, "API_KEY", "sk-test-key"), \
+             patch.object(model_api, "MODEL_USAGE_JSON_PATH", self._usage_path), \
+             patch.object(model_api, "OpenAI", FakeQuota429Client), \
+             patch.object(model_api.time, "sleep", return_value=None), \
+             patch.object(
+                 model_api,
+                 "_select_models",
+                 return_value=[m["model_name"] for m in test_models],
+             ):
+            res_quota = model_api.generate_content("check per-key quota 429", preset_model_group="low")
+        self.assertEqual(res_quota["status"], "✅ 成功")
+        self.assertEqual(
+            [c["model"] for c in calls_quota],
+            ["gemini-aistudio-api-key-3.1-flash-lite", "gemini-aistudio-api-key-3.5-flash-lite"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

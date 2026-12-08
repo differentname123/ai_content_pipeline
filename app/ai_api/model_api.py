@@ -203,6 +203,19 @@ def _is_rate_limit_or_exhausted_error(status_code, error_text):
     )
 
 
+def _is_aistudio_api_key_model(model_name):
+    """判定模型名是否属于 aistudio_api_key 渠道。"""
+    return isinstance(model_name, str) and "-aistudio-api-key-" in model_name
+
+
+def _is_cross_key_resource_exhausted(status_code, error_text):
+    """判定 Google 免费 API Key 池跨 Key 突发限流（非单 Key 真实配额耗尽）。"""
+    if status_code != 429:
+        return False
+    lower = str(error_text or "").lower()
+    return "resource has been exhausted" in lower and "exceeded your current quota" not in lower
+
+
 def _parse_reset_seconds(error_text):
     """从错误信息中提取服务端返回的 reset_seconds / retry-after 秒数。"""
     raw = str(error_text or "")
@@ -804,9 +817,13 @@ def generate_content(
 
         # : 沿用所有普通请求异常均重试/降级的规则；若本地 Antigravity 排队超过 5 秒且有后续非本地模型，则 0 延迟立即切换其他模型。
         antigravity_pool_busy = False
+        api_key_pool_throttled = False
         for model_index, current_model in enumerate(models):
             has_non_ag_after = any(m not in ANTIGRAVITY_MODEL_ALIASES for m in models[model_index + 1:])
+            has_non_api_key_after = any(not _is_aistudio_api_key_model(m) for m in models[model_index + 1:])
             if antigravity_pool_busy and current_model in ANTIGRAVITY_MODEL_ALIASES and has_non_ag_after:
+                continue
+            if api_key_pool_throttled and _is_aistudio_api_key_model(current_model) and has_non_api_key_after:
                 continue
             delay = 2.0
             for attempt in range(1, max_retries_per_model + 1):
@@ -911,6 +928,22 @@ def generate_content(
                         fast_switch_model = True
                         terminal = False
                         action = f"当前模型连接/响应超时，0延迟立即切换备用模型 {models[model_index + 1]}"
+                    elif (
+                        not failed_account
+                        and _is_aistudio_api_key_model(current_model)
+                        and _is_cross_key_resource_exhausted(status_code, err_summary)
+                        and has_non_api_key_after
+                    ):
+                        api_key_pool_throttled = True
+                        fast_switch_model = True
+                        next_non_api_key = next(
+                            m for m in models[model_index + 1:] if not _is_aistudio_api_key_model(m)
+                        )
+                        terminal = False
+                        action = (
+                            f"当前 aistudio_api_key 触发跨Key突发限流(HTTP 429)，"
+                            f"本请求0延迟跳过同渠道备用模型，立即切换 {next_non_api_key}"
+                        )
                     elif is_channel_exhausted and model_index < len(models) - 1:
                         fast_switch_model = True
                         terminal = False
