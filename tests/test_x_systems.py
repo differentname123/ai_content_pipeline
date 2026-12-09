@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """X & platform automation unit tests: X retry safety, Binance WAF, x_api isolation/fallback, x_auto_publisher, x_growth."""
+import inspect
 import tempfile
 import time
 import unittest
@@ -336,6 +337,110 @@ class TestXApiAndAutoPublisher(unittest.TestCase):
                 save_prompt_path=str(Path(tmp) / "p.txt"),
             )
             mock_fetch.assert_called_once_with(hours=6, prompt_version="custom-v99")
+
+    def test_fetch_recent_viral_candidates_trims_biased_and_redundant_fields(self):
+        mock_articles = [
+            {
+                "post_id_list": ["p_one"],
+                "article_info": {
+                    "usable": True,
+                    "topic_tag": "搞钱与盈亏",
+                    "viral_score": 8.8,
+                    "selected_images": ["[IMAGE_1]", "[IMAGE_2]"],
+                    "image_semantics": [
+                        {"id": "[IMAGE_1]", "semantic_role": "主实盘图", "exchange_ui": "okx", "keep": True},
+                        {"id": "[IMAGE_2]", "semantic_role": "持仓明细", "exchange_ui": "", "keep": True},
+                        {"id": "[IMAGE_3]", "semantic_role": "引流二维码", "exchange_ui": "", "keep": False},
+                    ],
+                    "viral_analysis": "核心实盘看点",
+                    "decision_reason": "内部审计依据",
+                    "image_role": "内部改写策略",
+                    "post_text": "强版本正文",
+                    "bait_comments": ["神评一", "神评二"],
+                },
+            },
+            {
+                "post_id_list": ["p_two"],
+                "article_info": {
+                    "usable": True,
+                    "topic_tag": "搞笑与整活",
+                    "viral_score": 7.4,
+                    "selected_images": ["[IMAGE_1]"],
+                    "image_semantics": [{"id": "[IMAGE_1]", "semantic_role": "同图二号帖", "exchange_ui": "binance", "keep": True}],
+                    "viral_analysis": "独立事件看点",
+                    "post_text": "二号正文",
+                    "bait_comments": ["神评三"],
+                },
+            },
+        ]
+        mock_manager = MagicMock()
+        mock_manager.find_articles.return_value = mock_articles
+
+        with patch("platforms.x_api.gen_db_object", return_value=MagicMock()), \
+             patch("platforms.x_api.GeneratedArticleManager", return_value=mock_manager):
+            res = fetch_recent_viral_candidates(hours=6)
+
+        self.assertEqual([item["remodeled_article"]["id"] for item in res], ["p_one", "p_two"])
+        first = res[0]["remodeled_article"]
+        for removed_key in ("viral_score", "decision_reason", "image_role", "usable"):
+            self.assertNotIn(removed_key, first)
+        self.assertEqual(first["topic_tag"], "搞钱与盈亏")
+        self.assertEqual(first["selected_images"], ["[IMAGE_1]", "[IMAGE_2]"])
+        self.assertEqual(
+            first["image_semantics"],
+            [
+                {"id": "[IMAGE_1]", "semantic_role": "主实盘图", "exchange_ui": "okx"},
+                {"id": "[IMAGE_2]", "semantic_role": "持仓明细"},
+            ],
+        )
+        self.assertEqual(first["post_text"], "强版本正文")
+        self.assertEqual(first["viral_analysis"], "核心实盘看点")
+        self.assertEqual(first["bait_comments"], ["神评一", "神评二"])
+
+    def test_build_x_selection_prompt_uses_xml_candidate_blocks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "xml_prompt.txt"
+            cand_payload = [
+                {
+                    "remodeled_article": {
+                        "id": "cand_xml_1",
+                        "topic_tag": "搞钱与盈亏",
+                        "viral_score": 8.9,
+                        "selected_images": ["[IMAGE_1]"],
+                        "image_semantics": [
+                            {"id": "[IMAGE_1]", "semantic_role": "核心实盘图", "exchange_ui": "okx", "keep": True},
+                            {"id": "[IMAGE_2]", "semantic_role": "引流二维码", "keep": False},
+                        ],
+                        "viral_analysis": "巨鲸多空极端反差",
+                        "decision_reason": "不应出现的内部审查原因",
+                        "post_text": "50倍扛单反手爆赚\n\n细节看图",
+                        "bait_comments": ["这也敢扛？", "真狠人"],
+                    }
+                }
+            ]
+            prompt_text = build_x_selection_prompt(
+                accounts=[{"alias": "myself", "screen_name": "peterzhu1003"}],
+                recent_count=5,
+                posts_data=[],
+                candidate_posts=cand_payload,
+                save_prompt_path=str(out_path),
+            )
+            self.assertEqual(
+                inspect.signature(build_x_selection_prompt).parameters["recent_count"].default,
+                50,
+            )
+            self.assertIn("<candidate_posts>", prompt_text)
+            self.assertIn("</candidate_posts>", prompt_text)
+            self.assertIn('<candidate idx="1" id="cand_xml_1" tag="搞钱与盈亏">', prompt_text)
+            self.assertIn("<text>50倍扛单反手爆赚\n\n细节看图</text>", prompt_text)
+            self.assertIn("<images>\n[IMAGE_1](okx): 核心实盘图\n</images>", prompt_text)
+            self.assertIn("<truth>巨鲸多空极端反差</truth>", prompt_text)
+            self.assertIn("<comments>这也敢扛？ | 真狠人</comments>", prompt_text)
+            self.assertIn("</candidate>", prompt_text)
+            self.assertNotIn("'remodeled_article'", prompt_text)
+            self.assertNotIn("引流二维码", prompt_text)
+            self.assertNotIn("不应出现的内部审查原因", prompt_text)
+            self.assertNotIn("8.9", prompt_text)
 
     def test_fetch_x_tweet_zero_auth_syndication_fallback(self):
         syn_payload = {

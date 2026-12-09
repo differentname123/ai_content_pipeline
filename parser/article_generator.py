@@ -31,7 +31,12 @@ from common.daemon import run_daemon_loop
 from common.llm_gateway import call_llm_json, render_prompt_template
 from common.mongo_db.mongo_base import gen_db_object
 from common.mongo_db.mongo_manager import GeneratedArticleManager, UniversalPostManager
-from parser.config import ANALYSIS_GENERATION_INTERVAL_SECONDS, PUBLISH_RULES
+from parser.config import (
+    ANALYSIS_GENERATION_INTERVAL_SECONDS,
+    PUBLISH_RULES,
+    VIRAL_MIN_COMMENT_COUNTS,
+    VIRAL_MIN_LIKE_COUNTS,
+)
 from parser.mlu_pipeline import _resolve_prompt_pair, run_concurrent_screening_batches
 from parser.platform_adapters import BEIJING_TZ, PLATFORMS, _log, get_hot_coin, logger, normalize_exchange_ui
 from parser.telemetry import emit_telemetry_event
@@ -128,6 +133,30 @@ def _extract_author_key(post: Dict[str, Any]) -> str:
 # ==============================================================================
 # 一、娱乐高流量第一阶段：纯文本批量粗筛
 # ==============================================================================
+def _meets_viral_engagement_gate(post: Dict[str, Any]) -> bool:
+    """高流量一/二阶段共用互动准入门槛（按平台校验浏览量 + 最低赞评 AND 护栏）。"""
+    # 【保留过滤原因说明】2026-12 实证显示 OKX 原始浏览中位数已通胀至 10,000~15,700，
+    # 单凭 view_count>10000 会放行大量 0 赞 0 评灌水帖；实证回测 OKX 要求 like>=2 且 comment>=1
+    # 与 OR 门槛对历史 >=5k/>=10k 爆款召回率完全一致，同时砍掉 81% OKX 原始水帖；Binance 未通胀保持 0。
+    source = post.get("source")
+    engagement = post.get("engagement") or {}
+    view_count = engagement.get("view_count", 0)
+    min_view_count = VIRAL_MIN_VIEW_COUNTS.get(source, 1000)
+    if not isinstance(view_count, (int, float)) or isinstance(view_count, bool) or view_count <= min_view_count:
+        return False
+    min_likes = VIRAL_MIN_LIKE_COUNTS.get(source, 0)
+    if min_likes > 0:
+        like_count = engagement.get("like_count", 0)
+        if not isinstance(like_count, (int, float)) or isinstance(like_count, bool) or like_count < min_likes:
+            return False
+    min_comments = VIRAL_MIN_COMMENT_COUNTS.get(source, 0)
+    if min_comments > 0:
+        comment_count = engagement.get("comment_count", 0)
+        if not isinstance(comment_count, (int, float)) or isinstance(comment_count, bool) or comment_count < min_comments:
+            return False
+    return True
+
+
 def is_need_viral_screening(post: Dict[str, Any]) -> bool:
     """判定原帖是否符合 24h 内高流量图文帖一阶段粗筛条件。"""
     screen = post.get("viral_screen")
@@ -137,10 +166,7 @@ def is_need_viral_screening(post: Dict[str, Any]) -> bool:
         and isinstance(screen.get("keep"), bool)
     ):
         return False
-    engagement = post.get("engagement") or {}
-    view_count = engagement.get("view_count", 0)
-    min_view_count = VIRAL_MIN_VIEW_COUNTS.get(post.get("source"), 1000)
-    if not isinstance(view_count, (int, float)) or isinstance(view_count, bool) or view_count <= min_view_count:
+    if not _meets_viral_engagement_gate(post):
         return False
     try:
         publish_time = _publish_time_seconds(post.get("publish_time", 0))
@@ -945,13 +971,12 @@ def extract_valid_viral_posts(article_manager: Any) -> List[Dict[str, Any]]:
         screen = post.get("viral_screen")
         if not isinstance(screen, dict) or screen.get("prompt_version") != prompt_version or screen.get("keep") is not True:
             continue
+        if not _meets_viral_engagement_gate(post):
+            continue
         engagement = post.get("engagement") or {}
         view_count = engagement.get("view_count", 0)
         like_count = engagement.get("like_count", 0) or 0
         comment_count = engagement.get("comment_count", 0) or 0
-        min_view_count = VIRAL_MIN_VIEW_COUNTS.get(post.get("source"), 1000)
-        if not isinstance(view_count, (int, float)) or isinstance(view_count, bool) or view_count <= min_view_count:
-            continue
         try:
             publish_time = _publish_time_seconds(post.get("publish_time", 0))
         except ValueError:

@@ -1635,6 +1635,79 @@ def _format_candidate_posts_literal(obj, level=0):
     return repr(obj)
 
 
+def _format_candidate_posts_for_prompt(candidate_posts):
+    """将标准 [{'remodeled_article': {...}}] 候选列表格式化为紧凑无损的轻量 XML 块。"""
+    if not candidate_posts:
+        return "[]"
+    if not (
+        isinstance(candidate_posts, list)
+        and all(isinstance(item, dict) and isinstance(item.get("remodeled_article"), dict) for item in candidate_posts)
+    ):
+        return _format_candidate_posts_literal(candidate_posts)
+
+    blocks = []
+    for idx, item in enumerate(candidate_posts, 1):
+        art = item["remodeled_article"]
+        safe_id = str(art.get("id", "")).strip().replace('"', "'")
+        safe_tag = str(art.get("topic_tag") or "").strip().replace('"', "'")
+        attrs = f'idx="{idx}" id="{safe_id}"'
+        if safe_tag:
+            attrs += f' tag="{safe_tag}"'
+
+        lines = [f"<candidate {attrs}>"]
+        post_text = str(art.get("post_text") or "").strip()
+        if post_text:
+            lines.append(f"<text>{post_text}</text>")
+
+        selected_images = [
+            str(x).strip()
+            for x in (art.get("selected_images") or [])
+            if str(x).strip()
+        ]
+        raw_semantics = art.get("image_semantics") or []
+        kept_sems = [
+            im
+            for im in raw_semantics
+            if isinstance(im, dict)
+            and im.get("keep") is not False
+            and str(im.get("id") or "").strip()
+        ]
+        if selected_images and kept_sems:
+            order_map = {img_id: pos for pos, img_id in enumerate(selected_images)}
+            kept_in_selected = [im for im in kept_sems if str(im.get("id")).strip() in order_map]
+            if kept_in_selected:
+                kept_sems = sorted(kept_in_selected, key=lambda im: order_map[str(im.get("id")).strip()])
+
+        if kept_sems:
+            img_lines = []
+            for im in kept_sems:
+                img_id = str(im.get("id")).strip()
+                ex_ui = str(im.get("exchange_ui") or "").strip()
+                role = str(im.get("semantic_role") or "").strip()
+                prefix = f"{img_id}({ex_ui})" if ex_ui else img_id
+                img_lines.append(f"{prefix}: {role}" if role else prefix)
+            lines.append("<images>\n" + "\n".join(img_lines) + "\n</images>")
+        elif selected_images:
+            lines.append(f"<images>{', '.join(selected_images)}</images>")
+
+        viral_analysis = str(art.get("viral_analysis") or "").strip()
+        if viral_analysis:
+            lines.append(f"<truth>{viral_analysis}</truth>")
+
+        bait_comments = [
+            str(c).strip()
+            for c in (art.get("bait_comments") or [])
+            if str(c).strip()
+        ]
+        if bait_comments:
+            lines.append(f"<comments>{' | '.join(bait_comments)}</comments>")
+
+        lines.append("</candidate>")
+        blocks.append("\n".join(lines))
+
+    return "\n".join(blocks)
+
+
 def fetch_recent_viral_candidates(
     hours=6,
     limit=0,
@@ -1688,19 +1761,43 @@ def fetch_recent_viral_candidates(
             ).strip()
         )
 
+        selected_images = [
+            str(x).strip()
+            for x in (info.get("selected_images") or [])
+            if str(x).strip()
+        ]
+        selected_set = set(selected_images)
+        cleaned_semantics = []
+        for im in (info.get("image_semantics") or []):
+            if not isinstance(im, dict) or im.get("keep") is False:
+                continue
+            img_id = str(im.get("id") or "").strip()
+            if not img_id:
+                continue
+            if selected_set and img_id not in selected_set:
+                continue
+            sem_entry = {
+                "id": img_id,
+                "semantic_role": str(im.get("semantic_role") or "").strip(),
+            }
+            ex_ui = str(im.get("exchange_ui") or "").strip()
+            if ex_ui:
+                sem_entry["exchange_ui"] = ex_ui
+            cleaned_semantics.append(sem_entry)
+
+        # 【保留裁剪原因说明】全量 614 篇实证审计表明，上游 viral_score 与 decision_reason 会向 X 死区题材
+        # 引入偏置与吹捧误导，image_role 与 keep=False 废图属上游内部过程字段；仅保留客观事实与有效图字段。
         remodeled_article_data = {
-            "usable": usable,
             "id": target_post_id,
             "topic_tag": info.get("topic_tag", ""),
-            "viral_score": info.get("viral_score", 0.0),
-            "image_semantics": info.get("image_semantics", []),
-            "selected_images": info.get("selected_images", []),
+            "selected_images": selected_images,
+            "image_semantics": cleaned_semantics,
             "viral_analysis": info.get("viral_analysis", ""),
-            "decision_reason": info.get("decision_reason", ""),
-            "image_role": info.get("image_role", ""),
             "post_text": info.get("post_text", ""),
             "bait_comments": info.get("bait_comments", []),
         }
+        if not only_usable:
+            remodeled_article_data["usable"] = usable
         remodeled_article_data = {
             k: v
             for k, v in remodeled_article_data.items()
@@ -1780,13 +1877,9 @@ def build_x_selection_prompt(
         )
 
     if isinstance(candidate_posts, str):
-        candidate_block = "以下是我待筛选的候选帖子列表：\n" + candidate_posts.strip() + "\n"
+        candidate_block = candidate_posts.strip()
     else:
-        candidate_block = (
-            "以下是我待筛选的候选帖子列表：\n"
-            + _format_candidate_posts_literal(candidate_posts)
-            + "\n"
-        )
+        candidate_block = _format_candidate_posts_for_prompt(candidate_posts)
 
     if prompt_template_path and os.path.exists(prompt_template_path):
         with open(prompt_template_path, "r", encoding="utf-8") as f:
@@ -1835,7 +1928,7 @@ if __name__ == "__main__":
     # 阶段三：按时间从新到旧截取全局最新 50 条客观数据并组装提示词
     full_prompt_text = build_x_selection_prompt(
         accounts=prompt_accounts,
-        recent_count=0,
+        recent_count=50,
         candidate_posts=None,
         candidate_hours=6,
         posts_by_account=posts_by_acc,

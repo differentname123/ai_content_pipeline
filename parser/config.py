@@ -21,7 +21,7 @@ from common.common_utils import (
 # ==============================================================================
 # 1. 提示词版本与模板配置
 # ==============================================================================
-prompt_version = "1208-1"
+prompt_version = "1209-1"
 SELECTION_PROMPT_VERSION = "20261130-v10_empirical_1125_align"
 
 PRE_SCREEN_PROMPT_NAME = "内容生成方案_分析类MLU初筛.txt"
@@ -94,6 +94,20 @@ VIRAL_MIN_VIEW_COUNT_OKX = 10000
 VIRAL_MIN_VIEW_COUNTS: Dict[str, int] = {
     PLATFORM_BINANCE: VIRAL_MIN_VIEW_COUNT_BINANCE,
     PLATFORM_OKX: VIRAL_MIN_VIEW_COUNT_OKX,
+}
+# 2026-12 实证：OKX 浏览量通胀 ~2.57x（全站中位突破 10,000），单靠 view_count 放行大量 0 赞 0 评水帖；
+# 回测证实 OKX 叠加 like>=2 且 comment>=1 相比 OR 零额外万级误杀，可砍 81% 原始水帖；Binance 未通胀保持 0。
+VIRAL_MIN_LIKE_COUNT_BINANCE = 0
+VIRAL_MIN_LIKE_COUNT_OKX = 2
+VIRAL_MIN_LIKE_COUNTS: Dict[str, int] = {
+    PLATFORM_BINANCE: VIRAL_MIN_LIKE_COUNT_BINANCE,
+    PLATFORM_OKX: VIRAL_MIN_LIKE_COUNT_OKX,
+}
+VIRAL_MIN_COMMENT_COUNT_BINANCE = 0
+VIRAL_MIN_COMMENT_COUNT_OKX = 1
+VIRAL_MIN_COMMENT_COUNTS: Dict[str, int] = {
+    PLATFORM_BINANCE: VIRAL_MIN_COMMENT_COUNT_BINANCE,
+    PLATFORM_OKX: VIRAL_MIN_COMMENT_COUNT_OKX,
 }
 
 ARTICLE_TYPE_ANALYSIS = "analysis"

@@ -13,6 +13,7 @@ from PIL import Image
 
 from parser.article_generator import (
     _convert_viral_article_info,
+    _meets_viral_engagement_gate,
     build_article_task,
     build_viral_article_task,
     check_article_info,
@@ -24,6 +25,7 @@ from parser.article_generator import (
     generate_analysis_articles,
     generate_viral_articles,
     get_remodeled_viral_post_ids,
+    is_need_viral_screening,
     transform_mlus,
 )
 from parser.mlu_pipeline import check_format_info, is_need_formatting, is_need_pre_screening
@@ -2135,6 +2137,58 @@ class TestTelemetryAndMetricsTimeline(unittest.TestCase):
         self.assertIn("pid=9001", report)
         self.assertIn("20m:150 -> 58m:320", report)
         self.assertIn("分组汇总", report)
+
+    def test_viral_engagement_gate_okx_and_binance_parity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            img1 = _create_tiny_png(Path(tmp), "gate_ok.png")
+            now = time.time()
+
+            def _make_post(pid, src, views, likes, cmts, *, screened=False):
+                doc = {
+                    "source": src,
+                    "post_id": pid,
+                    "publish_time": now - 120,
+                    "author": {"author_id": f"auth_{pid}"},
+                    "engagement": {"view_count": views, "like_count": likes, "comment_count": cmts},
+                    "content": {"text_content": f"测试互动门槛 {pid}[插图: https://x/{pid}.png]"},
+                    "media": {"images": [f"https://x/{pid}.png"], "local_mapping": {f"https://x/{pid}.png": img1}},
+                }
+                if screened:
+                    doc["viral_screen"] = {"prompt_version": prompt_version, "keep": True, "event_key": f"ek_{pid}"}
+                return doc
+
+            okx_cases = [
+                ("okx_zero", 20000, 0, 0, False),
+                ("okx_no_cmt", 20000, 5, 0, False),
+                ("okx_one_like", 20000, 1, 5, False),
+                ("okx_bool_like", 20000, True, 2, False),
+                ("okx_none_cmt", 20000, 3, None, False),
+                ("okx_pass", 20000, 2, 1, True),
+            ]
+            for pid, views, likes, cmts, expected in okx_cases:
+                p_raw = _make_post(pid, "okx", views, likes, cmts, screened=False)
+                self.assertEqual(_meets_viral_engagement_gate(p_raw), expected, pid)
+                self.assertEqual(is_need_viral_screening(p_raw), expected, pid)
+
+            bn_post = _make_post("bn_low_eng", "binance", 1500, 1, 0, screened=False)
+            self.assertTrue(_meets_viral_engagement_gate(bn_post))
+            self.assertTrue(is_need_viral_screening(bn_post))
+
+            stage2_posts = [
+                _make_post(pid, "okx", views, likes, cmts, screened=True)
+                for pid, views, likes, cmts, _ in okx_cases
+            ] + [_make_post("bn_low_eng", "binance", 1500, 1, 0, screened=True)]
+
+            mock_art_mgr = MagicMock()
+            mock_art_mgr.find_articles.return_value = []
+            with patch("parser.article_generator.UniversalPostManager") as mock_upm, \
+                 patch("parser.article_generator.gen_db_object"), \
+                 patch("parser.article_generator._get_all_self_published_post_ids", return_value=set()):
+                mock_upm.return_value.find_posts_by_source.side_effect = (
+                    lambda src, **kw: [p for p in stage2_posts if p["source"] == src]
+                )
+                selected = extract_valid_viral_posts(mock_art_mgr)
+            self.assertEqual({p["post_id"] for p in selected}, {"okx_pass", "bn_low_eng"})
 
 
 if __name__ == "__main__":
