@@ -6,7 +6,6 @@ X (Twitter) 个人主页帖子内容与数据表现（浏览量/点赞/评论/�
 import concurrent.futures
 import csv
 import glob
-import json
 import logging
 import os
 import random
@@ -81,13 +80,6 @@ DEFAULT_PROMPT_ACCOUNTS = ["dahao", "myself"]
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MEDIA_SAVE_DIR = get_media_save_dir()
 
-X_WEB_BEARER_TOKEN = (
-    "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs"
-    "%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA"
-)
-X_GQL_USER_BY_SCREEN_NAME = "xmU6X_CKVnQ5lSrCbAmJsg"
-X_GQL_USER_TWEETS = "E3opETHurmVJflFsUBVuUQ"
-
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -152,17 +144,6 @@ def _is_forbidden_myself_dir(path_str):
         return False
     except AccountIsolationError:
         return True
-
-
-def _parse_cookie_dict(cookies_str):
-    cookie_dict = {}
-    if not cookies_str:
-        return cookie_dict
-    for part in str(cookies_str).split(";"):
-        if "=" in part:
-            k, v = part.strip().split("=", 1)
-            cookie_dict[k.strip()] = v.strip()
-    return cookie_dict
 
 
 def get_configured_x_account_registry():
@@ -666,45 +647,79 @@ def fetch_x_single_post_raw(screen_name, post_id, session=None, proxies=PROXIES)
 
 
 # ============================================================
-# 2. 候选帖子 ID 自动发现机制（SSR + 浏览器历史 + 本地缓存库）
+# 2. 候选帖子 ID 自动发现机制（时间线委托 + 浏览器历史兜底 + 本地缓存库）
 # ============================================================
 def _get_known_ids_cache_path(screen_name):
     clean_name = str(screen_name).lstrip("@").strip().lower()
     return get_runtime_file_path(f"x_known_ids_{clean_name}.json")
 
 
-def _discover_tweet_ids_from_ssr(screen_name, proxies=PROXIES):
-    """从 X 网页端主页与 Jina 镜像页提取最新公开渲染的帖子 ID"""
-    clean_name = str(screen_name).lstrip("@").strip()
-    found_ids = set()
-    headers = {"User-Agent": DEFAULT_UA}
+def _discover_tweet_ids_via_timeline(
+    screen_name,
+    user_rest_id="",
+    count=20,
+    include_replies=False,
+    cookies="",
+    user_data_dir=None,
+    expect_non_empty=False,
+):
+    """委托 XHarvester 拉取账号最新时间线以发现新帖 ID（统一复用其 GraphQL 协议、只读小号缓存与风控冷却）。"""
+    clean_name = _clean_screen_name(screen_name)
+    if not clean_name:
+        return set()
 
     try:
-        resp = requests.get(f"https://x.com/{clean_name}", headers=headers, proxies=proxies, timeout=REQUEST_TIMEOUT)
-        if resp.status_code == 200:
-            for m in re.finditer(r"status/(\d{18,20})", resp.text):
-                found_ids.add(m.group(1))
-    except Exception as e:
-        logger.debug(f"[X平台/SSR探测] x.com 主页请求异常 | 原因: [{e}]")
+        from platforms.harvesters.x_harvester import XHarvester
 
-    try:
-        resp_jina = requests.get(
-            f"https://r.jina.ai/https://x.com/{clean_name}",
-            headers={"User-Agent": DEFAULT_UA, "X-With-Links-Summary": "true", "X-Return-Format": "html"},
-            proxies=proxies,
-            timeout=20,
+        harvester = XHarvester(
+            burner_cookies=cookies or "",
+            burner_user_data_dir=user_data_dir,
         )
-        if resp_jina.status_code == 200:
-            for m in re.finditer(r"(?:status/|in_reply_to=)(\d{18,20})", resp_jina.text):
-                found_ids.add(m.group(1))
-    except Exception as e:
-        logger.debug(f"[X平台/SSR探测] Jina 快照请求异常 | 原因: [{e}]")
+        fetch_n = max(20, _safe_int(count, 20))
+        known_uid = str(user_rest_id or "").strip()
+        posts = harvester.fetch_user_posts(
+            clean_name,
+            count=fetch_n,
+            exclude_retweets=True,
+            exclude_replies=not include_replies,
+            force_burner=True,
+            known_uid=known_uid,
+        )
+        # 仅在非风控冷却状态下的偶发网络瞬断（如代理连接重置）时最多补试 1 次
+        if not posts and expect_non_empty and harvester.is_burner_usable:
+            time.sleep(0.8)
+            posts = harvester.fetch_user_posts(
+                clean_name,
+                count=fetch_n,
+                exclude_retweets=True,
+                exclude_replies=not include_replies,
+                force_burner=True,
+                known_uid=known_uid,
+            )
 
-    return found_ids
+        found_ids = set()
+        for p in posts or []:
+            if isinstance(p, dict):
+                tid = _extract_tweet_id(p.get("post_id"))
+                if tid:
+                    found_ids.add(tid)
+
+        if not found_ids and expect_non_empty:
+            logger.warning(
+                f"[X平台/时间线探测] 未发现最新帖子 ID | 账号: [@{clean_name}] "
+                f"| 通道状态: [{harvester.burner_account_summary}] "
+                f"| 排查方向: [确认只读小号 x_xiaohao 登录态有效且代理连通正常]"
+            )
+        return found_ids
+    except Exception as e:
+        logger.warning(
+            f"[X平台/时间线探测] 委托 XHarvester 拉取最新时间线异常 | 账号: [@{clean_name}] | 原因: [{e}]"
+        )
+        return set()
 
 
 def _discover_tweet_ids_from_local_browsers(screen_name):
-    """只读扫描本机 Chrome / Edge 及 W:\\temp 下持久化浏览器目录的 History 数据库"""
+    """只读扫描本机 Chrome / Edge 及持久化浏览器目录的 History 数据库（零网络兜底）"""
     clean_name = str(screen_name).lstrip("@").strip()
     found_ids = set()
 
@@ -716,14 +731,22 @@ def _discover_tweet_ids_from_local_browsers(screen_name):
             os.path.join(local_app_data, r"Microsoft\Edge\User Data"),
         ])
     session_root = str(get_config("browser_session_root", default="") or "").strip()
-    if session_root and os.path.exists(session_root):
-        roots.extend(glob.glob(os.path.join(session_root, "*")))
-    elif os.path.exists(r"W:\temp"):
+    if session_root:
+        if not os.path.isabs(session_root):
+            session_root = str(_PROJECT_ROOT / session_root)
+        if os.path.exists(session_root):
+            roots.extend(glob.glob(os.path.join(session_root, "*")))
+    if os.path.exists(r"W:\temp"):
         roots.extend(glob.glob(r"W:\temp\*"))
 
     pattern = re.compile(rf"{re.escape(clean_name)}/status/(\d{{15,22}})", re.IGNORECASE)
+    seen_roots = set()
 
     for root in roots:
+        norm_root = os.path.normcase(os.path.abspath(root))
+        if norm_root in seen_roots:
+            continue
+        seen_roots.add(norm_root)
         # 【保留过滤原因说明】严禁采集逻辑读取或触碰主号浏览器目录 `x_myself`（遵守主号物理隔离红线）。
         if _is_forbidden_myself_dir(root) or not os.path.isdir(root):
             continue
@@ -758,7 +781,7 @@ def _discover_tweet_ids_from_local_browsers(screen_name):
 
 
 # ============================================================
-# 3. 登录态 GraphQL UserTweets 游标翻页拉取（可选增强通道）
+# 3. 浏览器会话目录 Cookie 安全提取与缓存（供各平台采集器复用）
 # ============================================================
 def _get_chromium_cookie_db_mtime(user_data_dir: str) -> float:
     """获取 Chromium 会话目录下 Cookies 数据库文件的最新修改时间（若未初始化则返回 0.0）。"""
@@ -885,118 +908,6 @@ def extract_x_cookies_from_user_data_dir(user_data_dir, force_refresh: bool = Fa
         required_any_names=("auth_token",),
         force_refresh=force_refresh,
     )
-
-
-def fetch_x_tweets_via_graphql(user_rest_id, cookies, count=100, include_replies=False, proxies=PROXIES):
-    """通过 X 官方 GraphQL UserTweets 接口游标翻页拉取帖子"""
-    cookie_dict = _parse_cookie_dict(cookies)
-    auth_token = cookie_dict.get("auth_token")
-    ct0 = cookie_dict.get("ct0")
-    if not auth_token or not ct0:
-        logger.warning("[X平台/GraphQL] 传入 Cookie 缺少 auth_token 或 ct0，跳过 GraphQL 通道 | 排查方向: [检查 X 账号登录状态]")
-        return []
-
-    headers = {
-        "authorization": f"Bearer {X_WEB_BEARER_TOKEN}",
-        "cookie": cookies,
-        "x-csrf-token": ct0,
-        "x-twitter-active-user": "yes",
-        "x-twitter-auth-type": "OAuth2Session",
-        "x-twitter-client-language": "zh-cn",
-        "user-agent": DEFAULT_UA,
-        "accept": "*/*",
-        "referer": "https://x.com/",
-    }
-
-    features = {
-        "rweb_tipjar_consumption_enabled": True,
-        "responsive_web_graphql_exclude_directive_enabled": True,
-        "verified_phone_label_enabled": False,
-        "creator_subscriptions_tweet_preview_api_enabled": True,
-        "responsive_web_graphql_timeline_navigation_enabled": True,
-        "responsive_web_graphql_skip_user_profile_image_extensions_enabled": False,
-        "communities_web_enable_tweet_community_results_fetch": True,
-        "c9s_tweet_anatomy_moderator_badge_enabled": True,
-        "articles_preview_enabled": True,
-        "responsive_web_edit_tweet_api_enabled": True,
-        "graphql_is_translatable_rweb_tweet_is_translatable_enabled": True,
-        "view_counts_everywhere_api_enabled": True,
-        "longform_notetweets_consumption_enabled": True,
-        "responsive_web_twitter_article_tweet_consumption_enabled": True,
-        "tweet_awards_web_tipping_enabled": False,
-        "creator_subscriptions_quote_tweet_preview_enabled": False,
-        "freedom_of_speech_not_reach_fetch_enabled": True,
-        "standardized_nudges_misinfo": True,
-        "tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled": True,
-        "rweb_video_timestamps_enabled": True,
-        "longform_notetweets_rich_text_read_enabled": True,
-        "longform_notetweets_inline_media_enabled": True,
-        "responsive_web_enhance_cards_enabled": False,
-    }
-
-    url = f"https://x.com/i/api/graphql/{X_GQL_USER_TWEETS}/UserTweets"
-    discovered_ids = []
-    cursor = None
-    page = 1
-
-    with requests.Session() as session:
-        while len(discovered_ids) < count and page <= 25:
-            variables = {
-                "userId": str(user_rest_id),
-                "count": 20,
-                "includePromotedContent": False,
-                "withQuickPromoteEligibilityTweetFields": True,
-                "withVoice": True,
-                "withV2Timeline": True,
-            }
-            if cursor:
-                variables["cursor"] = cursor
-
-            try:
-                resp = session.get(
-                    url,
-                    headers=headers,
-                    params={
-                        "variables": json.dumps(variables, separators=(",", ":")),
-                        "features": json.dumps(features, separators=(",", ":")),
-                    },
-                    proxies=proxies,
-                    timeout=REQUEST_TIMEOUT,
-                )
-                if resp.status_code != 200:
-                    logger.warning(
-                        f"[X平台/GraphQL] 分页请求返回非 200 状态 | 页码: [{page}] "
-                        f"| HTTP: [{resp.status_code}] | 响应: [{resp.text[:200]}]"
-                    )
-                    break
-
-                body_text = resp.text
-                page_ids = re.findall(r'"rest_id"\s*:\s*"(\d{18,20})"', body_text)
-                new_cnt = 0
-                for pid in page_ids:
-                    if pid != str(user_rest_id) and pid not in discovered_ids:
-                        discovered_ids.append(pid)
-                        new_cnt += 1
-
-                next_cursors = re.findall(r'"value"\s*:\s*"([^"]+)"\s*,\s*"cursorType"\s*:\s*"Bottom"', body_text)
-                if not next_cursors:
-                    next_cursors = re.findall(r'"cursorType"\s*:\s*"Bottom"\s*,\s*"value"\s*:\s*"([^"]+)"', body_text)
-
-                logger.debug(
-                    f"[X平台/GraphQL] 单页提取完成 | 页码: [{page}] | 新增ID: [{new_cnt}] | 累计ID: [{len(discovered_ids)}]"
-                )
-                if not next_cursors or new_cnt == 0:
-                    break
-                cursor = next_cursors[0]
-                page += 1
-                time.sleep(random.uniform(0.8, 1.8))
-            except Exception as e:
-                logger.warning(
-                    f"[X平台/GraphQL] 分页请求异常 | 页码: [{page}] | 原因: [{e}] | 排查方向: [检查网络代理与 Cookie 有效性]"
-                )
-                break
-
-    return discovered_ids[:count]
 
 
 def _tag_posts_account_metadata(posts, account_alias="", screen_name=""):
@@ -1231,7 +1142,7 @@ def fetch_x_user_posts(
     sort_by="views",
     account_alias=None,
 ):
-    """无登录优先一键拉取指定 X 账号的帖子内容与实时数据表现（单账号原子能力）"""
+    """拉取并维护指定 X 账号的帖子内容与实时数据表现（单账号原子能力）"""
     started = time.monotonic()
     specs = resolve_x_accounts(screen_name)
     clean_name = specs[0]["screen_name"] if specs else _clean_screen_name(screen_name)
@@ -1241,7 +1152,7 @@ def fetch_x_user_posts(
         logger.warning(
             f"[X平台/安全隔离] 检测到传入主号目录 <{user_data_dir}>，已物理拦截并自动切换纯无登录模式"
         )
-        user_data_dir = None
+        user_data_dir = ""
 
     profile = fetch_x_user_profile(clean_name)
     user_rest_id = profile.get("id")
@@ -1266,21 +1177,18 @@ def fetch_x_user_posts(
             if tid:
                 candidate_ids.add(tid)
 
-    if not cookies and user_data_dir:
-        cookies = extract_x_cookies_from_user_data_dir(user_data_dir)
-
-    if cookies and user_rest_id:
-        gql_ids = fetch_x_tweets_via_graphql(
-            user_rest_id=user_rest_id,
-            cookies=cookies,
-            count=count,
-            include_replies=include_replies,
-        )
-        candidate_ids.update(gql_ids)
-
-    ssr_ids = _discover_tweet_ids_from_ssr(clean_name)
+    expect_non_empty = (_safe_int(profile.get("tweets"), 0) > 0) or (not profile)
+    timeline_ids = _discover_tweet_ids_via_timeline(
+        screen_name=clean_name,
+        user_rest_id=user_rest_id,
+        count=min(max(_safe_int(count, 20), 20), 40),
+        include_replies=include_replies,
+        cookies=cookies,
+        user_data_dir=user_data_dir,
+        expect_non_empty=expect_non_empty,
+    )
     hist_ids = _discover_tweet_ids_from_local_browsers(clean_name)
-    candidate_ids.update(ssr_ids)
+    candidate_ids.update(timeline_ids)
     candidate_ids.update(hist_ids)
 
     if user_rest_id:
@@ -1293,7 +1201,7 @@ def fetch_x_user_posts(
 
     logger.info(
         f"[X平台/候选探测] 候选帖子 ID 汇总完成 | 账号: [{resolved_alias}(@{clean_name})] | 本地缓存: [{len(cached_ids)}] "
-        f"| 主页SSR: [{len(ssr_ids)}] | 浏览器历史: [{len(hist_ids)}] | 去重待拉取: [{len(valid_candidate_ids)}]"
+        f"| 时间线探测: [{len(timeline_ids)}] | 浏览器历史: [{len(hist_ids)}] | 去重待拉取: [{len(valid_candidate_ids)}]"
     )
 
     raw_tweets = []
