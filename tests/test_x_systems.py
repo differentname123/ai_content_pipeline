@@ -17,10 +17,12 @@ from platforms.binance_playwright import (
 from platforms.playwright_base import ChallengeRequiredError
 from platforms.x_api import (
     CURRENT_PROMPT_VERSION,
+    _discover_tweet_ids_via_timeline,
     build_x_selection_prompt,
     extract_domain_cookies_from_user_data_dir,
     fetch_recent_viral_candidates,
     fetch_x_tweet_zero_auth,
+    fetch_x_user_posts,
 )
 from platforms.x_auto_publisher import (
     build_account_historical_posts_block,
@@ -459,6 +461,86 @@ class TestXApiAndAutoPublisher(unittest.TestCase):
         self.assertEqual(parsed["post_id"], "1888888888888888888")
         self.assertEqual(parsed["engagement"]["like_count"], 12)
         self.assertEqual(parsed["engagement"]["comment_count"], 3)
+
+    def test_discover_tweet_ids_via_timeline_delegates_and_retries_only_when_burner_usable(self):
+        fake_harvester = MagicMock()
+        fake_harvester.is_burner_usable = True
+        fake_harvester.burner_account_summary = "mock-online"
+        fake_harvester.fetch_user_posts.side_effect = [
+            [],
+            [{"post_id": "2135302081565343936"}, {"post_id": "2135283631094706657"}],
+        ]
+        with patch("platforms.harvesters.x_harvester.XHarvester", return_value=fake_harvester) as mock_cls, \
+             patch("platforms.x_api.time.sleep"):
+            ids = _discover_tweet_ids_via_timeline(
+                "2434954452qqc",
+                user_rest_id="2111393904209936384",
+                count=20,
+                include_replies=False,
+                expect_non_empty=True,
+            )
+        self.assertEqual(ids, {"2135302081565343936", "2135283631094706657"})
+        mock_cls.assert_called_once_with(burner_cookies="", burner_user_data_dir=None)
+        self.assertEqual(fake_harvester.fetch_user_posts.call_count, 2)
+        first_call = fake_harvester.fetch_user_posts.call_args_list[0]
+        self.assertEqual(first_call.args[0], "2434954452qqc")
+        self.assertTrue(first_call.kwargs["force_burner"])
+        self.assertTrue(first_call.kwargs["exclude_replies"])
+        self.assertEqual(first_call.kwargs["known_uid"], "2111393904209936384")
+
+        # When burner is cooling down / unusable, must NOT retry
+        cooling_harvester = MagicMock()
+        cooling_harvester.is_burner_usable = False
+        cooling_harvester.burner_account_summary = "mock-cooldown"
+        cooling_harvester.fetch_user_posts.return_value = []
+        with patch("platforms.harvesters.x_harvester.XHarvester", return_value=cooling_harvester):
+            ids_cooling = _discover_tweet_ids_via_timeline("2434954452qqc", expect_non_empty=True)
+        self.assertEqual(ids_cooling, set())
+        self.assertEqual(cooling_harvester.fetch_user_posts.call_count, 1)
+
+    def test_fetch_x_user_posts_merges_timeline_ids_and_isolates_x_myself(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_file = Path(tmp) / "known_ids.json"
+            json_file = Path(tmp) / "posts.json"
+            csv_file = Path(tmp) / "posts.csv"
+
+            fake_tw = {
+                "id": "2135302081565343936",
+                "created_timestamp": 1798017062,
+                "text": "最新测试帖 $BTC",
+                "author": {"id": "2111393904209936384", "screen_name": "2434954452qqc", "name": "pro", "followers": 882},
+                "views": 123,
+                "likes": 4,
+                "replies": 1,
+                "retweets": 0,
+                "quotes": 0,
+                "bookmarks": 2,
+                "media": {},
+            }
+            captured_dirs = []
+
+            def _fake_timeline(**kwargs):
+                captured_dirs.append(kwargs.get("user_data_dir"))
+                return {"2135302081565343936"}
+
+            with patch("platforms.x_api.fetch_x_user_profile", return_value={"id": "2111393904209936384", "followers": 882, "tweets": 460}), \
+                 patch("platforms.x_api._get_known_ids_cache_path", return_value=str(cache_file)), \
+                 patch("platforms.x_api._discover_tweet_ids_via_timeline", side_effect=_fake_timeline), \
+                 patch("platforms.x_api._discover_tweet_ids_from_local_browsers", return_value=set()), \
+                 patch("platforms.x_api.fetch_x_single_post_raw", return_value=fake_tw):
+                posts = fetch_x_user_posts(
+                    screen_name="2434954452qqc",
+                    count=10,
+                    user_data_dir=r"W:\temp\x_myself",
+                    save_json_path=str(json_file),
+                    save_csv_path=str(csv_file),
+                    sort_by="time",
+                )
+
+            self.assertEqual(captured_dirs, [""])  # x_myself intercepted -> explicit zero-auth ""
+            self.assertEqual([p["post_id"] for p in posts], ["2135302081565343936"])
+            self.assertTrue(cache_file.exists())
+            self.assertIn("2135302081565343936", cache_file.read_text(encoding="utf-8"))
 
     def test_x_auto_publisher_double_gate_and_cooldown_sleep(self):
         ok, _, raw_len, units = validate_double_gates(

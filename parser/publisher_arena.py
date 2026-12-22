@@ -30,8 +30,16 @@ from common.daemon import run_daemon_loop
 from common.llm_gateway import call_llm_json, render_prompt_template
 from common.mongo_db.mongo_base import gen_db_object
 from common.mongo_db.mongo_manager import GeneratedArticleManager, UniversalPostManager
+from parser.config import (
+    ACCOUNT_HEALTH_COOLDOWN_SECONDS,
+    ACCOUNT_PAUSED_ARTICLE_TYPES,
+    PLATFORM_TEXT_DEDUP_LOOKBACK_HOURS,
+    PLATFORM_TEXT_DEDUP_SHINGLE_SIZE,
+    PLATFORM_TEXT_DEDUP_THRESHOLD,
+)
 from parser.platform_adapters import (
     BEIJING_TZ,
+    BINANCE_CORE_ANALYSIS_COINS,
     COIN_TAG_PATTERN,
     PLATFORMS,
     _execute_platform_post,
@@ -77,6 +85,108 @@ from platforms.playwright_base import ChallengeRequiredError
 # 图片去重与候选筛选
 # ==============================================================================
 _VIRAL_CORE_COINS = ("BTC", "ETH", "SOL", "BNB", "XRP", "DOGE", "FIL", "DOT")
+_PLATFORM_DEDUP_STRIP_RE = re.compile(
+    r"\[(?:插图|长文封面|视频封面|视频|IMAGE|ASSET_IMG|VIDEO)[^\]]*\]"
+    r"|\{\((?:spot|future)\)\}\([^)]*\)"
+    r"|https?://\S+"
+    r"|@[\w\-\u4e00-\u9fff]+",
+    re.IGNORECASE,
+)
+_PLATFORM_DEDUP_NON_WORD_RE = re.compile(r"[^\u4e00-\u9fff0-9a-zA-Z]+")
+
+
+def _clean_platform_dedup_text(text: Any) -> str:
+    """清洗正文用于站内原文查重：剥离媒体占位符、交易组件、链接、@提及、标点与空白，仅保留中英数小写。"""
+    raw = str(text or "")
+    if not raw:
+        return ""
+    return _PLATFORM_DEDUP_NON_WORD_RE.sub("", _PLATFORM_DEDUP_STRIP_RE.sub("", raw)).lower()
+
+
+def _find_platform_text_dup_matches(
+    article_manager: Any,
+    platform: str,
+    candidates: Sequence[Tuple[Dict[str, Any], Set[str], str]],
+    *,
+    text_field: str = "post_text",
+    lookback_hours: int = PLATFORM_TEXT_DEDUP_LOOKBACK_HOURS,
+    shingle_size: int = PLATFORM_TEXT_DEDUP_SHINGLE_SIZE,
+    threshold: float = PLATFORM_TEXT_DEDUP_THRESHOLD,
+    now: Optional[float] = None,
+) -> Dict[int, Tuple[str, float]]:
+    """
+    【保留过滤原因说明】跨平台搬运前核对目标平台近 72h 已抓站内原帖，拦截文字高度撞车的候选
+    （实证撞车帖中位阅读仅 67、85% 低于 100），避免触发目标平台站内原文查重限流；
+    采用 5 字连续片段重合率（>=35%），全平台通用且实测零误杀 >=1k 爆款。
+    """
+    target_platform = str(platform or "").strip().lower()
+    if target_platform not in (PLATFORM_BINANCE, PLATFORM_OKX) or not candidates:
+        return {}
+
+    n = max(1, int(shingle_size))
+    cand_shingles: Dict[int, Set[str]] = {}
+    shingle_to_cands: Dict[str, List[int]] = {}
+    for idx, (art, _, _) in enumerate(candidates):
+        info = art.get("article_info") or {}
+        cleaned = _clean_platform_dedup_text(info.get(text_field))
+        if len(cleaned) < n:
+            continue
+        shingles = {cleaned[i : i + n] for i in range(len(cleaned) - n + 1)}
+        if not shingles:
+            continue
+        cand_shingles[idx] = shingles
+        for sh in shingles:
+            shingle_to_cands.setdefault(sh, []).append(idx)
+
+    if not cand_shingles:
+        return {}
+
+    cur_ts = time.time() if now is None else float(now)
+    cutoff_ts = cur_ts - float(lookback_hours) * 3600.0
+    matched: Dict[int, Tuple[str, float]] = {}
+
+    try:
+        db_obj = article_manager.db if hasattr(article_manager, "db") else gen_db_object()
+        post_mgr = UniversalPostManager(db_obj)
+        cursor = post_mgr.collection.find(
+            {"source": target_platform, "publish_time": {"$gte": cutoff_ts}},
+            {"_id": 0, "post_id": 1, "content.text_content": 1},
+        )
+        for doc in cursor:
+            if not isinstance(doc, dict):
+                continue
+            prior_raw = (doc.get("content") or {}).get("text_content")
+            if not isinstance(prior_raw, str) or not prior_raw:
+                continue
+            clean_prior = _clean_platform_dedup_text(prior_raw)
+            prior_len = len(clean_prior)
+            if prior_len < n:
+                continue
+
+            hit_cands: Set[int] = set()
+            for j in range(prior_len - n + 1):
+                cands_for_sh = shingle_to_cands.get(clean_prior[j : j + n])
+                if cands_for_sh:
+                    for ci in cands_for_sh:
+                        if ci not in matched:
+                            hit_cands.add(ci)
+            if not hit_cands:
+                continue
+
+            prior_shingles = {clean_prior[i : i + n] for i in range(prior_len - n + 1)}
+            prior_pid = str(doc.get("post_id") or "")
+            for ci in hit_cands:
+                c_shingles = cand_shingles[ci]
+                overlap = len(c_shingles & prior_shingles) / len(c_shingles)
+                if overlap >= threshold:
+                    matched[ci] = (prior_pid, overlap)
+            if len(matched) == len(cand_shingles):
+                break
+    except Exception as exc:
+        logger.warning(f"[高流量/站内查重] 查询目标平台近{lookback_hours}h原帖异常，本轮降级跳过文字查重: {exc}")
+        return {}
+
+    return matched
 
 
 def _extract_selected_image_exchange_uis(article: Dict[str, Any]) -> List[str]:
@@ -341,6 +451,32 @@ def _collect_publish_candidates(
         candidates.append((article, addresses, matched_coin))
 
     if viral and candidates:
+        dup_matches = _find_platform_text_dup_matches(
+            article_manager,
+            platform,
+            candidates,
+            text_field=rule["text"],
+        )
+        if dup_matches:
+            kept_candidates: List[Tuple[Dict[str, Any], Set[str], str]] = []
+            for idx, item in enumerate(candidates):
+                if idx in dup_matches:
+                    prior_pid, overlap = dup_matches[idx]
+                    stats["platform_text_dup"] += 1
+                    _log(
+                        f"{rule['action']}/站内查重",
+                        "候选正文与目标平台近72h站内原帖文字撞车，已跳过",
+                        平台=platform,
+                        文章=item[0].get("article_id"),
+                        来源=item[0].get("source"),
+                        撞车原帖=prior_pid,
+                        重合率=f"{overlap:.0%}",
+                    )
+                else:
+                    kept_candidates.append(item)
+            candidates = kept_candidates
+
+    if viral and candidates:
         eng_map: Dict[str, Dict[str, Any]] = {}
         src_pub_time_map: Dict[str, Any] = {}
         try:
@@ -385,7 +521,7 @@ def _collect_publish_candidates(
             return v_score + math.log10(max(hot_energy, 1000)) * 1.2 + p_score
 
         candidates.sort(key=_viral_rank_key, reverse=True)
-    else:
+    elif candidates:
         def _analysis_rank_key(item: Tuple[Dict[str, Any], Set[str], str]) -> float:
             art = item[0]
             info = art["article_info"]
@@ -410,11 +546,13 @@ def _check_account_health_guard(
     account: str,
     *,
     lookback: int = 3,
+    now: Optional[float] = None,
 ) -> Tuple[bool, str]:
     """
     基于已同步落库的风控与语言指标检查账号健康度（零网络请求）：
-    - Binance 中文发布号最新已同步帖子 `lan != "cn"` -> 立即拦截（语言池错配）；
-    - Binance 最近 `lookback` 篇已同步帖中有 >=2 篇 `recommend is False` 或 `content_status == 5` -> 熔断暂停。
+    - Binance 中文发布号最新已同步帖子 `lan != "cn"` -> 立即拦截（语言池错配，需人工处理）；
+    - Binance 最近 `lookback` 篇已同步帖中有 >=2 篇 `recommend is False` 或 `content_status == 5` -> 触发健康熔断，
+      但在最近一篇受限帖满 `ACCOUNT_HEALTH_COOLDOWN_SECONDS`（默认 24h）后自动解除，避免发不出新帖导致的永久死锁。
     """
     if platform != PLATFORM_BINANCE or not hasattr(article_manager, "find_articles"):
         return True, ""
@@ -442,13 +580,41 @@ def _check_account_health_guard(
     if isinstance(latest_lan, str) and latest_lan.strip() and latest_lan.strip().lower() != "cn":
         return False, f"账号最新帖子语言池异常(lan={latest_lan}!=cn)，请先核查账号语区设置"
 
-    penalized = 0
+    penalized_timestamps: List[Optional[float]] = []
     for doc in docs:
         rec = (doc.get("publish_records") or {}).get(platform) or {}
         if rec.get("recommend") is False or rec.get("content_status") == 5:
-            penalized += 1
-    if penalized >= 2:
-        return False, f"账号近{len(docs)}篇已同步帖子中有{penalized}篇受限(recommend=False或content_status=5)，触发健康熔断"
+            raw_ts = rec.get("publish_time")
+            ts_val: Optional[float] = None
+            if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
+                ts_val = float(raw_ts) / 1000.0 if float(raw_ts) > 1e11 else float(raw_ts)
+            penalized_timestamps.append(ts_val)
+    if len(penalized_timestamps) >= 2:
+        valid_ts = [ts for ts in penalized_timestamps if ts is not None]
+        # 【自愈保护】最近受限帖已满 24h 冷却期时自动放行试探发帖，以新正常帖滚动修复健康窗口；
+        # 若新帖再次受限，则自动刷新冷却计时再保护 24h；缺少时间戳时走 Fail-Closed 拦截。
+        if len(valid_ts) == len(penalized_timestamps):
+            cur_ts = time.time() if now is None else float(now)
+            elapsed = cur_ts - max(valid_ts)
+            if elapsed >= ACCOUNT_HEALTH_COOLDOWN_SECONDS:
+                _log(
+                    "账号健康/自愈",
+                    "账号受限冷却期已满，自动解除健康熔断恢复发布",
+                    平台=platform,
+                    账号=account,
+                    距最近受限小时=f"{elapsed / 3600:.1f}h",
+                )
+                return True, ""
+            remain_h = max(0.0, (ACCOUNT_HEALTH_COOLDOWN_SECONDS - elapsed) / 3600.0)
+            return (
+                False,
+                f"账号近{len(docs)}篇已同步帖子中有{len(penalized_timestamps)}篇受限(recommend=False或content_status=5)，"
+                f"健康熔断冷却中(预计{remain_h:.1f}h后自动恢复)",
+            )
+        return (
+            False,
+            f"账号近{len(docs)}篇已同步帖子中有{len(penalized_timestamps)}篇受限(recommend=False或content_status=5)，触发健康熔断",
+        )
     return True, ""
 
 
@@ -864,10 +1030,28 @@ def _publish_articles_for_platform(
     rule, now = PUBLISH_RULES[article_type], time.time()
     viral = article_type == ARTICLE_TYPE_VIRAL
 
-    # 第一道成本防线：全部账号均在正常发帖间隔冷却窗口时，零 DB 查询、零总编 LLM 调用直接跳过
+    # 【保留过滤原因说明】支持按账号临时暂停高风险类型（如养号期间停发娱乐帖、仅发分析帖），
+    # 置顶在查库与选稿之前执行，避免为已暂停账号触发无效 DB/LLM 开销。
+    paused_map = ACCOUNT_PAUSED_ARTICLE_TYPES.get(platform) or {}
+    active_accounts: List[str] = []
+    for acc in accounts:
+        if article_type in (paused_map.get(acc) or ()):
+            _log(
+                f"{rule['action']}/账号",
+                "账号当前类型已配置暂停发布（养号观察期）",
+                平台=platform,
+                账号=acc,
+                类型=article_type,
+            )
+            continue
+        active_accounts.append(acc)
+    if not active_accounts:
+        return
+
+    # 第一道成本防线：全部活跃账号均在正常发帖间隔冷却窗口时，零 DB 查询、零总编 LLM 调用直接跳过
     eligible_accounts, blocked_reasons = store.get_eligible_accounts(
         platform,
-        accounts,
+        active_accounts,
         is_viral=viral,
         now=now,
     )
@@ -886,7 +1070,7 @@ def _publish_articles_for_platform(
     resolved_hot_coins = (
         list(hot_coins)
         if hot_coins is not None
-        else (PLATFORMS[platform].hot_coins(for_publish=True) or ["BTC", "ETH", "BNB", "SOL"])
+        else (PLATFORMS[platform].hot_coins(for_publish=True) or list(BINANCE_CORE_ANALYSIS_COINS))
     )
 
     dedup_hours = max(rule["hours"], IMAGE_DEDUP_LOOKBACK_HOURS)
@@ -914,6 +1098,7 @@ def _publish_articles_for_platform(
         ("非热币", stats["no_hot_coin"]),
         ("图片缺失", stats["invalid_image"]),
         ("图片重复", stats["image_dup"]),
+        ("站内原文撞车", stats["platform_text_dup"]),
     )
     filter_summary = "/".join(f"{name}:{cnt}" for name, cnt in filter_labels if cnt > 0) or "无"
     _log(

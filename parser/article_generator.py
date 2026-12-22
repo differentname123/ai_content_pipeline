@@ -134,10 +134,11 @@ def _extract_author_key(post: Dict[str, Any]) -> str:
 # 一、娱乐高流量第一阶段：纯文本批量粗筛
 # ==============================================================================
 def _meets_viral_engagement_gate(post: Dict[str, Any]) -> bool:
-    """高流量一/二阶段共用互动准入门槛（按平台校验浏览量 + 最低赞评 AND 护栏）。"""
-    # 【保留过滤原因说明】2026-12 实证显示 OKX 原始浏览中位数已通胀至 10,000~15,700，
-    # 单凭 view_count>10000 会放行大量 0 赞 0 评灌水帖；实证回测 OKX 要求 like>=2 且 comment>=1
-    # 与 OR 门槛对历史 >=5k/>=10k 爆款召回率完全一致，同时砍掉 81% OKX 原始水帖；Binance 未通胀保持 0。
+    """高流量一/二阶段共用互动准入门槛（按平台校验浏览量 + 当赞评双阈值均开启时采用 OR 护栏）。"""
+    # 【保留过滤原因说明】2026-12-20 实证（方案 A）：OKX 浏览量通胀明显，需保留互动护栏挡掉 0 赞 0 评纯水帖；
+    # 当同时配置 min_likes>0 与 min_comments>0 时采用 OR（like>=1 或 comment>=1），
+    # 相比原 AND（like>=2 且 comment>=1）将历史 >=1k 爆款召回率由 45.2% 恢复至 71.4% 且仍挡掉零互动水帖；
+    # Binance 浏览量未通胀，赞评门槛保持 0。
     source = post.get("source")
     engagement = post.get("engagement") or {}
     view_count = engagement.get("view_count", 0)
@@ -145,16 +146,24 @@ def _meets_viral_engagement_gate(post: Dict[str, Any]) -> bool:
     if not isinstance(view_count, (int, float)) or isinstance(view_count, bool) or view_count <= min_view_count:
         return False
     min_likes = VIRAL_MIN_LIKE_COUNTS.get(source, 0)
-    if min_likes > 0:
-        like_count = engagement.get("like_count", 0)
-        if not isinstance(like_count, (int, float)) or isinstance(like_count, bool) or like_count < min_likes:
-            return False
     min_comments = VIRAL_MIN_COMMENT_COUNTS.get(source, 0)
-    if min_comments > 0:
-        comment_count = engagement.get("comment_count", 0)
-        if not isinstance(comment_count, (int, float)) or isinstance(comment_count, bool) or comment_count < min_comments:
-            return False
-    return True
+    if min_likes <= 0 and min_comments <= 0:
+        return True
+    like_count = engagement.get("like_count", 0)
+    comment_count = engagement.get("comment_count", 0)
+    like_ok = (
+        min_likes > 0
+        and isinstance(like_count, (int, float))
+        and not isinstance(like_count, bool)
+        and like_count >= min_likes
+    )
+    comment_ok = (
+        min_comments > 0
+        and isinstance(comment_count, (int, float))
+        and not isinstance(comment_count, bool)
+        and comment_count >= min_comments
+    )
+    return like_ok or comment_ok
 
 
 def is_need_viral_screening(post: Dict[str, Any]) -> bool:
@@ -177,6 +186,10 @@ def is_need_viral_screening(post: Dict[str, Any]) -> bool:
         return False
     text = (post.get("content") or {}).get("text_content") or ""
     if any(match.group(1) == "视频" for match in MEDIA_PATTERN.finditer(text)):
+        return False
+    # 【保留过滤原因说明】二阶段（extract_valid_viral_posts）强制要求至少 1 张配图，无图原帖通过一阶段粗筛后
+    # 也会被直接丢弃；前置在粗筛前拦截可零副作用省去每日数百次无效 AI 粗筛消耗。
+    if not (post.get("media") or {}).get("images"):
         return False
     return _is_valid_raw_post(post, require_local_media=False)
 

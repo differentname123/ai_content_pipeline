@@ -9,7 +9,7 @@
 """
 import re
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Tuple
 
 from common.common_utils import (
     PLATFORM_BINANCE,
@@ -55,6 +55,7 @@ OKX_ACCOUNT_COOLDOWN_SECONDS = 3 * 3600   # OKX 单账号全局发帖间隔（�
 ACCOUNT_TOPIC_COOLDOWN_SECONDS = 2 * 3600 # 同账号同币种冷却（2h）
 WAF_BACKOFF_SCHEDULE_SECONDS = (1800, 3600, 7200)  # HTTP 405 / WAF 人机验证单账号阶梯退避（30m -> 60m -> 120m 封顶）
 AUTH_EXPIRED_BACKOFF_SECONDS = 3600                # Cookie / 登录态失效单账号自动退避（60m，支持人工补登后自动恢复）
+ACCOUNT_HEALTH_COOLDOWN_SECONDS = 24 * 3600        # 账号近3篇>=2篇受限触发健康熔断后的自动冷却时长（满24h自动放行试探恢复，防永久死锁）
 
 INTERACTION_CONFIG: Dict[str, Dict[str, Any]] = {
     PLATFORM_OKX: {
@@ -95,10 +96,11 @@ VIRAL_MIN_VIEW_COUNTS: Dict[str, int] = {
     PLATFORM_BINANCE: VIRAL_MIN_VIEW_COUNT_BINANCE,
     PLATFORM_OKX: VIRAL_MIN_VIEW_COUNT_OKX,
 }
-# 2026-12 实证：OKX 浏览量通胀 ~2.57x（全站中位突破 10,000），单靠 view_count 放行大量 0 赞 0 评水帖；
-# 回测证实 OKX 叠加 like>=2 且 comment>=1 相比 OR 零额外万级误杀，可砍 81% 原始水帖；Binance 未通胀保持 0。
+# 2026-12-20 实证纠偏（方案 A）：OKX 浏览量通胀（中位 >10,000），仍需互动护栏挡掉 0 赞 0 评纯水帖，
+# 但原 like>=2 且 comment>=1（AND）过严导致近 43% 候选被拦截、>=1k 爆款召回跌至 45.2%；
+# 调整为 like>=1 或 comment>=1（OR）后可将 >=1k 爆款召回恢复至 71.4%（>=3k 达 85.7%）且日均量可控；Binance 未通胀保持 0。
 VIRAL_MIN_LIKE_COUNT_BINANCE = 0
-VIRAL_MIN_LIKE_COUNT_OKX = 2
+VIRAL_MIN_LIKE_COUNT_OKX = 1
 VIRAL_MIN_LIKE_COUNTS: Dict[str, int] = {
     PLATFORM_BINANCE: VIRAL_MIN_LIKE_COUNT_BINANCE,
     PLATFORM_OKX: VIRAL_MIN_LIKE_COUNT_OKX,
@@ -112,6 +114,13 @@ VIRAL_MIN_COMMENT_COUNTS: Dict[str, int] = {
 
 ARTICLE_TYPE_ANALYSIS = "analysis"
 ARTICLE_TYPE_VIRAL = "viral"
+# 【保留过滤/配置原因说明】支持按「平台 + 账号」临时暂停指定内容类型发布（用于受限号停发高风险娱乐帖、仅发干净分析帖养号恢复权重），
+# 恢复时移除对应条目即可，无需改动调度代码。
+ACCOUNT_PAUSED_ARTICLE_TYPES: Dict[str, Dict[str, Tuple[str, ...]]] = {
+    PLATFORM_BINANCE: {
+        "ruru": (ARTICLE_TYPE_VIRAL,),
+    },
+}
 ARTICLE_MATERIAL_LIMIT = 10
 ARTICLE_MIN_MATERIALS = 5
 ARTICLE_POST_USAGE_LIMIT = 2
@@ -128,6 +137,12 @@ INTERACTION_INTERVAL_SECONDS = 1200
 MAX_REPLAY_DAYS = 7
 DELETE_INTERVAL_SEC = 3600
 IMAGE_DEDUP_LOOKBACK_HOURS = 168  # 7 天内跨文章类型视觉内容哈希去重
+# 【保留过滤原因说明】2026-12-20 实证：跨平台搬运仍存在“同一原文已在目标平台先发过”导致的站内文字查重限流
+# （撞车帖中位阅读仅 67，85% 低于 100）；发布前用极简 5 字连续片段重合率（>=35%）比对目标平台近 72h 已抓原帖，
+# 实测零误杀 >=1k 爆款且跨平台通用。
+PLATFORM_TEXT_DEDUP_LOOKBACK_HOURS = 72
+PLATFORM_TEXT_DEDUP_SHINGLE_SIZE = 5
+PLATFORM_TEXT_DEDUP_THRESHOLD = 0.35
 
 ALLOWED_IMAGE_FORMATS = {"JPEG", "PNG", "WEBP", "GIF", "BMP", "MPO"}
 MEDIA_PATTERN = re.compile(r"\[(插图|长文封面|视频封面|视频):\s*(https?://[^\]]+)\]")

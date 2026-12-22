@@ -356,9 +356,13 @@ class TestPlatformAdapters(unittest.TestCase):
                 self.assertNotIn(crowded, pub_coins)
             # 上游采集列表保持中立，仍保留主流大币
             self.assertIn("BTC", BinancePlatform().hot_coins(for_publish=False))
-        # 若大币因真实极端异动自然进入实时热榜，发布池仍自动放行（非一刀切封禁）
+        # 2026-12-20 实证：币安广场分析帖 BTC 处于极度饱和红海（0/22 >=1k），即使进入实时热榜也在发布选币池跳过；
+        # 上游采集 (for_publish=False) 保持中立仍保留 BTC。
         with patch("parser.platform_adapters.get_hot_coin", return_value=["BTC", "EVAA"]):
-            self.assertIn("BTC", BinancePlatform().hot_coins(for_publish=True))
+            pub_coins_with_btc = BinancePlatform().hot_coins(for_publish=True)
+            self.assertNotIn("BTC", pub_coins_with_btc)
+            self.assertIn("EVAA", pub_coins_with_btc)
+            self.assertIn("BTC", BinancePlatform().hot_coins(for_publish=False))
 
     def test_stage1_upstream_guardrails_and_health_circuit_breaker(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -449,6 +453,34 @@ class TestPlatformAdapters(unittest.TestCase):
             ]
             ok_rec, _ = _check_account_health_guard(bad_rec_mgr, "binance", "myself")
             self.assertFalse(ok_rec)
+
+            # 带时间戳的受限记录：<24h 熔断冷却，>=24h 自动解除防永久死锁；若恢复后新帖再受限则重新冷却
+            recent_pen_mgr = MagicMock()
+            recent_pen_mgr.find_articles.return_value = [
+                {"publish_records": {"binance": {"lan": "cn", "recommend": False, "content_status": 2, "publish_time": now - 6 * 3600}}},
+                {"publish_records": {"binance": {"lan": "cn", "recommend": False, "content_status": 2, "publish_time": now - 12 * 3600}}},
+                {"publish_records": {"binance": {"lan": "cn", "recommend": True, "content_status": 2, "publish_time": now - 18 * 3600}}},
+            ]
+            ok_recent_pen, reason_recent_pen = _check_account_health_guard(recent_pen_mgr, "binance", "ruru", now=now)
+            self.assertFalse(ok_recent_pen)
+            self.assertIn("自动恢复", reason_recent_pen)
+
+            expired_pen_mgr = MagicMock()
+            expired_pen_mgr.find_articles.return_value = [
+                {"publish_records": {"binance": {"lan": "cn", "recommend": False, "content_status": 2, "publish_time": now - 25 * 3600}}},
+                {"publish_records": {"binance": {"lan": "cn", "recommend": False, "content_status": 2, "publish_time": now - 30 * 3600}}},
+                {"publish_records": {"binance": {"lan": "cn", "recommend": True, "content_status": 2, "publish_time": now - 36 * 3600}}},
+            ]
+            ok_expired_pen, _ = _check_account_health_guard(expired_pen_mgr, "binance", "ruru", now=now)
+            self.assertTrue(ok_expired_pen)
+
+            # 语言池错配（lan != cn）即使超过 24h 仍必须人工核查，严禁自动放行
+            old_bad_lan_mgr = MagicMock()
+            old_bad_lan_mgr.find_articles.return_value = [
+                {"publish_records": {"binance": {"lan": "en", "recommend": True, "content_status": 2, "publish_time": now - 48 * 3600}}},
+            ]
+            ok_old_lan, _ = _check_account_health_guard(old_bad_lan_mgr, "binance", "mama", now=now)
+            self.assertFalse(ok_old_lan)
 
             good_mgr = MagicMock()
             good_mgr.find_articles.return_value = [
@@ -873,6 +905,7 @@ class TestPublisherArena(unittest.TestCase):
             self.assertTrue(store.try_claim_account("binance", "myself", is_viral=False)[0])
             try:
                 with patch("parser.publisher_arena.PLATFORM_ACCOUNTS", {"binance": ["myself", "ruru"]}), \
+                     patch("parser.publisher_arena.ACCOUNT_PAUSED_ARTICLE_TYPES", {}), \
                      patch("parser.publisher_arena.call_llm_json", return_value=({"selected_candidate_no": 1, "reason": "ok"}, {"ok": True, "model_used": "m1"})), \
                      patch("parser.publisher_arena._execute_platform_post", side_effect=RuntimeError("boom")) as mock_exec:
                     with self.assertRaises(RuntimeError):
@@ -883,6 +916,138 @@ class TestPublisherArena(unittest.TestCase):
                 self.assertTrue(store.can_publish("binance", "ruru", is_viral=True)[0])
             finally:
                 store.release_account("binance", "myself")
+
+    def test_account_paused_article_types_pauses_ruru_viral_but_allows_analysis(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AccountPublishStateStore(str(Path(tmp) / "paused_state.json"))
+            mock_mgr = MagicMock()
+            mock_mgr.find_articles.return_value = []
+
+            # 默认配置下 ruru 暂停娱乐流量帖：当平台仅剩 ruru 时应零查库直接跳过
+            with patch("parser.publisher_arena.PLATFORM_ACCOUNTS", {"binance": ["ruru"]}):
+                _publish_articles_for_platform(mock_mgr, "binance", ["SOL"], ARTICLE_TYPE_VIRAL, state_store=store)
+            mock_mgr.find_articles.assert_not_called()
+
+            # ruru 发干净分析帖不受暂停影响，正常进入查库调度
+            with patch("parser.publisher_arena.PLATFORM_ACCOUNTS", {"binance": ["ruru"]}):
+                _publish_articles_for_platform(mock_mgr, "binance", ["SOL"], ARTICLE_TYPE_ANALYSIS, state_store=store)
+            self.assertGreaterEqual(mock_mgr.find_articles.call_count, 1)
+
+    def test_collect_publish_candidates_platform_text_dedup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            img1 = _create_tiny_png(Path(tmp), "d1.png")
+            img2 = _create_tiny_png(Path(tmp), "d2.png")
+            now = time.time()
+
+            def _make_viral(aid, src, text):
+                return {
+                    "article_id": aid,
+                    "source": src,
+                    "type": ARTICLE_TYPE_VIRAL,
+                    "prompt_version": prompt_version,
+                    "status": "ok",
+                    "post_id_list": [f"src_{aid}"],
+                    "article_info": {
+                        "status": "ok",
+                        "usable": True,
+                        "post_text": text,
+                        "selected_images": ["[IMAGE_1]"],
+                        "viral_score": 8.6,
+                        "bait_comments": ["笑死"],
+                        "image_mapping": {
+                            "[IMAGE_1]": {"local_path": img1, "original_url": f"https://x/{aid}.png", "content_id": f"cid_{aid}", "exchange_ui": ""}
+                        },
+                    },
+                    "publish_records": {},
+                }
+
+            art_dup = _make_viral("v_dup", "okx", "昨晚满仓多单直接被插针带走，账户一夜清零！这波太狠了")
+            art_fresh = _make_viral("v_fresh", "okx", "比特币今早突然快速下探，合约多头连环清算画面太惨烈")
+            art_short = _make_viral("v_short", "okx", "离谱！")
+
+            prior_bn_posts = [
+                {
+                    "post_id": "bn_prior_1",
+                    "publish_time": now - 6 * 3600,
+                    "content": {
+                        "text_content": "刚看了一眼@某大佬 {(spot)}(BTCUSDT) 昨晚满仓多单直接被插针带走，账户一夜清零[插图: https://bn/1.png]"
+                    },
+                },
+                {
+                    "post_id": "bn_prior_2",
+                    "publish_time": now - 10 * 3600,
+                    "content": {"text_content": "大盘今天震荡洗盘，耐心等方向确认"},
+                },
+            ]
+
+            mock_mgr = MagicMock()
+            mock_mgr.find_articles.return_value = [art_dup, art_fresh, art_short]
+            with patch("parser.publisher_arena.UniversalPostManager") as mock_upm:
+                mock_upm.return_value.collection.find.return_value = prior_bn_posts
+                mock_upm.return_value.find_posts.return_value = []
+                cands, raw_cnt, stats = _collect_publish_candidates(
+                    mock_mgr, "binance", ["SOL"], set(), ARTICLE_TYPE_VIRAL
+                )
+
+            self.assertEqual(raw_cnt, 3)
+            self.assertEqual(stats["platform_text_dup"], 1)
+            self.assertEqual({c[0]["article_id"] for c in cands}, {"v_fresh", "v_short"})
+
+            # 全平台通用：发布到 OKX 时同样查重 OKX 近 72h 原帖
+            art_bn_dup = _make_viral("v_bn_dup", "binance", "链上巨鲸半小时前突然向交易所转入三万枚以太坊，盘面直接吓崩")
+            mock_mgr.find_articles.return_value = [art_bn_dup]
+            with patch("parser.publisher_arena.UniversalPostManager") as mock_upm:
+                mock_upm.return_value.collection.find.return_value = [
+                    {
+                        "post_id": "okx_prior_1",
+                        "publish_time": now - 3600,
+                        "content": {"text_content": "快讯：链上巨鲸半小时前突然向交易所转入三万枚以太坊，盘面直接吓崩了"},
+                    }
+                ]
+                mock_upm.return_value.find_posts.return_value = []
+                okx_cands, _, okx_stats = _collect_publish_candidates(
+                    mock_mgr, "okx", ["ETH"], set(), ARTICLE_TYPE_VIRAL
+                )
+            self.assertEqual(okx_stats["platform_text_dup"], 1)
+            self.assertEqual(okx_cands, [])
+
+            # 分析帖不走站内原文查重
+            art_ana = {
+                "article_id": "ana_1",
+                "source": "binance",
+                "type": ARTICLE_TYPE_ANALYSIS,
+                "topic": "SOL",
+                "prompt_version": prompt_version,
+                "status": "ok",
+                "article_info": {
+                    "status": "ok",
+                    "text": "昨晚满仓多单直接被插针带走，账户一夜清零！这波太狠了",
+                    "image_placeholders": ["[ASSET_IMG_1]"],
+                    "score": 8.8,
+                    "god_comments": ["稳"],
+                    "image_mapping": {"[ASSET_IMG_1]": {"local_path": img2, "original_url": "https://x/a.png", "content_id": "cid_a", "exchange_ui": ""}},
+                },
+                "publish_records": {},
+            }
+            mock_mgr.find_articles.return_value = [art_ana]
+            with patch("parser.publisher_arena.UniversalPostManager") as mock_upm:
+                ana_cands, _, ana_stats = _collect_publish_candidates(
+                    mock_mgr, "binance", ["SOL"], set(), ARTICLE_TYPE_ANALYSIS
+                )
+                mock_upm.return_value.collection.find.assert_not_called()
+            self.assertEqual(ana_stats["platform_text_dup"], 0)
+            self.assertEqual(len(ana_cands), 1)
+
+            # 查重查询异常时显式降级，不中断候选放行
+            mock_mgr.find_articles.return_value = [art_dup]
+            with patch("parser.publisher_arena.UniversalPostManager") as mock_upm:
+                mock_upm.return_value.collection.find.side_effect = RuntimeError("mongo timeout")
+                mock_upm.return_value.find_posts.return_value = []
+                fallback_cands, _, fallback_stats = _collect_publish_candidates(
+                    mock_mgr, "binance", ["SOL"], set(), ARTICLE_TYPE_VIRAL
+                )
+            self.assertEqual(fallback_stats["platform_text_dup"], 0)
+            self.assertEqual(len(fallback_cands), 1)
 
     def test_okx_viral_skips_okx_sourced_articles(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1078,27 +1243,15 @@ class TestPublisherArena(unittest.TestCase):
                 cands_bn, _, _ = _collect_publish_candidates(mock_mgr, "binance", ["BTC"], set(), ARTICLE_TYPE_VIRAL)
                 mock_mgr.find_articles.return_value = [art_short_1img, art_multi_2img]
                 cands_okx, _, _ = _collect_publish_candidates(mock_mgr, "okx", ["BTC"], set(), ARTICLE_TYPE_VIRAL)
-            self.assertEqual([c[0]["article_id"] for c in cands_bn], ["v_multi2", "v_short1"])
-            # OKX keeps neutral 0.0 platform bias -> raw viral_score 9.2 stays ahead of 8.5 (decoupled from Binance)
+            # 2026-12-20 实证纠偏：取消失效的机械多图/字数形式加分后，Binance 与 OKX 均按真实内容评分排序（9.2 排在 8.5 前）
+            self.assertEqual([c[0]["article_id"] for c in cands_bn], ["v_short1", "v_multi2"])
             self.assertEqual([c[0]["article_id"] for c in cands_okx], ["v_short1", "v_multi2"])
 
-            # Verify exact Binance vs OKX form scoring curve across lengths & image counts
-            self.assertAlmostEqual(score_platform_candidate_form("binance", ARTICLE_TYPE_VIRAL, 2, 40), 1.0)
-            self.assertAlmostEqual(score_platform_candidate_form("binance", ARTICLE_TYPE_VIRAL, 2, 200), 1.0)
-            self.assertAlmostEqual(score_platform_candidate_form("binance", ARTICLE_TYPE_VIRAL, 1, 35), 0.0)
-            self.assertAlmostEqual(score_platform_candidate_form("binance", ARTICLE_TYPE_VIRAL, 1, 75), -0.5)
-            self.assertAlmostEqual(score_platform_candidate_form("binance", ARTICLE_TYPE_VIRAL, 1, 160), 0.0)
-            self.assertAlmostEqual(score_platform_candidate_form("binance", ARTICLE_TYPE_VIRAL, 1, 280), -0.5)
-            self.assertAlmostEqual(score_platform_candidate_form("binance", ARTICLE_TYPE_VIRAL, 2, 280), 0.5)
-            self.assertAlmostEqual(score_platform_candidate_form("binance", ARTICLE_TYPE_ANALYSIS, 2, 180), 1.1)
-            self.assertAlmostEqual(score_platform_candidate_form("binance", ARTICLE_TYPE_ANALYSIS, 3, 180), 0.4)
-            self.assertAlmostEqual(score_platform_candidate_form("binance", ARTICLE_TYPE_ANALYSIS, 2, 340), 1.1)
-            self.assertAlmostEqual(score_platform_candidate_form("binance", ARTICLE_TYPE_ANALYSIS, 2, 100), 0.8)
-            self.assertAlmostEqual(score_platform_candidate_form("binance", ARTICLE_TYPE_ANALYSIS, 1, 180), 0.3)
-            self.assertAlmostEqual(score_platform_candidate_form("binance", ARTICLE_TYPE_ANALYSIS, 1, 520), -0.5)
-            self.assertAlmostEqual(score_platform_candidate_form("okx", ARTICLE_TYPE_VIRAL, 2, 40), 0.0)
-            self.assertAlmostEqual(score_platform_candidate_form("okx", ARTICLE_TYPE_VIRAL, 1, 75), 0.0)
-            self.assertAlmostEqual(score_platform_candidate_form("okx", ARTICLE_TYPE_ANALYSIS, 2, 180), 0.0)
+            # Verify neutral 0.0 form scoring across lengths & image counts on both Binance and OKX
+            for plat in ("binance", "okx"):
+                for atype in (ARTICLE_TYPE_VIRAL, ARTICLE_TYPE_ANALYSIS):
+                    for icnt, clen in ((1, 35), (1, 75), (1, 180), (1, 520), (2, 40), (2, 180), (2, 340), (3, 180)):
+                        self.assertAlmostEqual(score_platform_candidate_form(plat, atype, icnt, clen), 0.0)
 
     def test_generation_viral_selection_is_platform_agnostic_and_preserves_short_gems(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1460,13 +1613,16 @@ class TestLazyMediaDownload(unittest.TestCase):
         self.assertAlmostEqual(bd_split["readability"], -0.3)
 
         good_long_ana = ("深度逻辑段一。" * 15) + "\n\n" + ("深度逻辑段二。" * 15) + "\n\n" + ("深度逻辑段三。" * 10)
-        s_good_long, _ = score_platform_candidate("binance", ARTICLE_TYPE_ANALYSIS, good_long_ana, 2)
+        s_good_long, bd_good_long = score_platform_candidate("binance", ARTICLE_TYPE_ANALYSIS, good_long_ana, 2)
         s_good_long_3img, _ = score_platform_candidate("binance", ARTICLE_TYPE_ANALYSIS, good_long_ana, 3)
-        self.assertAlmostEqual(s_good_long, 1.3)
-        self.assertGreater(s_good_long, s_good_long_3img)
+        self.assertAlmostEqual(bd_good_long["form"], 0.0)
+        self.assertAlmostEqual(s_good_long, 0.2)
+        self.assertAlmostEqual(s_good_long, s_good_long_3img)
+        self.assertFalse(any("多图加权" in n or "分析双图精选" in n for n in bd_good_long["notes"]))
 
-        s_over500, _ = score_platform_candidate("binance", ARTICLE_TYPE_ANALYSIS, "字" * 500, 1)
-        self.assertLess(s_over500, -0.5)
+        s_over500, bd_over500 = score_platform_candidate("binance", ARTICLE_TYPE_ANALYSIS, "字" * 500, 1)
+        self.assertAlmostEqual(bd_over500["form"], 0.0)
+        self.assertAlmostEqual(s_over500, -0.4)
 
         # OKX stays completely neutral on Binance form rules
         s_okx_140, bd_okx_140 = score_platform_candidate("okx", ARTICLE_TYPE_ANALYSIS, ("一整坨没有空行换气的长文字墙" * 11) + "？", 1)
@@ -2157,18 +2313,29 @@ class TestTelemetryAndMetricsTimeline(unittest.TestCase):
                     doc["viral_screen"] = {"prompt_version": prompt_version, "keep": True, "event_key": f"ek_{pid}"}
                 return doc
 
+            # 2026-12-20 方案 A：OKX 需 view_count > 10000 且 (like >= 1 或 comment >= 1)
             okx_cases = [
                 ("okx_zero", 20000, 0, 0, False),
-                ("okx_no_cmt", 20000, 5, 0, False),
-                ("okx_one_like", 20000, 1, 5, False),
-                ("okx_bool_like", 20000, True, 2, False),
-                ("okx_none_cmt", 20000, 3, None, False),
+                ("okx_low_view", 10000, 5, 2, False),
+                ("okx_like_only", 20000, 1, 0, True),
+                ("okx_cmt_only", 20000, 0, 1, True),
+                ("okx_bool_only", 20000, True, 0, False),
+                ("okx_none_both", 20000, None, None, False),
+                ("okx_like_with_none_cmt", 20000, 3, None, True),
                 ("okx_pass", 20000, 2, 1, True),
             ]
             for pid, views, likes, cmts, expected in okx_cases:
                 p_raw = _make_post(pid, "okx", views, likes, cmts, screened=False)
                 self.assertEqual(_meets_viral_engagement_gate(p_raw), expected, pid)
                 self.assertEqual(is_need_viral_screening(p_raw), expected, pid)
+
+            # 一阶段粗筛前置拦截无图原帖（Binance 与 OKX 均生效，省去无效粗筛调用）
+            for src, views in (("okx", 20000), ("binance", 2000)):
+                p_no_img = _make_post(f"{src}_no_img", src, views, 5, 2, screened=False)
+                p_no_img["media"] = {"images": [], "local_mapping": {}}
+                p_no_img["content"]["text_content"] = "纯文字无图原帖"
+                self.assertTrue(_meets_viral_engagement_gate(p_no_img))
+                self.assertFalse(is_need_viral_screening(p_no_img))
 
             bn_post = _make_post("bn_low_eng", "binance", 1500, 1, 0, screened=False)
             self.assertTrue(_meets_viral_engagement_gate(bn_post))
@@ -2188,7 +2355,10 @@ class TestTelemetryAndMetricsTimeline(unittest.TestCase):
                     lambda src, **kw: [p for p in stage2_posts if p["source"] == src]
                 )
                 selected = extract_valid_viral_posts(mock_art_mgr)
-            self.assertEqual({p["post_id"] for p in selected}, {"okx_pass", "bn_low_eng"})
+            self.assertEqual(
+                {p["post_id"] for p in selected},
+                {"okx_like_only", "okx_cmt_only", "okx_like_with_none_cmt", "okx_pass", "bn_low_eng"},
+            )
 
 
 if __name__ == "__main__":

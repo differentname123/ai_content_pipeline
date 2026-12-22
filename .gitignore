@@ -6,10 +6,11 @@ __pycache__/
 venv/
 env/
 
-# 运行期日志、取证快照与下载媒体缓存
+# 运行期日志、取证快照、实验临时跑批与下载媒体缓存
 logs/
 parser/logs/
 app/ai_api/logs/
+skills/*/runs/
 media_downloads/
 forensics_logs/
 parser/forensics_logs/

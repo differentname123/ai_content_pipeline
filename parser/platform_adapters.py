@@ -60,6 +60,11 @@ _DESC_UI_RULES: Tuple[Tuple[str, Tuple[str, ...], Optional[re.Pattern]], ...] = 
 # 故不再作为日常发布保底币强行注入；仅当其因重大异动自然进入 get_hot_coin() 实时热榜前 2 时仍自动放行。
 # 上游采集（hot_coins(for_publish=False)）与娱乐标签匹配（_VIRAL_CORE_COINS）不受影响。
 BINANCE_CORE_ANALYSIS_COINS = ("SOL", "DOGE", "FIL", "DOT")
+# 【保留过滤原因说明】2026-12-20 实证复盘（12-02~12-20 共 22 篇成熟 BTC 行情分析帖）：
+# 币安广场 BTC 板块处于极度饱和红海，22 篇 BTC 分析帖中位阅读仅 232、最高仅 761（0/22 突破 1,000，零误杀爆款），
+# 显著拖累分析帖整体曝光效率；故仅在币安广场分析帖发布选币池 (`for_publish=True`) 跳过 BTC，
+# 上游采集 (`for_publish=False`)、OKX 发布池及娱乐流量帖标签匹配均不受影响。
+BINANCE_EXCLUDED_ANALYSIS_COINS = frozenset({"BTC"})
 _EMPTY_EXCHANGE_UI_VALUES = {"none", "null", "unknown", "n/a", "na", "无", "无交易所", "未知"}
 _EXCHANGE_UI_ALIASES = {
     "binance": "binance",
@@ -237,7 +242,12 @@ class BinancePlatform:
     def hot_coins(self, for_publish: bool = False) -> List[str]:
         coins = list(get_hot_coin() or [])
         if for_publish:
-            return list(dict.fromkeys([*coins, *BINANCE_CORE_ANALYSIS_COINS]))
+            merged = list(dict.fromkeys([*coins, *BINANCE_CORE_ANALYSIS_COINS]))
+            return [
+                coin
+                for coin in merged
+                if str(coin or "").strip().upper() not in BINANCE_EXCLUDED_ANALYSIS_COINS
+            ]
         return list(dict.fromkeys([*coins, "BTC", "ETH", "SOL"]))
 
     def fetch_feed(self, **kwargs: Any) -> List[Dict[str, Any]]:
@@ -282,62 +292,23 @@ class BinancePlatform:
 
     def score_candidate_form(self, article_type: str, img_cnt: int, clean_len: int) -> float:
         """
-        【保留过滤/加权原因说明】币安广场形态与篇幅实证分布加权（仅作用于发布选优阶段，解耦于内容生成）：
-        - 娱乐帖（1125-2 实证 41 篇成熟帖验证）：`>=2` 图稳定占优（中位 532+，3+ 图达 791.5），
-          单图 `50~99` 字半截区间低谷予温和扣分（`-0.5`），`>260` 字温和衰减（`-0.5`）。
-        - 分析帖（1125-2 实证 31 篇成熟帖验证并纠偏）：`2` 图精选（中位 490.5 / 均值 890.1）显著优于
-          `3+` 图大杂烩（中位 224.5 / 均值 310.0），故仅 `2` 图给主力加权 `+0.8`、`3+` 图降至 `+0.1`；
-          篇幅甜区上移至 `180~420` 字（`>=260` 字中位 390 明显优于 `<260` 字中位 273），仅超长 `>480` 字衰减。
+        【保留原因说明】2026-12-20 近一个月全量成熟样本实证复核：此前基于早期小样本设置的
+        「多图加权 / 分析双图精选 / 260字甜区 / 单图50~99字扣分」在扩大样本并剥离原帖质量与时间混杂后均未成立，
+        继续机械加分反而误导排序与总编偏爱凑图水稿；现统一归零（0.0），仅保留客观移动端排版可读性评估。
         """
-        if article_type == ARTICLE_TYPE_VIRAL:
-            if clean_len > 260:
-                return -0.5 + (1.0 if img_cnt >= 2 else 0.0)
-            if img_cnt >= 2:
-                return 1.0
-            return -0.5 if 50 <= clean_len < 100 else 0.0
-        if article_type == ARTICLE_TYPE_ANALYSIS:
-            bonus = 0.0
-            if img_cnt == 2:
-                bonus += 0.8
-            elif img_cnt >= 3:
-                bonus += 0.1
-            if 180 <= clean_len <= 420:
-                bonus += 0.3
-            elif clean_len > 480:
-                bonus -= 0.5
-            return bonus
         return 0.0
 
     def score_candidate(self, article_type: str, text: str, img_cnt: int) -> Tuple[float, Dict[str, Any]]:
         """
         【同语义单一真源】币安广场候选综合适配评分：
-        集中承载形态甜区与移动端版式呼吸感评估，使上游生成层保持平台中立。
+        仅保留移动端基础版式呼吸感评估（防单段文字墙、防短梗强行拆段），取消经实证失效的机械图数/字数甜区加权。
         """
         layout = _inspect_text_layout(text)
         clean_len = layout["clean_len"]
         form_score = float(self.score_candidate_form(article_type, img_cnt, clean_len))
         notes: List[str] = []
 
-        if article_type != ARTICLE_TYPE_ANALYSIS and clean_len > 400:
-            form_score -= 0.5
-            notes.append(f"偏长({clean_len}字>400，曝光衰减)")
-        elif article_type == ARTICLE_TYPE_ANALYSIS and clean_len > 480:
-            notes.append(f"分析过长({clean_len}字>480)")
-        elif article_type == ARTICLE_TYPE_VIRAL and clean_len > 260:
-            notes.append(f"超出260字甜区({clean_len}字)")
-
-        if article_type == ARTICLE_TYPE_ANALYSIS and 0 < clean_len < 110:
-            form_score -= 0.3
-            notes.append(f"分析偏短({clean_len}字<110)")
-        elif article_type == ARTICLE_TYPE_VIRAL and img_cnt <= 1 and 50 <= clean_len < 100:
-            notes.append("单图半截区间(50~99字)")
-
-        if article_type == ARTICLE_TYPE_ANALYSIS and img_cnt == 2:
-            notes.append("分析双图精选(2图)")
-        elif img_cnt >= 2:
-            notes.append(f"多图加权({img_cnt}图)")
-
-        # 1125-2 实证：当前最大流量短板为评论率偏低（11.1% vs 大盘 20.3%），且尾问号未见风控降权，取消机械扣分
+        # 1125-2 实证：尾问号未见风控降权，保持中性 0.0
         question_score = 0.0
 
         readability_score = 0.0
