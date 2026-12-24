@@ -63,32 +63,32 @@ API_KEY = get_config("local_api_key")
 
 # 示例模型名沿用原需求；请按网关实际支持的模型补充，每个模型名在组内只出现一次。
 HIGH_MODEL_LIST = [
-    {"model_name": "gemini-web-3.1-pro-thinking-max", "无附件权重": 35, "有附件权重": 35, "备注": "来源gemini_web(底层4-neon-thinking)"},
-    {"model_name": "gemini-web-4-carbon", "无附件权重": 25, "有附件权重": 25, "备注": "来源gemini_web(Ultra旗舰4-carbon，替代已下线的4-argon)"},
-    {"model_name": "gemini-aistudio-4-neon", "无附件权重": 20, "有附件权重": 20, "备注": "来源aistudio_web(仅3 Pro号)"},
-    {"model_name": "gemini-aistudio-4-neon-build", "无附件权重": 20, "有附件权重": 20, "备注": "来源aistudio_web(独立build配额)"},
+    {"model_name": "gemini-web-3.1-pro-thinking-max", "无附件权重": 55, "有附件权重": 55, "备注": "来源gemini_web(底层4-neon-thinking，52 Ultra号满血)"},
+    {"model_name": "gemini-web-4-carbon", "无附件权重": 45, "有附件权重": 45, "备注": "来源gemini_web(Ultra旗舰4-carbon，替代已下线的4-argon/4-neon)"},
+    {"model_name": "gemini-aistudio-4-neon", "无附件权重": 0, "有附件权重": 0, "备注": "来源aistudio_web(2026-12-24连续11天0/1125 PERMISSION_DENIED置0)"},
+    {"model_name": "gemini-aistudio-4-neon-build", "无附件权重": 0, "有附件权重": 0, "备注": "来源aistudio_web(2026-12-24自12-13起0成功实测502置0)"},
     {"model_name": "gemini-aistudio-4-argon", "无附件权重": 0, "有附件权重": 0, "备注": "来源aistudio_web(2026-12-20已从上游下线改名4-carbon，调用挂起置0)"},
     {"model_name": "gemini-aistudio-4-argon-build", "无附件权重": 0, "有附件权重": 0, "备注": "来源aistudio_web(上游已下线置0)"},
     {"model_name": "gpt-6.1-sol-max", "无附件权重": 0, "有附件权重": 0, "备注": "来源codex 订阅账号 (暂无可用号先置0，补号后恢复)"},
 ]
 MEDIUM_MODEL_LIST = [
-    {"model_name": "gemini-web-3.8-flash-thinking-max", "无附件权重": 20, "有附件权重": 20, "备注": "来源gemini_web(底层4-hydrogen-thinking)"},
-    {"model_name": "gemini-aistudio-api-key-helium", "无附件权重": 14, "有附件权重": 14, "备注": "来源api key aistudio(2026-12-20新模型独立免费配额，实测图文双通)"},
-    {"model_name": "gemini-aistudio-3.8-flash", "无附件权重": 10, "有附件权重": 10, "备注": "来源aistudio_web"},
-    {"model_name": "gemini-aistudio-4-hydrogen", "无附件权重": 8, "有附件权重": 8, "备注": "来源aistudio_web"},
-    {"model_name": "gemini-aistudio-api-key-3-flash-preview", "无附件权重": 8, "有附件权重": 8, "备注": "来源api key aistudio"},
-    {"model_name": "gemini-aistudio-api-key-robotics-er-2-preview", "无附件权重": 8, "有附件权重": 8, "备注": "来源api key aistudio"},
-    {"model_name": "gemini-4-aistudio-hydrogen-build", "无附件权重": 5, "有附件权重": 5, "备注": "来源aistudio_web(独立build配额)"},
-    {"model_name": "gemini-aistudio-helium", "无附件权重": 4, "有附件权重": 4, "备注": "来源aistudio_web(2026-12-20新模型9/9号全支持，实测图文双通)"},
-    {"model_name": "gemini-aistudio-helium-build", "无附件权重": 4, "有附件权重": 4, "备注": "来源aistudio_web(2026-12-20新模型独立build配额，实测图文双通)"},
-    {"model_name": "gemini-aistudio-3.1-pro-preview", "无附件权重": 4, "有附件权重": 4, "备注": "来源aistudio_web"},
-    {"model_name": "gemini-web-3.6-flash-thinking-max", "无附件权重": 3, "有附件权重": 3, "备注": "来源gemini_web(2026-12-20实测5s图文双通启用)"},
-    {"model_name": "gemini-aistudio-flash-latest-build", "无附件权重": 3, "有附件权重": 3, "备注": "来源aistudio_web(独立build配额)"},
-    {"model_name": "gemini-aistudio-3.6-flash", "无附件权重": 2, "有附件权重": 2, "备注": "来源aistudio_web"},
-    {"model_name": "gemini-aistudio-4-neon", "无附件权重": 2, "有附件权重": 2, "备注": "来源aistudio_web"},
-    {"model_name": "gemini-aistudio-robotics-er-2-preview", "无附件权重": 2, "有附件权重": 2, "备注": "来源aistudio_web"},
-    {"model_name": "gemini-web-3.1-pro-thinking-max", "无附件权重": 2, "有附件权重": 2, "备注": "来源gemini_web"},
+    {"model_name": "gemini-web-3.8-flash-thinking-max", "无附件权重": 28, "有附件权重": 28, "备注": "来源gemini_web(底层4-hydrogen-thinking，54号主力)"},
+    {"model_name": "gemini-aistudio-api-key-robotics-er-2-preview", "无附件权重": 14, "有附件权重": 14, "备注": "来源api key aistudio(实测98%+稳健快响)"},
+    {"model_name": "gemini-aistudio-api-key-3-flash-preview", "无附件权重": 14, "有附件权重": 14, "备注": "来源api key aistudio(实测97%+稳健快响)"},
+    {"model_name": "gemini-web-3.6-flash-thinking-max", "无附件权重": 9, "有附件权重": 9, "备注": "来源gemini_web(实测99%+约7s)"},
+    {"model_name": "gemini-web-3.1-pro-thinking-max", "无附件权重": 7, "有附件权重": 7, "备注": "来源gemini_web(52 Ultra富余)"},
+    {"model_name": "gemini-aistudio-3.8-flash", "无附件权重": 6, "有附件权重": 6, "备注": "来源aistudio_web"},
+    {"model_name": "gemini-aistudio-4-hydrogen", "无附件权重": 4, "有附件权重": 4, "备注": "来源aistudio_web"},
+    {"model_name": "gemini-aistudio-api-key-helium", "无附件权重": 4, "有附件权重": 4, "备注": "来源api key aistudio(2026-12-24因503偏高降权保留额度)"},
+    {"model_name": "gemini-aistudio-helium", "无附件权重": 3, "有附件权重": 3, "备注": "来源aistudio_web(9/9号全支持，0 429)"},
+    {"model_name": "gemini-4-aistudio-hydrogen-build", "无附件权重": 2, "有附件权重": 2, "备注": "来源aistudio_web(独立build配额，适度减排队)"},
+    {"model_name": "gemini-aistudio-3.1-pro-preview", "无附件权重": 2, "有附件权重": 2, "备注": "来源aistudio_web(仅3 Pro号)"},
+    {"model_name": "gemini-aistudio-helium-build", "无附件权重": 2, "有附件权重": 2, "备注": "来源aistudio_web(独立build配额，耗时偏长降权)"},
+    {"model_name": "gemini-aistudio-flash-latest-build", "无附件权重": 2, "有附件权重": 2, "备注": "来源aistudio_web(独立build配额，适度减排队)"},
+    {"model_name": "gemini-aistudio-3.6-flash", "无附件权重": 1, "有附件权重": 1, "备注": "来源aistudio_web(仅3 Pro号且易429，保留1)"},
+    {"model_name": "gemini-aistudio-robotics-er-2-preview", "无附件权重": 1, "有附件权重": 1, "备注": "来源aistudio_web(降权减少弹窗重试，保留1)"},
     {"model_name": "gemini-aistudio-3-flash-preview", "无附件权重": 1, "有附件权重": 1, "备注": "来源aistudio_web"},
+    {"model_name": "gemini-aistudio-4-neon", "无附件权重": 0, "有附件权重": 0, "备注": "来源aistudio_web(2026-12-24连续11天0/1125 PERMISSION_DENIED置0)"},
     {"model_name": "gemini-aistudio-api-key-4-hydrogen", "无附件权重": 0, "有附件权重": 0, "备注": "来源api key aistudio(2026-12-20胜率仅2.0%持续503置0)"},
     {"model_name": "gemini-aistudio-api-key-3.6-flash", "无附件权重": 0, "有附件权重": 0, "备注": "来源api key aistudio(2026-12-20胜率41%且p90=194s易超时置0)"},
     {"model_name": "gemini-aistudio-api-key-3.7-flash", "无附件权重": 0, "有附件权重": 0, "备注": "来源api key aistudio(实测p50=195s/503达83%置0)"},
@@ -106,21 +106,21 @@ MEDIUM_MODEL_LIST = [
     # {"model_name": "antigravity-3.8-flash-high", "无附件权重": 0, "有附件权重": 0, "备注": "来源antigravity 本地客户端"},
 ]
 LOW_MODEL_LIST = [
-    {"model_name": "gemini-web-3.5-flash-lite-thinking", "无附件权重": 20, "有附件权重": 22, "备注": "来源gemini_web"},
-    {"model_name": "gemini-aistudio-api-key-3.5-flash-lite", "无附件权重": 15, "有附件权重": 16, "备注": "来源api key aistudio"},
-    {"model_name": "gemini-aistudio-api-key-3.1-flash-lite", "无附件权重": 14, "有附件权重": 15, "备注": "来源api key aistudio"},
-    {"model_name": "gemini-aistudio-api-key-robotics-er-2-preview", "无附件权重": 14, "有附件权重": 13, "备注": "来源api key aistudio"},
+    {"model_name": "gemini-web-3.5-flash-lite-thinking", "无附件权重": 30, "有附件权重": 33, "备注": "来源gemini_web(54号满血，实测99.9%约10s)"},
+    {"model_name": "gemini-aistudio-api-key-3.1-flash-lite", "无附件权重": 18, "有附件权重": 19, "备注": "来源api key aistudio(最快10s，客户端97%)"},
+    {"model_name": "gemini-aistudio-api-key-robotics-er-2-preview", "无附件权重": 17, "有附件权重": 18, "备注": "来源api key aistudio(几乎无503，客户端98%)"},
+    {"model_name": "gemini-aistudio-api-key-3.5-flash-lite", "无附件权重": 8, "有附件权重": 8, "备注": "来源api key aistudio(因503偏高适度降权保留额度)"},
     {"model_name": "gpt-5.6-max", "无附件权重": 7, "有附件权重": 0, "备注": "来源chatgpt_web (带图易触发/files 429故有附件置0)"},
-    {"model_name": "gemini-aistudio-api-key-helium", "无附件权重": 5, "有附件权重": 5, "备注": "来源api key aistudio(2026-12-20新模型独立免费配额，实测图文双通)"},
-    {"model_name": "gemini-aistudio-robotics-er-2-preview", "无附件权重": 4, "有附件权重": 4, "备注": "来源aistudio_web(轻微降权减少首次弹窗重试)"},
-    {"model_name": "gemini-aistudio-api-key-3-flash-preview", "无附件权重": 4, "有附件权重": 4, "备注": "来源api key aistudio"},
-    {"model_name": "gemini-aistudio-3.5-flash-lite", "无附件权重": 3, "有附件权重": 5, "备注": "来源aistudio_web"},
-    {"model_name": "gemini-aistudio-3.5-flash-lite-build", "无附件权重": 3, "有附件权重": 3, "备注": "来源aistudio_web(独立build配额)"},
-    {"model_name": "gemini-aistudio-helium", "无附件权重": 2, "有附件权重": 2, "备注": "来源aistudio_web(2026-12-20新模型9/9号全支持)"},
-    {"model_name": "gemini-aistudio-helium-build", "无附件权重": 2, "有附件权重": 2, "备注": "来源aistudio_web(2026-12-20新模型独立build配额)"},
-    {"model_name": "gemini-aistudio-3.1-flash-lite", "无附件权重": 2, "有附件权重": 3, "备注": "来源aistudio_web"},
-    {"model_name": "gemini-aistudio-flash-lite-latest-build", "无附件权重": 2, "有附件权重": 3, "备注": "来源aistudio_web(独立build配额)"},
-    {"model_name": "gemini-aistudio-3.6-flash", "无附件权重": 1, "有附件权重": 1, "备注": "来源aistudio_web"},
+    {"model_name": "gemini-aistudio-api-key-3-flash-preview", "无附件权重": 5, "有附件权重": 5, "备注": "来源api key aistudio(客户端97%稳健)"},
+    {"model_name": "gemini-aistudio-api-key-helium", "无附件权重": 2, "有附件权重": 2, "备注": "来源api key aistudio(2026-12-24因503偏高降权保留额度)"},
+    {"model_name": "gemini-aistudio-3.1-flash-lite", "无附件权重": 2, "有附件权重": 3, "备注": "来源aistudio_web(网页版最快16s且0 429)"},
+    {"model_name": "gemini-aistudio-3.5-flash-lite-build", "无附件权重": 2, "有附件权重": 2, "备注": "来源aistudio_web(独立build配额)"},
+    {"model_name": "gemini-aistudio-flash-lite-latest-build", "无附件权重": 2, "有附件权重": 2, "备注": "来源aistudio_web(独立build配额)"},
+    {"model_name": "gemini-aistudio-helium", "无附件权重": 1, "有附件权重": 2, "备注": "来源aistudio_web(9/9号全支持)"},
+    {"model_name": "gemini-aistudio-3.5-flash-lite", "无附件权重": 1, "有附件权重": 1, "备注": "来源aistudio_web(易触发下午429，降权保留1)"},
+    {"model_name": "gemini-aistudio-robotics-er-2-preview", "无附件权重": 1, "有附件权重": 1, "备注": "来源aistudio_web(降权减少弹窗重试，保留1)"},
+    {"model_name": "gemini-aistudio-helium-build", "无附件权重": 1, "有附件权重": 1, "备注": "来源aistudio_web(独立build配额，耗时偏长保留1)"},
+    {"model_name": "gemini-aistudio-3.6-flash", "无附件权重": 1, "有附件权重": 1, "备注": "来源aistudio_web(仅3 Pro号，保留1)"},
     {"model_name": "gemini-aistudio-api-key-2.5-flash-lite", "无附件权重": 1, "有附件权重": 1, "备注": "来源api key aistudio"},
     {"model_name": "gemini-aistudio-api-key-2.5-flash", "无附件权重": 1, "有附件权重": 1, "备注": "来源api key aistudio"},
     {"model_name": "gemini-aistudio-api-key-4-hydrogen", "无附件权重": 0, "有附件权重": 0, "备注": "来源api key aistudio(2026-12-20胜率仅2.0%持续503置0)"},
@@ -600,7 +600,10 @@ def _select_models(model, fallback_model_list, preset_model_group, has_attachmen
         k=1,
     )[0]
     fallbacks = [name for name in healthy if name != primary]
-    random.shuffle(fallbacks)
+    # 按权重无放回加权随机排序备用（避免多模型弱渠道在分流/降级时按数量抢走高权渠道流量）
+    fallbacks.sort(
+        key=lambda name: -math.log(max(random.random(), 1e-12)) / positive_weights_map[name]
+    )
     return [primary] + fallbacks + cooling
 
 
